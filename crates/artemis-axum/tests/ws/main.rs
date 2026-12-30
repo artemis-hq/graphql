@@ -104,17 +104,11 @@ pub(crate) fn complete(id: &str) -> String {
 }
 
 pub(crate) async fn settle_to(probe: &Probe, live: usize) {
-    for _ in 0..1000 {
-        if probe.live() == live {
-            return;
-        }
-        tokio::task::yield_now().await;
-    }
-    panic!("{} source(s) still alive, expected {live}", probe.live());
+    probe.wait_live(live).await;
 }
 
 pub(crate) async fn settle(probe: &Probe) {
-    settle_to(probe, 0).await;
+    probe.wait_live(0).await;
 }
 
 mod inline;

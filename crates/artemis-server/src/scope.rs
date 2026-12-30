@@ -320,31 +320,47 @@ thread_local! {
     static SCOPE_TLS: ThreadScopeTls = const { ThreadScopeTls::new() };
 }
 
+/// Acquired request scope paired with its chosen storage location
+/// (`DecideStorage` in `spec/RequestScope.tla`), making impossible combinations
+/// like `(None, ThreadLocal)` unrepresentable.
+pub(crate) enum AcquiredScope {
+    /// Server has no dataloaders registered.
+    None,
+    /// Scope must be placed in `RequestData`.
+    InData(Arc<RequestScope>),
+    /// Scope is owned by `ScopeOwner` and bound to thread-local `ACTIVE_SCOPE`.
+    ThreadLocal(Arc<RequestScope>),
+}
+
 /// Acquire a [`RequestScope`] (if any) and decide its storage for a request
 /// (`DecideStorage` in `spec/RequestScope.tla`).
 ///
 /// When `has_loaders` is `true`, `prefer_in_data` is `false`, and TLS is live,
 /// pops an unused recycled scope from the current thread's spare slot
 /// (re-verifying exclusivity + unusedness via [`Arc::get_mut`] and rebinding
-/// `owner`), or allocates a fresh scope, and returns [`ScopeStorage::ThreadLocal`].
-/// When TLS is already torn down, falls back to [`ScopeStorage::InData`] so the
-/// request still executes with dataloaders and never panics.
+/// `owner`), or allocates a fresh scope, and returns
+/// [`AcquiredScope::ThreadLocal`]. When TLS is already torn down, falls back to
+/// [`AcquiredScope::InData`] so the request still executes with dataloaders and
+/// never panics.
 #[inline]
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) fn acquire_scope(
     has_loaders: bool,
     prefer_in_data: bool,
     owner: ServerId,
-) -> (Option<Arc<RequestScope>>, ScopeStorage) {
+) -> AcquiredScope {
     if !has_loaders {
-        return (None, decide_storage(false, prefer_in_data, true));
+        debug_assert_eq!(
+            decide_storage(false, prefer_in_data, true),
+            ScopeStorage::None
+        );
+        return AcquiredScope::None;
     }
     if prefer_in_data {
-        return (
-            Some(Arc::new(RequestScope::new(owner))),
-            decide_storage(true, true, true),
-        );
+        debug_assert_eq!(decide_storage(true, true, true), ScopeStorage::InData);
+        return AcquiredScope::InData(Arc::new(RequestScope::new(owner)));
     }
-    match SCOPE_TLS.try_with(|tls| tls.spare.take()) {
+    let (scope, tls_alive) = match SCOPE_TLS.try_with(|tls| tls.spare.take()) {
         Ok(Some(mut scope)) => {
             let scope = if let Some(scope_mut) = Arc::get_mut(&mut scope)
                 && scope_mut.is_unused_mut()
@@ -354,16 +370,15 @@ pub(crate) fn acquire_scope(
             } else {
                 Arc::new(RequestScope::new(owner))
             };
-            (Some(scope), decide_storage(true, false, true))
+            (scope, true)
         }
-        Ok(None) => (
-            Some(Arc::new(RequestScope::new(owner))),
-            decide_storage(true, false, true),
-        ),
-        Err(_) => (
-            Some(Arc::new(RequestScope::new(owner))),
-            decide_storage(true, false, false),
-        ),
+        Ok(None) => (Arc::new(RequestScope::new(owner)), true),
+        Err(_) => (Arc::new(RequestScope::new(owner)), false),
+    };
+    match decide_storage(true, false, tls_alive) {
+        ScopeStorage::None => AcquiredScope::None,
+        ScopeStorage::InData => AcquiredScope::InData(scope),
+        ScopeStorage::ThreadLocal => AcquiredScope::ThreadLocal(scope),
     }
 }
 

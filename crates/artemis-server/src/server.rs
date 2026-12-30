@@ -19,7 +19,7 @@ pub(crate) use crate::context::INST_STRIPES;
 use crate::context::{Shared, thread_inst_stripe};
 use crate::error::ErrorPolicy;
 use crate::pipeline::{Pipeline, Route};
-use crate::scope::{RequestScope, ScopeStorage, acquire_scope, run_scoped};
+use crate::scope::{AcquiredScope, RequestScope, acquire_scope, run_scoped};
 use crate::subscription::{EventLoaders, ResponseStream, ServerSchema};
 use crate::value::IntoValue;
 
@@ -515,7 +515,7 @@ impl Server {
         let (exec, scope) = if self.inner.pipeline.execute_route() == Route::Resolve {
             match self.prepare_persisted_execute(request) {
                 Ok(pair) => pair,
-                Err(resp) => return resp,
+                Err(resp) => return *resp,
             }
         } else {
             self.execution_request_for_execute(request)
@@ -524,25 +524,24 @@ impl Server {
     }
 
     #[inline(never)]
-    #[allow(clippy::result_large_err)]
     fn prepare_persisted_execute(
         &self,
         request: Request,
-    ) -> Result<(ExecutionRequest, Option<Arc<RequestScope>>), Response> {
+    ) -> Result<(ExecutionRequest, Option<Arc<RequestScope>>), Box<Response>> {
         let Some(persisted) = &self.inner.persisted_operations else {
             return Ok(self.execution_request_for_execute(request));
         };
         if resolve_timeout(request.deadline, request.timeout.or(self.inner.timeout))
             .is_some_and(TimeoutBudget::is_expired)
         {
-            return Err(request_timeout_response());
+            return Err(Box::new(request_timeout_response()));
         }
         match persisted.__resolve_for_server(
             &request.query,
             request.document_id.as_deref(),
             &request.extensions,
         ) {
-            ServerPersistedResolution::Respond(resp) => Err(resp),
+            ServerPersistedResolution::Respond(resp) => Err(Box::new(resp)),
             ServerPersistedResolution::ValidatedSharedHit(shared_insts) => Ok(self
                 .execution_request_with(
                     request,
@@ -736,16 +735,15 @@ impl Server {
         exec.local_context = local_context;
         let (scope_disp, out_scope) =
             match acquire_scope(has_loaders, scope_in_data, shared.server_id) {
-                (None, ScopeStorage::None) => (None, None),
-                (Some(scope), ScopeStorage::InData) => {
+                AcquiredScope::None => (None, None),
+                AcquiredScope::InData(scope) => {
                     data.insert_arc(Arc::clone(&scope));
                     (Some(scope), None)
                 }
-                (Some(scope), ScopeStorage::ThreadLocal) => {
+                AcquiredScope::ThreadLocal(scope) => {
                     let cloned = Arc::clone(&scope);
                     (Some(cloned), Some(scope))
                 }
-                _ => unreachable!(),
             };
         exec.dispatcher = compose_dispatchers(scope_disp, dispatcher);
         exec.data = data;

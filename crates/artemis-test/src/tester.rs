@@ -168,7 +168,6 @@ impl TestRequest<'_> {
 
     /// Subscribe ([`Server::subscribe`]): the stream of responses, or the
     /// request error.
-    #[allow(clippy::result_large_err)]
     pub async fn subscribe(self) -> Result<TestStream, TestResponse> {
         self.tester
             .server
@@ -182,7 +181,6 @@ impl TestRequest<'_> {
     /// ([`Server::execute_incremental`]): the stream of payloads (see
     /// [`TestStream::collect_incremental`] to merge them), or the request
     /// error.
-    #[allow(clippy::result_large_err)]
     pub async fn execute_incremental(self) -> Result<TestStream, TestResponse> {
         self.tester
             .server

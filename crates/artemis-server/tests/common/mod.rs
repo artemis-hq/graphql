@@ -1,8 +1,33 @@
 //! Shared helpers for `artemis-server` integration tests.
 
 use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
+use artemis_core::Timer;
 use artemis_server::{BuildError, DiagnosticCode, Request, Response, Server, Value};
+
+/// Sets an `AtomicBool` to `true` when dropped, verifying cancellation / unwind cleanup.
+#[allow(dead_code)]
+pub(crate) struct DropFlag(pub(crate) Arc<AtomicBool>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// [`Timer`] backed by `tokio::time::sleep` so tests can run under
+/// `#[tokio::test(start_paused = true)]` without wall-clock sleeps.
+#[allow(dead_code)]
+pub(crate) struct TokioTimer;
+
+impl Timer for TokioTimer {
+    fn sleep(&self, duration: Duration) -> artemis_core::BoxFuture<'static, ()> {
+        Box::pin(tokio::time::sleep(duration))
+    }
+}
 
 /// Build a single-threaded Tokio runtime with all drivers enabled.
 #[allow(dead_code)]

@@ -2,6 +2,7 @@
 
 mod build;
 mod register;
+mod registrations;
 mod verify;
 mod wire;
 
@@ -698,6 +699,55 @@ enum SchemaInput {
     Ast(ast::Document),
 }
 
+/// Explicit persisted-operations configuration state on [`ServerBuilder`]
+/// (`DecidePersisted` in `spec/Pipeline.tla`), replacing three independent
+/// `Option` fields with one sum type.
+#[derive(Default)]
+enum PersistedConfig {
+    #[default]
+    None,
+    Explicit(Arc<PersistedOperations>),
+    Trusted(TrustedOperationsConfig),
+    Apq(ApqConfig),
+    TrustedAndApq(TrustedOperationsConfig, ApqConfig),
+    /// `persisted_operations(...)` combined with `apq(...)` or
+    /// `trusted_operations(...)`.
+    ConflictExplicitCombined,
+}
+
+impl PersistedConfig {
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn with_apq(self, apq: ApqConfig) -> Self {
+        match self {
+            Self::None | Self::Apq(_) => Self::Apq(apq),
+            Self::Trusted(trusted) | Self::TrustedAndApq(trusted, _) => {
+                Self::TrustedAndApq(trusted, apq)
+            }
+            Self::Explicit(_) | Self::ConflictExplicitCombined => Self::ConflictExplicitCombined,
+        }
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn with_trusted(self, trusted: TrustedOperationsConfig) -> Self {
+        match self {
+            Self::None | Self::Trusted(_) => Self::Trusted(trusted),
+            Self::Apq(apq) | Self::TrustedAndApq(_, apq) => Self::TrustedAndApq(trusted, apq),
+            Self::Explicit(_) | Self::ConflictExplicitCombined => Self::ConflictExplicitCombined,
+        }
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn with_explicit(self, persisted: Arc<PersistedOperations>) -> Self {
+        match self {
+            Self::None | Self::Explicit(_) => Self::Explicit(persisted),
+            Self::Trusted(_)
+            | Self::Apq(_)
+            | Self::TrustedAndApq(_, _)
+            | Self::ConflictExplicitCombined => Self::ConflictExplicitCombined,
+        }
+    }
+}
+
 /// Explicit state of [`ServerBuilder::transformed_subgraph`] input (avoids
 /// pairing `Option<TransformedSubgraph>` with a separate count).
 #[derive(Default)]
@@ -784,17 +834,10 @@ pub struct ServerBuilder {
     read_errors: Vec<Diagnostic>,
     federation: FederationMode,
     requirements: FilteredRequirements,
-    fields: Vec<FieldRegistration>,
-    subscribe_resolvers: Vec<SubscribeRegistration>,
-    defaults: Vec<(Target, String)>,
-    type_resolvers: Vec<(String, InstallTypeResolver)>,
-    default_type_resolvers: Vec<InstallTypeResolver>,
+    registrations: registrations::ResolverRegistrations,
     scalars: Vec<ScalarRegistration>,
     directives: Vec<(String, Arc<dyn DirectiveWiring>)>,
     schema_wirers: Vec<SchemaWirer>,
-    entities: Vec<EntityRegistration>,
-    multi_entities: Vec<MultiEntityRegistration>,
-    default_entities: Vec<EntityMake>,
     loaders: Vec<LoaderFactory>,
     loader_observers: Vec<Arc<dyn LoaderObserver>>,
     loader_observer_factories: Vec<LoaderObserverFactory>,
@@ -810,9 +853,7 @@ pub struct ServerBuilder {
     document_cache: DocumentCacheSetting,
     federated_tracing: Option<FederatedTracingOptions>,
     cache_control: Option<CacheControlOptions>,
-    apq: Option<ApqConfig>,
-    trusted_operations: Option<TrustedOperationsConfig>,
-    persisted_operations: Option<Arc<PersistedOperations>>,
+    persisted_config: PersistedConfig,
     parse_options: ParseOptionsSetting,
     max_depth: MaxDepthSetting,
     introspection: IntrospectionSetting,
@@ -821,6 +862,60 @@ pub struct ServerBuilder {
     federation_validation_options: FederationValidationOptions,
     timeout: Option<Duration>,
     timer: Option<Arc<dyn Timer>>,
+}
+
+impl registrations::RegistrationSink for ServerBuilder {
+    fn record_built_field(&mut self, target: Target, field: String, built: marker::BuiltField) {
+        self.registrations.fields.push(FieldRegistration {
+            target,
+            field,
+            kind: built.kind,
+            make: built.make,
+        });
+    }
+
+    fn record_built_subscribe(
+        &mut self,
+        target: Target,
+        field: String,
+        built: marker::BuiltSubscribeResolver,
+    ) {
+        self.registrations
+            .subscribe_resolvers
+            .push(SubscribeRegistration {
+                target,
+                field,
+                make: built.make,
+            });
+    }
+
+    fn record_default(&mut self, target: Target, field: String) {
+        self.registrations.defaults.push((target, field));
+    }
+
+    fn record_type_resolver(&mut self, name: String, install: InstallTypeResolver) {
+        self.registrations.type_resolvers.push((name, install));
+    }
+
+    fn record_default_type_resolver(&mut self, install: InstallTypeResolver) {
+        self.registrations.default_type_resolvers.push(install);
+    }
+
+    fn record_entity(&mut self, type_name: String, make: EntityMake) {
+        self.registrations
+            .entities
+            .push(EntityRegistration { type_name, make });
+    }
+
+    fn record_multi_entity(&mut self, type_names: Vec<String>, make: EntityMake) {
+        self.registrations
+            .multi_entities
+            .push(MultiEntityRegistration { type_names, make });
+    }
+
+    fn record_default_entity(&mut self, make: EntityMake) {
+        self.registrations.default_entities.push(make);
+    }
 }
 
 impl ServerBuilder {
@@ -1587,7 +1682,7 @@ impl ServerBuilder {
     /// ([`TrustedOperationsConfig::allow_list`]): doing so is reported by
     /// [`ServerBuilder::build`].
     pub fn apq(mut self, config: ApqConfig) -> Self {
-        self.apq = Some(config);
+        self.persisted_config = std::mem::take(&mut self.persisted_config).with_apq(config);
         self
     }
 
@@ -1599,7 +1694,7 @@ impl ServerBuilder {
     /// or GraphQL-over-HTTP Appendix A `documentId` and are never evicted by
     /// client traffic.
     pub fn trusted_operations(mut self, config: TrustedOperationsConfig) -> Self {
-        self.trusted_operations = Some(config);
+        self.persisted_config = std::mem::take(&mut self.persisted_config).with_trusted(config);
         self
     }
 
@@ -1611,7 +1706,7 @@ impl ServerBuilder {
     /// [`ServerBuilder::trusted_operations`], and do not share one instance
     /// across servers with different schemas.
     pub fn persisted_operations(mut self, persisted: Arc<PersistedOperations>) -> Self {
-        self.persisted_operations = Some(persisted);
+        self.persisted_config = std::mem::take(&mut self.persisted_config).with_explicit(persisted);
         self
     }
 
@@ -1638,17 +1733,19 @@ impl ServerBuilder {
     ///     .build()
     ///     .unwrap();
     /// ```
-    pub fn query<F, Out, M>(self, field_name: impl Into<String>, f: F) -> Self
+    pub fn query<F, Out, M>(mut self, field_name: impl Into<String>, f: F) -> Self
     where
         F: Fn(Ctx<'_>) -> Out + Send + Sync + 'static,
         M: marker::Sealed,
         Out: FieldOutput<M>,
     {
-        self.push_built_field(
+        use registrations::RegistrationSink as _;
+        self.record_built_field(
             Target::Root(OperationType::Query),
-            field_name,
+            field_name.into(),
             Out::into_built(f, marker::Token(())),
-        )
+        );
+        self
     }
 
     /// Register a named `async fn(&Ctx<'_>) -> Result<T, Error>` on the query
@@ -1669,18 +1766,20 @@ impl ServerBuilder {
     ///     .build()
     ///     .unwrap();
     /// ```
-    pub fn query_async_fn<F, T, M>(self, field_name: impl Into<String>, f: F) -> Self
+    pub fn query_async_fn<F, T, M>(mut self, field_name: impl Into<String>, f: F) -> Self
     where
         F: for<'a> AsyncCtxFn<'a>,
         for<'a> <F as AsyncCtxFn<'a>>::Fut: Future<Output = Result<T, Error>> + Send,
         M: marker::Sealed,
         T: FieldItem<M>,
     {
-        self.push_built_field(
+        use registrations::RegistrationSink as _;
+        self.record_built_field(
             Target::Root(OperationType::Query),
-            field_name,
+            field_name.into(),
             T::build_borrowing_async(f, marker::Token(())),
-        )
+        );
+        self
     }
 
     /// Register a named `async fn(&Ctx<'_>) -> Result<S, Error>` as the
@@ -1713,18 +1812,20 @@ impl ServerBuilder {
     ///     .build()
     ///     .unwrap();
     /// ```
-    pub fn subscription_async_fn<F, S>(self, field_name: impl Into<String>, f: F) -> Self
+    pub fn subscription_async_fn<F, S>(mut self, field_name: impl Into<String>, f: F) -> Self
     where
         F: for<'a> AsyncCtxFn<'a>,
         for<'a> <F as AsyncCtxFn<'a>>::Fut: Future<Output = Result<S, Error>> + Send,
         S: Stream + Send + 'static,
         S::Item: IntoEvent,
     {
-        self.push_built_subscribe_resolver(
+        use registrations::RegistrationSink as _;
+        self.record_built_subscribe(
             Target::Root(OperationType::Subscription),
-            field_name,
+            field_name.into(),
             build_subscription_async_fn(f),
-        )
+        );
+        self
     }
 
     /// Register a named `async fn(&EntityCtx<'_>, Representation) -> Result<T, Error>`
@@ -1763,12 +1864,14 @@ impl ServerBuilder {
     ///     .build()
     ///     .unwrap();
     /// ```
-    pub fn entity_async_fn<F, T>(self, type_name: impl Into<String>, f: F) -> Self
+    pub fn entity_async_fn<F, T>(mut self, type_name: impl Into<String>, f: F) -> Self
     where
         F: for<'a> AsyncEntityCtxFn<'a>,
         for<'a> <F as AsyncEntityCtxFn<'a>>::Fut: Future<Output = Result<T, Error>> + Send,
         T: IntoResolvedValue + Send + 'static,
     {
-        self.push_built_entity(type_name, build_entity_async_fn(f))
+        use registrations::RegistrationSink as _;
+        self.record_entity(type_name.into(), build_entity_async_fn(f).make);
+        self
     }
 }

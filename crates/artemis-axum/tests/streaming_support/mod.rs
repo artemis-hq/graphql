@@ -9,10 +9,36 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use artemis_server::stream::Stream;
 use artemis_server::{Error, Server, Value};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
+
+/// Shared `TypedObject` test double that panics during serialization.
+pub struct PanickingTyped(pub &'static str);
+
+impl artemis_core::TypedObject for PanickingTyped {
+    fn type_name(&self) -> &'static str {
+        "PanickingTyped"
+    }
+
+    fn field(&self, _name: &str) -> Option<artemis_core::ObjectField<'_>> {
+        None
+    }
+
+    fn to_value_object(&self) -> artemis_core::OrderedMap<String, Value> {
+        panic!("{}", self.0);
+    }
+
+    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+        self
+    }
+}
 
 /// What the subscription sources report.
 #[derive(Default)]
@@ -24,11 +50,17 @@ pub struct Probe {
     pub pulled: AtomicUsize,
     /// Feed subscriptions' senders.
     feeds: Mutex<Vec<mpsc::UnboundedSender<i64>>>,
+    /// Woken whenever `live` or `feeds` changes.
+    changed: Notify,
 }
 
 impl Probe {
     pub fn live(&self) -> usize {
         self.live.load(Ordering::SeqCst)
+    }
+
+    pub fn notify_changed(&self) {
+        self.changed.notify_waiters();
     }
 
     pub fn pulled(&self) -> usize {
@@ -38,6 +70,7 @@ impl Probe {
     /// Register a `feed` subscription sender.
     pub fn add_feed(&self, tx: mpsc::UnboundedSender<i64>) {
         self.feeds.lock().unwrap().push(tx);
+        self.changed.notify_waiters();
     }
 
     /// Send `n` to every open `feed` subscription; the number reached.
@@ -53,29 +86,82 @@ impl Probe {
         feeds.retain(|tx| !tx.is_closed());
         feeds.len()
     }
+
+    /// Wait until `self.live() == expected` without polling sleep loops.
+    pub async fn wait_live(&self, expected: usize) {
+        let fut = async {
+            loop {
+                let notified = self.changed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.live() == expected {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), fut)
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "timed out waiting for {expected} live source(s) (got {})",
+                    self.live()
+                )
+            });
+    }
+
+    /// Wait until `self.feeds() == expected` without polling sleep loops.
+    pub async fn wait_feeds(&self, expected: usize) {
+        let fut = async {
+            loop {
+                let notified = self.changed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.feeds() == expected {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), fut)
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "timed out waiting for {expected} active feed(s) (got {})",
+                    self.feeds()
+                )
+            });
+    }
+}
+
+/// Drop guard placed AFTER `inner` on [`Tracked`] so `inner` (e.g., an
+/// `mpsc::UnboundedReceiver`) drops and closes before `live` decrements and
+/// waiters are notified.
+struct LiveGuard(Arc<Probe>);
+
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        self.0.live.fetch_sub(1, Ordering::SeqCst);
+        self.0.changed.notify_waiters();
+    }
 }
 
 /// A source that counts itself alive while it exists.
 pub struct Tracked<S> {
     inner: S,
-    probe: Arc<Probe>,
     count_pulls: bool,
+    guard: LiveGuard,
 }
 
 impl<S> Tracked<S> {
     pub fn new(inner: S, probe: &Arc<Probe>, count_pulls: bool) -> Self {
         probe.live.fetch_add(1, Ordering::SeqCst);
+        probe.changed.notify_waiters();
         Self {
             inner,
-            probe: Arc::clone(probe),
             count_pulls,
+            guard: LiveGuard(Arc::clone(probe)),
         }
-    }
-}
-
-impl<S> Drop for Tracked<S> {
-    fn drop(&mut self) {
-        self.probe.live.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -85,7 +171,7 @@ impl<S: Stream + Unpin> Stream for Tracked<S> {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<S::Item>> {
         let item = Pin::new(&mut self.inner).poll_next(cx);
         if self.count_pulls && matches!(item, Poll::Ready(Some(_))) {
-            self.probe.pulled.fetch_add(1, Ordering::SeqCst);
+            self.guard.0.pulled.fetch_add(1, Ordering::SeqCst);
         }
         item
     }
@@ -220,7 +306,7 @@ pub fn server() -> (Server, Arc<Probe>) {
             let probe = Arc::clone(&probe);
             move |_| {
                 let (tx, rx) = mpsc::unbounded_channel();
-                probe.feeds.lock().unwrap().push(tx);
+                probe.add_feed(tx);
                 Ok(Tracked::new(Receiver(rx), &probe, true))
             }
         })

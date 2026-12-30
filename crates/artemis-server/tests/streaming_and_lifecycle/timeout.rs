@@ -13,46 +13,33 @@ use std::time::{Duration, Instant};
 use artemis_core::timeout::REQUEST_TIMEOUT_MESSAGE;
 use artemis_core::{
     ApqConfig, ExecutionInfo, ExecutionRequest, ExecutionResponse, FieldTimingInstrumentation,
-    Instrumentation, RequestAction, RequestContext, RequestEndContext, SchemaBuilder, Timer,
+    Instrumentation, RequestAction, RequestContext, RequestEndContext, SchemaBuilder,
     execute_document, is_timeout_response,
 };
 use artemis_dataloader::BatchLoader;
 use artemis_server::{Request, Server, Value, codes, stream, stream::Stream};
 
-struct DropFlag(Arc<AtomicBool>);
-impl Drop for DropFlag {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
-    }
-}
+use crate::common::{DropFlag, TokioTimer};
 
-struct TokioTimer;
-impl Timer for TokioTimer {
-    fn sleep(&self, duration: Duration) -> artemis_core::BoxFuture<'static, ()> {
-        Box::pin(tokio::time::sleep(duration))
-    }
-}
-
-/// Block the current thread until wall-clock time reaches or passes `deadline`.
-///
-/// Synchronous cooperative-cancellation tests check `Instant::now() >= deadline`,
-/// so looping on the remaining duration guarantees expiry without flaky sleep
-/// races.
-fn sleep_past_deadline(deadline: Option<Instant>) {
+/// Spin briefly until the real clock passes `deadline` so synchronous
+/// cooperative-cancellation tests exercise `Instant::now() >= deadline`
+/// without blocking worker threads in 100ms `std::thread::sleep` loops.
+fn wait_past_deadline(deadline: Option<Instant>) {
     let deadline = deadline.expect("timeout deadline configured");
-    while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
-        std::thread::sleep(rem.saturating_add(Duration::from_millis(1)));
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn async_resolver_is_dropped_immediately_on_timeout() {
     let dropped = Arc::new(AtomicBool::new(false));
     let d = Arc::clone(&dropped);
 
     let server = Server::builder()
         .sdl("type Query { slow: String! }")
-        .timeout(Some(Duration::from_millis(100)))
+        .timeout(Some(Duration::from_secs(1)))
+        .timer(TokioTimer)
         .query("slow", move |_| {
             let flag = DropFlag(Arc::clone(&d));
             async move {
@@ -64,10 +51,8 @@ async fn async_resolver_is_dropped_immediately_on_timeout() {
         .build()
         .unwrap();
 
-    assert_eq!(server.timeout(), Some(Duration::from_millis(100)));
-    let start = Instant::now();
+    assert_eq!(server.timeout(), Some(Duration::from_secs(1)));
     let resp = server.execute(Request::new("{ slow }")).await;
-    assert!(start.elapsed() < Duration::from_secs(2));
     assert!(is_timeout_response(&resp));
     assert!(resp.data.is_none());
     assert_eq!(resp.errors[0].message, REQUEST_TIMEOUT_MESSAGE);
@@ -130,11 +115,11 @@ async fn serial_mutation_aborts_before_starting_subsequent_fields() {
     // Sync m1 exceeds timeout -> sync m2 must never run.
     let server = Server::builder()
         .sdl("type Query { ok: Boolean } type Mutation { m1: Int! m2: Int! }")
-        .timeout(Some(Duration::from_millis(100)))
+        .timeout(Some(Duration::from_millis(5)))
         .query("ok", |_| Ok(true))
         .mutation("m1", move |ctx| {
             m1_flag.store(true, Ordering::SeqCst);
-            sleep_past_deadline(ctx.deadline());
+            wait_past_deadline(ctx.deadline());
             Ok(1)
         })
         .mutation("m2", move |_| {
@@ -186,9 +171,9 @@ async fn sync_parallel_fields_and_lists_abort_cooperatively() {
 
     let server = Server::builder()
         .sdl("type Query { a: Int! b: Int! items: [Item!]! } type Item { val: Int! }")
-        .timeout(Some(Duration::from_millis(100)))
+        .timeout(Some(Duration::from_millis(5)))
         .query("a", |ctx| {
-            sleep_past_deadline(ctx.deadline());
+            wait_past_deadline(ctx.deadline());
             Ok(1)
         })
         .query("b", move |_| {
@@ -202,7 +187,7 @@ async fn sync_parallel_fields_and_lists_abort_cooperatively() {
         })
         .resolver("Item", "val", move |ctx| {
             if items_counter.fetch_add(1, Ordering::SeqCst) == 0 {
-                sleep_past_deadline(ctx.deadline());
+                wait_past_deadline(ctx.deadline());
             }
             Ok(1)
         })
@@ -339,11 +324,11 @@ async fn federation_sync_entities_abort_on_timeout() {
 
     let server = Server::builder()
         .sdl(sdl)
-        .timeout(Some(Duration::from_millis(100)))
+        .timeout(Some(Duration::from_millis(5)))
         .query("ok", |_| Ok(true))
         .entity("SyncSlow", move |ctx, rep| {
             if sc.fetch_add(1, Ordering::SeqCst) == 0 {
-                sleep_past_deadline(ctx.deadline());
+                wait_past_deadline(ctx.deadline());
             }
             let id = rep.get("id").cloned().unwrap_or(Value::Null);
             Ok(Value::object([("id", id)]))
@@ -540,7 +525,7 @@ async fn instrumentation_runs_cancelled_hooks_inner_to_outer_on_sync_timeout() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let server = Server::builder()
         .sdl("type Query { slowSync: Int! nextSync: Int! }")
-        .timeout(Some(Duration::from_millis(100)))
+        .timeout(Some(Duration::from_millis(5)))
         .instrumentation(TraceInst {
             name: "outer",
             events: Arc::clone(&events),
@@ -551,7 +536,7 @@ async fn instrumentation_runs_cancelled_hooks_inner_to_outer_on_sync_timeout() {
         })
         .instrumentation(FieldTimingInstrumentation::new(true))
         .query("slowSync", |ctx| {
-            sleep_past_deadline(ctx.deadline());
+            wait_past_deadline(ctx.deadline());
             Ok(1)
         })
         .query("nextSync", |_| Ok(2))

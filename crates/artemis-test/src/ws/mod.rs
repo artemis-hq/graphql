@@ -601,16 +601,16 @@ impl WsClient {
         }
         match check::classify_client(&message) {
             check::ClientMsg::Subscribe(id) => {
-                if let Some(count) = s.subscribed.get_mut(id.as_ref()) {
+                if let Some(count) = s.subscribed.get_mut(id.as_str()) {
                     *count = count.saturating_add(1);
                 } else {
-                    s.subscribed.insert(id.into_owned(), 1);
+                    s.subscribed.insert(id, 1);
                 }
             }
             check::ClientMsg::Complete(id) => {
-                s.subscribed.remove(id.as_ref());
+                s.subscribed.remove(id.as_str());
             }
-            _ => {}
+            check::ClientMsg::Init | check::ClientMsg::CloseFrame | check::ClientMsg::Other => {}
         }
         s.to_server.push_back(message);
         if let Some(w) = s.server_reader.take() {

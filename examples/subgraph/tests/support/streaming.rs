@@ -1,9 +1,7 @@
-//! The example subgraphs' subscription over both transports, on a real
-//! loopback socket: `stockChanged` over Server-Sent Events (hyper client)
-//! and over WebSocket (`graphql-transport-ws`, tokio-tungstenite client),
-//! driven by `restock` mutations over HTTP. Shared by the three examples'
-//! tests (`#[path]`): [`transcript`] records everything a client sees, so
-//! two servers can be compared byte for byte.
+//! Loopback TCP streaming harness for `examples/subgraph/tests/streaming.rs`:
+//! drives `stockChanged` over Server-Sent Events (hyper client) and WebSocket
+//! (`graphql-transport-ws`, tokio-tungstenite client) alongside `restock`
+//! mutations and `@defer`/`@stream` incremental delivery over HTTP.
 
 #![allow(dead_code)]
 

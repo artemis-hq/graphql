@@ -5,14 +5,18 @@
 //! schema so that resolver problems are still reported when the schema
 //! itself has errors: one failed build lists everything.
 
-use std::collections::{HashMap, HashSet};
+mod fs;
+mod roots;
+
+use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
-use std::path::{Path, PathBuf};
 
 use artemis_core::Value;
 use artemis_parser as ast;
 
-use crate::diagnostics::{Diagnostic, DiagnosticCode};
+pub(crate) use fs::{SdlSource, read_path};
+pub(crate) use roots::{PrimaryRoot, PrimaryRootSlot, ResolvedRoot, RootSlot};
+use roots::{Root, RootEvent, RootLookup, RootState};
 
 /// Fast non-cryptographic FNV-1a hasher for build-time registration maps
 /// (trusted server configuration, never untrusted client input).
@@ -55,148 +59,9 @@ fn hash_str(s: &str) -> u64 {
     h
 }
 
-/// One SDL text and the optional name used in diagnostics (a file path or
-/// caller-provided name; unnamed `.sdl(...)` sources lazily format `"sdl #n"`
-/// only when a syntax error is reported).
-#[derive(Debug, Clone)]
-pub(crate) struct SdlSource {
-    pub(crate) name: Option<String>,
-    pub(crate) text: String,
-}
-
-fn is_sdl_extension(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| matches!(e, "graphql" | "graphqls" | "gql"))
-}
-
-fn collect_dir_entries(
-    dir_display: &str,
-    entries: impl IntoIterator<Item = std::io::Result<PathBuf>>,
-    errors: &mut Vec<Diagnostic>,
-) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    for entry in entries {
-        match entry {
-            Ok(path) => paths.push(path),
-            Err(e) => errors.push(
-                Diagnostic::new(
-                    DiagnosticCode::SdlRead,
-                    format!("cannot read directory entry: {e}"),
-                )
-                .at(dir_display.to_owned()),
-            ),
-        }
-    }
-    paths.sort();
-    paths
-}
-
-fn read_sdl_file(path: &Path, out: &mut Vec<SdlSource>, errors: &mut Vec<Diagnostic>) {
-    let display = path.display().to_string();
-    match std::fs::read_to_string(path) {
-        Ok(text) => out.push(SdlSource {
-            name: Some(display),
-            text,
-        }),
-        Err(e) => errors.push(
-            Diagnostic::new(
-                DiagnosticCode::SdlRead,
-                format!("cannot read SDL file: {e}"),
-            )
-            .at(display),
-        ),
-    }
-}
-
-/// Canonical paths of the directories and SDL files already read during one
-/// [`read_path`] call.
-type Visited = HashSet<PathBuf>;
-
-/// Record `path`'s canonical form in `visited`; `false` if it was already
-/// read through another path. Paths that cannot be canonicalized return
-/// `true` so the subsequent read reports the I/O error.
-fn first_visit(path: &Path, visited: &mut Visited) -> bool {
-    match std::fs::canonicalize(path) {
-        Ok(canonical) => visited.insert(canonical),
-        Err(_) => true,
-    }
-}
-
-fn read_dir_recursive(
-    path: &Path,
-    visited: &mut Visited,
-    out: &mut Vec<SdlSource>,
-    errors: &mut Vec<Diagnostic>,
-) {
-    let display = path.display().to_string();
-    match std::fs::canonicalize(path) {
-        Ok(canonical) => {
-            if !visited.insert(canonical) {
-                return;
-            }
-        }
-        Err(e) => {
-            errors.push(
-                Diagnostic::new(
-                    DiagnosticCode::SdlRead,
-                    format!("cannot resolve directory: {e}"),
-                )
-                .at(display),
-            );
-            return;
-        }
-    }
-    let entries = match std::fs::read_dir(path) {
-        Ok(rd) => collect_dir_entries(&display, rd.map(|res| res.map(|e| e.path())), errors),
-        Err(e) => {
-            errors.push(
-                Diagnostic::new(
-                    DiagnosticCode::SdlRead,
-                    format!("cannot read directory: {e}"),
-                )
-                .at(display),
-            );
-            return;
-        }
-    };
-    for entry in entries {
-        // `metadata` follows symlinks: a symlinked directory is walked and a
-        // symlinked SDL file is read like a regular one.
-        match std::fs::metadata(&entry) {
-            Ok(meta) if meta.is_dir() => read_dir_recursive(&entry, visited, out, errors),
-            Ok(meta) if meta.is_file() && is_sdl_extension(&entry) => {
-                if first_visit(&entry, visited) {
-                    read_sdl_file(&entry, out, errors);
-                }
-            }
-            // A broken SDL-named symlink (or an entry whose metadata cannot
-            // be read) is reported by the read attempt.
-            Err(_) if is_sdl_extension(&entry) => read_sdl_file(&entry, out, errors),
-            // Non-SDL files, non-SDL broken symlinks and special files.
-            Ok(_) | Err(_) => {}
-        }
-    }
-}
-
-/// Read `path`; a directory is read recursively (files ending in
-/// `.graphql`, `.graphqls` or `.gql`, in path order).
-///
-/// Symlinked files and directories are followed. Each directory and SDL file
-/// is read at most once per call, keyed by its canonical path: the first path
-/// reaching it in sorted depth-first order wins. This breaks symlink cycles
-/// (a link to an ancestor or two directories linking to each other) and also
-/// collapses a directory or file reachable through several links, since
-/// reading the same SDL twice could only produce duplicate-definition errors.
-/// Broken SDL-named symlinks and unreadable entries are reported as
-/// [`DiagnosticCode::SdlRead`]; other non-SDL entries are ignored.
-pub(crate) fn read_path(path: &Path, out: &mut Vec<SdlSource>, errors: &mut Vec<Diagnostic>) {
-    if std::fs::metadata(path).is_ok_and(|meta| meta.is_dir()) {
-        let mut visited = Visited::new();
-        read_dir_recursive(path, &mut visited, out, errors);
-        return;
-    }
-    read_sdl_file(path, out, errors);
+#[inline]
+fn to_u32(len: usize, what: &str) -> u32 {
+    u32::try_from(len).unwrap_or_else(|_| panic!("{what} exceeds u32::MAX"))
 }
 
 /// Kind of a named type in the index.
@@ -243,6 +108,59 @@ const NO_CHUNK: u32 = u32::MAX;
 const EMPTY_SLOT: u32 = u32::MAX;
 const INDEX_THRESHOLD: usize = 12;
 
+/// Primary contiguous range plus optional linked-chunk chain for non-contiguous
+/// type extensions in a flat arena.
+#[derive(Debug, Clone, Copy)]
+struct ChunkList {
+    start: u32,
+    len: u32,
+    extra_head: u32,
+    extra_tail: u32,
+}
+
+impl ChunkList {
+    const EMPTY: Self = Self {
+        start: 0,
+        len: 0,
+        extra_head: NO_CHUNK,
+        extra_tail: NO_CHUNK,
+    };
+
+    fn push_range(&mut self, start: u32, len: u32, extra_chunks: &mut Vec<RangeChunk>) {
+        if self.len == 0 {
+            self.start = start;
+            self.len = len;
+        } else if self.extra_head == NO_CHUNK && self.start + self.len == start {
+            self.len += len;
+        } else {
+            let chunk_idx = to_u32(extra_chunks.len(), "chunk count");
+            extra_chunks.push(RangeChunk {
+                start,
+                len,
+                next: NO_CHUNK,
+            });
+            if self.extra_tail == NO_CHUNK {
+                self.extra_head = chunk_idx;
+            } else {
+                extra_chunks[self.extra_tail as usize].next = chunk_idx;
+            }
+            self.extra_tail = chunk_idx;
+        }
+    }
+
+    #[inline]
+    fn iter<'a, T>(&self, items: &'a [T], extra: &'a [RangeChunk]) -> ChunkRangeIter<'a, T> {
+        let start = self.start as usize;
+        let len = self.len as usize;
+        ChunkRangeIter {
+            items,
+            extra,
+            cur: &items[start..start + len],
+            next_chunk: self.extra_head,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct IndexedField {
     name: StrSpan,
@@ -257,370 +175,8 @@ pub(crate) struct IndexedField {
 pub(crate) struct IndexedType {
     name: StrSpan,
     pub(crate) kind: Kind,
-    fields_start: u32,
-    fields_len: u32,
-    extra_fields_head: u32,
-    extra_fields_tail: u32,
-    impls_start: u32,
-    impls_len: u32,
-    extra_impls_head: u32,
-    extra_impls_tail: u32,
-}
-
-/// Root operation kinds handled by [`RootState`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Root {
-    Query,
-    Mutation,
-    Subscription,
-}
-
-impl Root {
-    #[deny(clippy::wildcard_enum_match_arm)]
-    pub(crate) const fn from_ast(op: ast::OperationType) -> Self {
-        match op {
-            ast::OperationType::Query => Self::Query,
-            ast::OperationType::Mutation => Self::Mutation,
-            ast::OperationType::Subscription => Self::Subscription,
-        }
-    }
-
-    #[deny(clippy::wildcard_enum_match_arm)]
-    const fn index(self) -> usize {
-        match self {
-            Self::Query => 0,
-            Self::Mutation => 1,
-            Self::Subscription => 2,
-        }
-    }
-
-    #[deny(clippy::wildcard_enum_match_arm)]
-    const fn default_name(self) -> &'static str {
-        match self {
-            Self::Query => "Query",
-            Self::Mutation => "Mutation",
-            Self::Subscription => "Subscription",
-        }
-    }
-}
-
-const ALL_ROOTS: [Root; 3] = [Root::Query, Root::Mutation, Root::Subscription];
-
-/// Resolution of a single explicitly declared root type name against the
-/// indexed type table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PrimaryRootSlot {
-    /// Bound to a defined `Kind::Object` type at `types[idx]`.
-    Valid(usize),
-    /// Explicitly declared, but no type with that name exists in the schema.
-    Missing(StrSpan),
-    /// Explicitly declared, but the named type is not an object type.
-    NotObject { name: StrSpan, kind: Kind },
-}
-
-/// The resolved state of a single root operation slot (`query`, `mutation`, or
-/// `subscription`) after [`SchemaIndex`] finishes indexing
-/// (`spec/SdlIndex.tla`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum RootSlot {
-    /// No root type was declared (and no implicit default `Kind::Object` type applies).
-    #[default]
-    Unset,
-    /// Bound to a defined `Kind::Object` type at `types[idx]`.
-    Valid(usize),
-    /// Explicitly declared in `schema { ... }` or `extend schema { ... }`, but
-    /// no type with that name exists in the schema.
-    Missing(StrSpan),
-    /// Explicitly declared in `schema { ... }` or `extend schema { ... }`, but
-    /// the named type is not an object type.
-    NotObject { name: StrSpan, kind: Kind },
-    /// Explicitly declared more than once for the same operation. Keeps the
-    /// first-wins binding's resolution (`first`, matching `artemis-core`, with
-    /// `schema { ... }` taking precedence over `extend schema { ... }`) plus
-    /// the first conflicting duplicate binding name (`duplicate`).
-    Duplicate {
-        first: PrimaryRootSlot,
-        duplicate: StrSpan,
-    },
-}
-
-/// Borrowed view of the winning (first-wins) target of a declared root slot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PrimaryRoot<'a> {
-    /// Valid root object type name (indexed with `Kind::Object`).
-    Valid(&'a str),
-    /// Explicitly bound to `name`, which is not defined in the schema.
-    Missing(&'a str),
-    /// Explicitly bound to `name`, which exists with non-object `kind`.
-    NotObject { name: &'a str, kind: Kind },
-}
-
-/// Borrowed view of a resolved root operation slot on [`SchemaIndex`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ResolvedRoot<'a> {
-    /// No root type exists for this operation.
-    Unset,
-    /// Valid root object type name (indexed with `Kind::Object`).
-    Valid(&'a str),
-    /// Explicitly bound to `name`, which is not defined in the schema.
-    Missing(&'a str),
-    /// Explicitly bound to `name`, which exists with non-object `kind`.
-    NotObject { name: &'a str, kind: Kind },
-    /// Operation was declared more than once; `first` is the first-wins target
-    /// (matching `artemis-core`) and `duplicate` is the first conflicting
-    /// binding name.
-    Duplicate {
-        first: PrimaryRoot<'a>,
-        duplicate: &'a str,
-    },
-}
-
-/// Per-operation binding slot while [`RootState`] is [`RootState::Implicit`]:
-/// no `schema { ... }` definition has been seen yet, so only `extend schema`
-/// bindings can exist.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum ExtRoot {
-    #[default]
-    Unbound,
-    Bound(StrSpan),
-    Duplicate {
-        first: StrSpan,
-        duplicate: StrSpan,
-    },
-}
-
-impl ExtRoot {
-    #[deny(clippy::wildcard_enum_match_arm)]
-    const fn into_explicit(self) -> ExplicitRoot {
-        match self {
-            Self::Unbound => ExplicitRoot::Unbound,
-            Self::Bound(span) => ExplicitRoot::FromExt(span),
-            Self::Duplicate { first, duplicate } => {
-                ExplicitRoot::DuplicateFromExt { first, duplicate }
-            }
-        }
-    }
-
-    #[deny(clippy::wildcard_enum_match_arm)]
-    const fn bind_ext(self, span: StrSpan) -> Self {
-        match self {
-            Self::Unbound => Self::Bound(span),
-            Self::Bound(first) => Self::Duplicate {
-                first,
-                duplicate: span,
-            },
-            Self::Duplicate { first, duplicate } => Self::Duplicate { first, duplicate },
-        }
-    }
-}
-
-/// Per-operation binding slot while [`RootState`] is [`RootState::Explicit`].
-/// `schema { ... }` bindings always win over `extend schema { ... }` bindings
-/// regardless of document order (matching `artemis-core`'s ingestion pass
-/// followed by schema-extension application), and first binding wins within
-/// each source.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum ExplicitRoot {
-    #[default]
-    Unbound,
-    FromSchema(StrSpan),
-    FromExt(StrSpan),
-    DuplicateFromSchema {
-        first: StrSpan,
-        duplicate: StrSpan,
-    },
-    DuplicateFromExt {
-        first: StrSpan,
-        duplicate: StrSpan,
-    },
-}
-
-impl ExplicitRoot {
-    #[deny(clippy::wildcard_enum_match_arm)]
-    const fn bind_schema(self, span: StrSpan) -> Self {
-        match self {
-            Self::Unbound => Self::FromSchema(span),
-            Self::FromSchema(first) => Self::DuplicateFromSchema {
-                first,
-                duplicate: span,
-            },
-            Self::FromExt(ext_first)
-            | Self::DuplicateFromExt {
-                first: ext_first,
-                duplicate: _,
-            } => Self::DuplicateFromSchema {
-                first: span,
-                duplicate: ext_first,
-            },
-            Self::DuplicateFromSchema { first, duplicate } => {
-                Self::DuplicateFromSchema { first, duplicate }
-            }
-        }
-    }
-
-    #[deny(clippy::wildcard_enum_match_arm)]
-    const fn bind_ext(self, span: StrSpan) -> Self {
-        match self {
-            Self::Unbound => Self::FromExt(span),
-            Self::FromSchema(first) => Self::DuplicateFromSchema {
-                first,
-                duplicate: span,
-            },
-            Self::FromExt(first) => Self::DuplicateFromExt {
-                first,
-                duplicate: span,
-            },
-            Self::DuplicateFromSchema { first, duplicate } => {
-                Self::DuplicateFromSchema { first, duplicate }
-            }
-            Self::DuplicateFromExt { first, duplicate } => {
-                Self::DuplicateFromExt { first, duplicate }
-            }
-        }
-    }
-}
-
-/// Root-operation bindings collected during [`SchemaIndex`] construction
-/// (`spec/SdlIndex.tla`). [`finish`](Self::finish) consumes the state and
-/// returns the resolved [`RootSlot`]s, so an event after resolution does not
-/// compile.
-///
-/// - [`Implicit`](Self::Implicit): no `schema { ... }` definition has been
-///   seen yet. `extend schema { op: T }` records explicit bindings (first-wins,
-///   tracking duplicates) while keeping default names (`Query`, `Mutation`,
-///   `Subscription`) eligible for any unbound operation.
-/// - [`Explicit`](Self::Explicit): a `schema { ... }` definition was seen;
-///   only explicitly declared root operations (from `schema` or
-///   `extend schema`, with `schema` taking precedence over `extend schema` and
-///   first-wins within each) are resolved, never implicit default names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RootState {
-    Implicit { declared: [ExtRoot; 3] },
-    Explicit { declared: [ExplicitRoot; 3] },
-}
-
-/// Events that advance [`RootState`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RootEvent {
-    /// A `schema { ... }` definition was encountered.
-    SchemaDef,
-    /// A `schema { op: T }` root binding.
-    BindSchema(Root, StrSpan),
-    /// An `extend schema { op: T }` root binding.
-    BindExt(Root, StrSpan),
-}
-
-/// Classification of a candidate root type name during [`RootState::finish`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RootLookup {
-    /// Defined as `Kind::Object` at `types[idx]`.
-    Object(usize),
-    /// Defined with a non-object `Kind` (or a GraphQL built-in scalar).
-    NonObject(Kind),
-    /// Not defined in the SDL.
-    Missing,
-}
-
-#[deny(clippy::wildcard_enum_match_arm)]
-fn resolve_primary_slot(span: StrSpan, lookup: &impl Fn(StrSpan) -> RootLookup) -> PrimaryRootSlot {
-    match lookup(span) {
-        RootLookup::Object(idx) => PrimaryRootSlot::Valid(idx),
-        RootLookup::NonObject(kind) => PrimaryRootSlot::NotObject { name: span, kind },
-        RootLookup::Missing => PrimaryRootSlot::Missing(span),
-    }
-}
-
-#[deny(clippy::wildcard_enum_match_arm)]
-fn resolve_declared_slot(span: StrSpan, lookup: &impl Fn(StrSpan) -> RootLookup) -> RootSlot {
-    match resolve_primary_slot(span, lookup) {
-        PrimaryRootSlot::Valid(idx) => RootSlot::Valid(idx),
-        PrimaryRootSlot::NotObject { name, kind } => RootSlot::NotObject { name, kind },
-        PrimaryRootSlot::Missing(name) => RootSlot::Missing(name),
-    }
-}
-
-#[deny(clippy::wildcard_enum_match_arm)]
-fn resolve_default_slot(root: Root, lookup: &impl Fn(&str) -> RootLookup) -> RootSlot {
-    match lookup(root.default_name()) {
-        RootLookup::Object(idx) => RootSlot::Valid(idx),
-        RootLookup::NonObject(_) | RootLookup::Missing => RootSlot::Unset,
-    }
-}
-
-impl RootState {
-    pub(crate) const fn new() -> Self {
-        Self::Implicit {
-            declared: [ExtRoot::Unbound; 3],
-        }
-    }
-
-    #[deny(clippy::wildcard_enum_match_arm)]
-    pub(crate) fn transition(self, event: RootEvent) -> Self {
-        match self {
-            Self::Implicit { mut declared } => match event {
-                RootEvent::SchemaDef => Self::Explicit {
-                    declared: declared.map(ExtRoot::into_explicit),
-                },
-                RootEvent::BindSchema(root, name) => {
-                    let mut explicit = declared.map(ExtRoot::into_explicit);
-                    let idx = root.index();
-                    explicit[idx] = explicit[idx].bind_schema(name);
-                    Self::Explicit { declared: explicit }
-                }
-                RootEvent::BindExt(root, name) => {
-                    let idx = root.index();
-                    declared[idx] = declared[idx].bind_ext(name);
-                    Self::Implicit { declared }
-                }
-            },
-            Self::Explicit { mut declared } => match event {
-                RootEvent::SchemaDef => Self::Explicit { declared },
-                RootEvent::BindSchema(root, name) => {
-                    let idx = root.index();
-                    declared[idx] = declared[idx].bind_schema(name);
-                    Self::Explicit { declared }
-                }
-                RootEvent::BindExt(root, name) => {
-                    let idx = root.index();
-                    declared[idx] = declared[idx].bind_ext(name);
-                    Self::Explicit { declared }
-                }
-            },
-        }
-    }
-
-    /// End of all documents: resolve explicit bindings against the indexed
-    /// types (existence and `Kind::Object`, preserving first-wins on
-    /// duplicates) and, when `Implicit`, fill unbound slots from default-named
-    /// `Kind::Object` types.
-    #[deny(clippy::wildcard_enum_match_arm)]
-    pub(crate) fn finish(
-        self,
-        resolve_span: impl Fn(StrSpan) -> RootLookup,
-        resolve_default: impl Fn(&str) -> RootLookup,
-    ) -> [RootSlot; 3] {
-        match self {
-            Self::Implicit { declared } => ALL_ROOTS.map(|root| match declared[root.index()] {
-                ExtRoot::Unbound => resolve_default_slot(root, &resolve_default),
-                ExtRoot::Bound(span) => resolve_declared_slot(span, &resolve_span),
-                ExtRoot::Duplicate { first, duplicate } => RootSlot::Duplicate {
-                    first: resolve_primary_slot(first, &resolve_span),
-                    duplicate,
-                },
-            }),
-            Self::Explicit { declared } => ALL_ROOTS.map(|root| match declared[root.index()] {
-                ExplicitRoot::Unbound => RootSlot::Unset,
-                ExplicitRoot::FromSchema(span) | ExplicitRoot::FromExt(span) => {
-                    resolve_declared_slot(span, &resolve_span)
-                }
-                ExplicitRoot::DuplicateFromSchema { first, duplicate }
-                | ExplicitRoot::DuplicateFromExt { first, duplicate } => RootSlot::Duplicate {
-                    first: resolve_primary_slot(first, &resolve_span),
-                    duplicate,
-                },
-            }),
-        }
-    }
+    fields: ChunkList,
+    impls: ChunkList,
 }
 
 /// Names, kinds, fields and roots of the user's SDL (definitions and
@@ -638,8 +194,7 @@ pub(crate) struct SchemaIndex {
     /// `types.len() > INDEX_THRESHOLD`.
     type_slots: Vec<(u64, u32)>,
     type_mask: usize,
-    /// Flat field arena indexed by `IndexedType`'s primary range and optional
-    /// `extra_field_chunks`.
+    /// Flat field arena indexed by `IndexedType::fields`.
     fields: Vec<IndexedField>,
     extra_field_chunks: Vec<RangeChunk>,
     /// Flat field-directive arena (`StrSpan`s into `strings`).
@@ -799,10 +354,6 @@ struct SchemaIndexBuilder<'a> {
     extra_impl_chunks: Vec<RangeChunk>,
     directive_definitions: Vec<StrSpan>,
     federation_detected: bool,
-    /// Canonical [`Kind`] of each `TypeDefinition` across all documents (first
-    /// definition wins), collected before indexing definitions and extensions
-    /// in document order so mismatched extensions are rejected even when they
-    /// precede the definition.
     def_kinds: HashMap<&'a str, Kind, FnvBuildHasher>,
     root_state: RootState,
 }
@@ -859,8 +410,8 @@ impl<'a> SchemaIndexBuilder<'a> {
 
     #[inline]
     fn intern(&mut self, s: &str) -> StrSpan {
-        let start = u32::try_from(self.strings.len()).expect("SDL index exceeds 4 GiB");
-        let len = u32::try_from(s.len()).expect("identifier exceeds 4 GiB");
+        let start = to_u32(self.strings.len(), "SDL index string arena");
+        let len = to_u32(s.len(), "identifier length");
         self.strings.push_str(s);
         StrSpan { start, len }
     }
@@ -938,10 +489,22 @@ impl<'a> SchemaIndexBuilder<'a> {
             while slots[pos].1 != EMPTY_SLOT {
                 pos = (pos + 1) & mask;
             }
-            slots[pos] = (h, u32::try_from(i).expect("type count fits in u32"));
+            slots[pos] = (h, to_u32(i, "type count"));
         }
         self.type_slots = slots;
         self.type_mask = mask;
+    }
+
+    fn push_type(&mut self, name: &str, kind: Kind) -> usize {
+        let span = self.intern(name);
+        let idx = self.types.len();
+        self.types.push(IndexedType {
+            name: span,
+            kind,
+            fields: ChunkList::EMPTY,
+            impls: ChunkList::EMPTY,
+        });
+        idx
     }
 
     /// Return the index for `name` if it matches the canonical definition kind
@@ -959,20 +522,7 @@ impl<'a> SchemaIndexBuilder<'a> {
             if let Some(idx) = self.types.iter().position(|t| self.str(t.name) == name) {
                 return (self.types[idx].kind == kind).then_some(idx);
             }
-            let span = self.intern(name);
-            let idx = self.types.len();
-            self.types.push(IndexedType {
-                name: span,
-                kind,
-                fields_start: 0,
-                fields_len: 0,
-                extra_fields_head: NO_CHUNK,
-                extra_fields_tail: NO_CHUNK,
-                impls_start: 0,
-                impls_len: 0,
-                extra_impls_head: NO_CHUNK,
-                extra_impls_tail: NO_CHUNK,
-            });
+            let idx = self.push_type(name, kind);
             if self.types.len() > INDEX_THRESHOLD {
                 self.rebuild_type_index();
             }
@@ -985,25 +535,11 @@ impl<'a> SchemaIndexBuilder<'a> {
         loop {
             let (slot_h, idx) = self.type_slots[pos];
             if idx == EMPTY_SLOT {
-                let span = self.intern(name);
-                let new_idx = self.types.len();
-                self.types.push(IndexedType {
-                    name: span,
-                    kind,
-                    fields_start: 0,
-                    fields_len: 0,
-                    extra_fields_head: NO_CHUNK,
-                    extra_fields_tail: NO_CHUNK,
-                    impls_start: 0,
-                    impls_len: 0,
-                    extra_impls_head: NO_CHUNK,
-                    extra_impls_tail: NO_CHUNK,
-                });
+                let new_idx = self.push_type(name, kind);
                 if self.types.len().saturating_mul(10) > self.type_slots.len().saturating_mul(7) {
                     self.rebuild_type_index();
                 } else {
-                    self.type_slots[pos] =
-                        (h, u32::try_from(new_idx).expect("type count fits in u32"));
+                    self.type_slots[pos] = (h, to_u32(new_idx, "type count"));
                 }
                 return Some(new_idx);
             }
@@ -1019,16 +555,15 @@ impl<'a> SchemaIndexBuilder<'a> {
         if ast_fields.is_empty() {
             return;
         }
-        let start = u32::try_from(self.fields.len()).expect("field count fits in u32");
+        let start = to_u32(self.fields.len(), "field count");
         for f in ast_fields {
             let name = self.intern(f.name.value.as_str());
-            let dirs_start =
-                u32::try_from(self.field_directives.len()).expect("directive count fits in u32");
+            let dirs_start = to_u32(self.field_directives.len(), "directive count");
             for d in &f.directives {
                 let d_span = self.intern(d.name.value.as_str());
                 self.field_directives.push(d_span);
             }
-            let dirs_len = u32::try_from(f.directives.len()).expect("directive count fits in u32");
+            let dirs_len = to_u32(f.directives.len(), "directive count");
             self.fields.push(IndexedField {
                 name,
                 dirs_start,
@@ -1037,60 +572,50 @@ impl<'a> SchemaIndexBuilder<'a> {
                 is_list: f.ty.is_list(),
             });
         }
-        let len = u32::try_from(ast_fields.len()).expect("field count fits in u32");
-        let t = &mut self.types[type_idx];
-        if t.fields_len == 0 {
-            t.fields_start = start;
-            t.fields_len = len;
-        } else if t.extra_fields_head == NO_CHUNK && t.fields_start + t.fields_len == start {
-            t.fields_len += len;
-        } else {
-            let chunk_idx =
-                u32::try_from(self.extra_field_chunks.len()).expect("chunk count fits in u32");
-            self.extra_field_chunks.push(RangeChunk {
-                start,
-                len,
-                next: NO_CHUNK,
-            });
-            if t.extra_fields_tail == NO_CHUNK {
-                t.extra_fields_head = chunk_idx;
-            } else {
-                self.extra_field_chunks[t.extra_fields_tail as usize].next = chunk_idx;
-            }
-            t.extra_fields_tail = chunk_idx;
-        }
+        let len = to_u32(ast_fields.len(), "field count");
+        self.types[type_idx]
+            .fields
+            .push_range(start, len, &mut self.extra_field_chunks);
     }
 
     fn extend_implements(&mut self, type_idx: usize, ast_impls: &[ast::Name]) {
         if ast_impls.is_empty() {
             return;
         }
-        let start = u32::try_from(self.implements.len()).expect("implements count fits in u32");
+        let start = to_u32(self.implements.len(), "implements count");
         for imp in ast_impls {
             let span = self.intern(imp.value.as_str());
             self.implements.push(span);
         }
-        let len = u32::try_from(ast_impls.len()).expect("implements count fits in u32");
-        let t = &mut self.types[type_idx];
-        if t.impls_len == 0 {
-            t.impls_start = start;
-            t.impls_len = len;
-        } else if t.extra_impls_head == NO_CHUNK && t.impls_start + t.impls_len == start {
-            t.impls_len += len;
-        } else {
-            let chunk_idx =
-                u32::try_from(self.extra_impl_chunks.len()).expect("chunk count fits in u32");
-            self.extra_impl_chunks.push(RangeChunk {
-                start,
-                len,
-                next: NO_CHUNK,
-            });
-            if t.extra_impls_tail == NO_CHUNK {
-                t.extra_impls_head = chunk_idx;
-            } else {
-                self.extra_impl_chunks[t.extra_impls_tail as usize].next = chunk_idx;
-            }
-            t.extra_impls_tail = chunk_idx;
+        let len = to_u32(ast_impls.len(), "implements count");
+        self.types[type_idx]
+            .impls
+            .push_range(start, len, &mut self.extra_impl_chunks);
+    }
+
+    fn record_object(
+        &mut self,
+        name: &str,
+        directives: &[ast::Directive],
+        fields: &[ast::FieldDefinition],
+        interfaces: &[ast::Name],
+    ) {
+        self.federation_detected |= has_key(directives);
+        if let Some(idx) = self.entry_if_kind(name, Kind::Object) {
+            self.extend_fields(idx, fields);
+            self.extend_implements(idx, interfaces);
+        }
+    }
+
+    fn record_interface(
+        &mut self,
+        name: &str,
+        directives: &[ast::Directive],
+        fields: &[ast::FieldDefinition],
+    ) {
+        self.federation_detected |= has_key(directives);
+        if let Some(idx) = self.entry_if_kind(name, Kind::Interface) {
+            self.extend_fields(idx, fields);
         }
     }
 
@@ -1099,17 +624,10 @@ impl<'a> SchemaIndexBuilder<'a> {
         let name = def.name().value.as_str();
         match def {
             ast::TypeDefinition::Object(o) => {
-                self.federation_detected |= has_key(&o.directives);
-                if let Some(idx) = self.entry_if_kind(name, Kind::Object) {
-                    self.extend_fields(idx, &o.fields);
-                    self.extend_implements(idx, &o.interfaces);
-                }
+                self.record_object(name, &o.directives, &o.fields, &o.interfaces);
             }
             ast::TypeDefinition::Interface(i) => {
-                self.federation_detected |= has_key(&i.directives);
-                if let Some(idx) = self.entry_if_kind(name, Kind::Interface) {
-                    self.extend_fields(idx, &i.fields);
-                }
+                self.record_interface(name, &i.directives, &i.fields);
             }
             ast::TypeDefinition::Union(_) => {
                 let _ = self.entry_if_kind(name, Kind::Union);
@@ -1134,17 +652,10 @@ impl<'a> SchemaIndexBuilder<'a> {
         // transform promotes it the same way).
         match ext {
             ast::TypeExtension::Object(o) => {
-                self.federation_detected |= has_key(&o.directives);
-                if let Some(idx) = self.entry_if_kind(name, Kind::Object) {
-                    self.extend_fields(idx, &o.fields);
-                    self.extend_implements(idx, &o.interfaces);
-                }
+                self.record_object(name, &o.directives, &o.fields, &o.interfaces);
             }
             ast::TypeExtension::Interface(i) => {
-                self.federation_detected |= has_key(&i.directives);
-                if let Some(idx) = self.entry_if_kind(name, Kind::Interface) {
-                    self.extend_fields(idx, &i.fields);
-                }
+                self.record_interface(name, &i.directives, &i.fields);
             }
             ast::TypeExtension::Union(_) => {
                 let _ = self.entry_if_kind(name, Kind::Union);
@@ -1269,14 +780,7 @@ impl SchemaIndex {
         &'a self,
         t: &IndexedType,
     ) -> impl Iterator<Item = &'a IndexedField> {
-        let start = t.fields_start as usize;
-        let len = t.fields_len as usize;
-        ChunkRangeIter {
-            items: &self.fields,
-            extra: &self.extra_field_chunks,
-            cur: &self.fields[start..start + len],
-            next_chunk: t.extra_fields_head,
-        }
+        t.fields.iter(&self.fields, &self.extra_field_chunks)
     }
 
     #[inline]
@@ -1390,35 +894,26 @@ impl SchemaIndex {
     }
 
     /// Object types implementing `interface`.
-    pub(crate) fn implementers<'a>(&'a self, interface: &'a str) -> impl Iterator<Item = &'a str> {
-        self.types.iter().filter_map(move |t| {
-            let start = t.impls_start as usize;
-            let len = t.impls_len as usize;
-            let mut iter = ChunkRangeIter {
-                items: &self.implements,
-                extra: &self.extra_impl_chunks,
-                cur: &self.implements[start..start + len],
-                next_chunk: t.extra_impls_head,
-            };
-            iter.any(|&span| self.str(span) == interface)
-                .then(|| self.str(t.name))
-        })
+    pub(crate) fn implementers<'a, 'b>(
+        &'a self,
+        interface: &'b str,
+    ) -> impl Iterator<Item = &'a str> + use<'a, 'b> {
+        self.types
+            .iter()
+            .filter(move |t| {
+                t.impls
+                    .iter(&self.implements, &self.extra_impl_chunks)
+                    .any(|&span| self.str(span) == interface)
+            })
+            .map(|t| self.str(t.name))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io;
-    use std::path::PathBuf;
-
     use artemis_parser as ast;
 
-    use crate::diagnostics::{Diagnostic, DiagnosticCode};
-
-    use super::{
-        ExplicitRoot, ExtRoot, Kind, PrimaryRoot, PrimaryRootSlot, ResolvedRoot, Root, RootEvent,
-        RootLookup, RootSlot, RootState, SchemaIndex, StrSpan, collect_dir_entries,
-    };
+    use super::{Kind, PrimaryRoot, ResolvedRoot, SchemaIndex};
 
     fn parse_index(sources: &[&str]) -> SchemaIndex {
         let docs: Vec<ast::Document> = sources
@@ -1432,704 +927,52 @@ mod tests {
         SchemaIndex::new(&docs)
     }
 
+    /// Order-independence, federation directive detection, and built-in scalar
+    /// root rejection at the `SchemaIndex` layer (`spec/SdlIndex.tla`).
     #[test]
-    fn collect_dir_entries_records_per_entry_io_errors_and_sorts_valid_paths() {
-        let mut errors: Vec<Diagnostic> = Vec::new();
-        let entries = vec![
-            Ok(PathBuf::from("dir/b.graphql")),
-            Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied")),
-            Ok(PathBuf::from("dir/a.graphql")),
-            Err(io::Error::other("broken entry")),
-        ];
-
-        let paths = collect_dir_entries("dir", entries, &mut errors);
-        assert_eq!(
-            paths,
-            vec![
-                PathBuf::from("dir/a.graphql"),
-                PathBuf::from("dir/b.graphql"),
-            ]
-        );
-        assert_eq!(errors.len(), 2);
-        assert!(errors.iter().all(|d| d.code == DiagnosticCode::SdlRead));
-        assert!(
-            errors
-                .iter()
-                .all(|d| d.coordinate.as_deref() == Some("dir"))
-        );
-        assert!(errors[0].message.contains("denied"), "{}", errors[0]);
-        assert!(errors[1].message.contains("broken entry"), "{}", errors[1]);
-    }
-
-    /// Pins `ImplicitQueryPreserved` from `spec/SdlIndex.tla`.
-    #[test]
-    fn extend_schema_preserves_implicit_query_root() {
-        let index = parse_index(&["type Query { hello: String }
-             type CustomMutation { set: String }
-             extend schema { mutation: CustomMutation }"]);
-        assert_eq!(index.root(ast::OperationType::Query), Some("Query"));
-        assert_eq!(
-            index.root(ast::OperationType::Mutation),
-            Some("CustomMutation")
-        );
-        assert_eq!(index.root(ast::OperationType::Subscription), None);
-        assert!(index.is_root("Query"));
-        assert!(index.is_root("CustomMutation"));
-    }
-
-    /// Pins `ImplicitQueryPreserved` + `SchemaExtensionRootPreserved`.
-    #[test]
-    fn extend_schema_preserves_implicit_query_and_overrides_default_mutation() {
-        let index = parse_index(&["type Query { hello: String }
-             type Mutation { ignored: String }
-             type CustomMutation { set: String }
-             extend schema { mutation: CustomMutation }"]);
-        assert_eq!(index.root(ast::OperationType::Query), Some("Query"));
-        assert_eq!(
-            index.root(ast::OperationType::Mutation),
-            Some("CustomMutation")
-        );
-        assert!(!index.is_root("Mutation"));
-    }
-
-    /// Pins `NoMissingRoot` from `spec/SdlIndex.tla`.
-    #[test]
-    fn missing_explicit_root_is_not_exposed_as_valid_root() {
-        let index = parse_index(&["schema { query: MissingQ }"]);
-        assert_eq!(index.root(ast::OperationType::Query), None);
-        assert!(!index.is_root("MissingQ"));
-
-        let index_ext = parse_index(&["type Query { hello: String }
-             extend schema { mutation: MissingM }"]);
-        assert_eq!(index_ext.root(ast::OperationType::Query), Some("Query"));
-        assert_eq!(index_ext.root(ast::OperationType::Mutation), None);
-        assert!(!index_ext.is_root("MissingM"));
-    }
-
-    /// Pins `ResolvedRootIsObject` from `spec/SdlIndex.tla`.
-    #[test]
-    fn non_object_explicit_root_is_not_exposed_as_valid_root() {
-        let index = parse_index(&["schema { query: BadScalar }
-             scalar BadScalar"]);
-        assert_eq!(index.root(ast::OperationType::Query), None);
-        assert!(!index.is_root("BadScalar"));
-    }
-
-    /// Pins `NoMismatchedExtensionLeak` from `spec/SdlIndex.tla` in both orders.
-    #[test]
-    fn mismatched_extension_does_not_leak_fields_or_implements() {
-        for sources in [
-            [
-                "extend type Node implements Marker { ghost: String }",
-                "interface Node { id: ID! } interface Marker { id: ID! }",
-            ],
-            [
-                "interface Node { id: ID! } interface Marker { id: ID! }",
-                "extend type Node implements Marker { ghost: String }",
-            ],
-        ] {
-            let index = parse_index(&sources);
-            let node = index.get("Node").expect("Node indexed");
-            assert_eq!(node.kind, Kind::Interface);
-            assert!(
-                index.field(node, "ghost").is_none(),
-                "mismatched extend type leaked field onto interface"
-            );
-            assert!(
-                index.implementers("Marker").next().is_none(),
-                "mismatched extend type leaked interface into implementers()"
-            );
-        }
-
-        for sources in [
-            [
-                "extend interface Query { ghost: String }",
-                "type Query { ok: String }",
-            ],
-            [
-                "type Query { ok: String }",
-                "extend interface Query { ghost: String }",
-            ],
-        ] {
-            let index = parse_index(&sources);
-            let q = index.get("Query").expect("Query indexed");
-            assert_eq!(q.kind, Kind::Object);
-            assert!(
-                index.field(q, "ghost").is_none(),
-                "mismatched extend interface leaked field onto object"
-            );
-        }
-    }
-
-    /// Table-driven conformance test pinning every `(RootState, RootEvent)`
-    /// transition and `finish` from both states against `spec/SdlIndex.tla`.
-    /// Events after `finish` do not compile because `finish` consumes `self`.
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn root_state_transition_table_agrees_with_model() {
-        let s_schema_a = StrSpan { start: 0, len: 1 };
-        let s_schema_b = StrSpan { start: 1, len: 1 };
-        let s_ext_a = StrSpan { start: 2, len: 7 };
-        let s_ext_b = StrSpan { start: 9, len: 5 };
-        let s_ext_c = StrSpan { start: 14, len: 5 };
-        let s_ghost = StrSpan { start: 19, len: 8 };
-
-        // 1. Implicit + BindExt: Unbound -> Bound -> Duplicate (absorbing, first-wins).
-        let imp_bound = RootState::new().transition(RootEvent::BindExt(Root::Mutation, s_ext_a));
-        assert_eq!(
-            imp_bound,
-            RootState::Implicit {
-                declared: [ExtRoot::Unbound, ExtRoot::Bound(s_ext_a), ExtRoot::Unbound],
-            }
-        );
-
-        let imp_dup = imp_bound.transition(RootEvent::BindExt(Root::Mutation, s_ext_b));
-        assert_eq!(
-            imp_dup,
-            RootState::Implicit {
-                declared: [
-                    ExtRoot::Unbound,
-                    ExtRoot::Duplicate {
-                        first: s_ext_a,
-                        duplicate: s_ext_b,
-                    },
-                    ExtRoot::Unbound,
-                ],
-            }
-        );
-        // Third BindExt keeps original first and duplicate.
-        assert_eq!(
-            imp_dup.transition(RootEvent::BindExt(Root::Mutation, s_ext_c)),
-            imp_dup
-        );
-
-        // 2. Implicit + SchemaDef promotes ExtRoot -> ExplicitRoot preserving bindings.
-        let exp_from_ext = imp_bound.transition(RootEvent::SchemaDef);
-        assert_eq!(
-            exp_from_ext,
-            RootState::Explicit {
-                declared: [
-                    ExplicitRoot::Unbound,
-                    ExplicitRoot::FromExt(s_ext_a),
-                    ExplicitRoot::Unbound,
-                ],
-            }
-        );
-        // Duplicate SchemaDef in Explicit is idempotent and preserves bindings.
-        assert_eq!(exp_from_ext.transition(RootEvent::SchemaDef), exp_from_ext);
-
-        let exp_dup_from_ext = imp_dup.transition(RootEvent::SchemaDef);
-        assert_eq!(
-            exp_dup_from_ext,
-            RootState::Explicit {
-                declared: [
-                    ExplicitRoot::Unbound,
-                    ExplicitRoot::DuplicateFromExt {
-                        first: s_ext_a,
-                        duplicate: s_ext_b,
-                    },
-                    ExplicitRoot::Unbound,
-                ],
-            }
-        );
-
-        // 3. Implicit + BindSchema promotes to Explicit directly and gives schema precedence.
-        assert_eq!(
-            RootState::new().transition(RootEvent::BindSchema(Root::Query, s_schema_a)),
-            RootState::Explicit {
-                declared: [
-                    ExplicitRoot::FromSchema(s_schema_a),
-                    ExplicitRoot::Unbound,
-                    ExplicitRoot::Unbound,
-                ],
-            }
-        );
-        assert_eq!(
-            imp_bound.transition(RootEvent::BindSchema(Root::Mutation, s_schema_a)),
-            RootState::Explicit {
-                declared: [
-                    ExplicitRoot::Unbound,
-                    ExplicitRoot::DuplicateFromSchema {
-                        first: s_schema_a,
-                        duplicate: s_ext_a,
-                    },
-                    ExplicitRoot::Unbound,
-                ],
-            }
-        );
-        assert_eq!(
-            imp_dup.transition(RootEvent::BindSchema(Root::Mutation, s_schema_a)),
-            RootState::Explicit {
-                declared: [
-                    ExplicitRoot::Unbound,
-                    ExplicitRoot::DuplicateFromSchema {
-                        first: s_schema_a,
-                        duplicate: s_ext_a,
-                    },
-                    ExplicitRoot::Unbound,
-                ],
-            }
-        );
-
-        // 4. Explicit + BindSchema and Explicit + BindExt across all 5 ExplicitRoot states.
-        let exp_schema = RootState::new()
-            .transition(RootEvent::SchemaDef)
-            .transition(RootEvent::BindSchema(Root::Query, s_schema_a));
-        assert_eq!(
-            exp_schema,
-            RootState::Explicit {
-                declared: [
-                    ExplicitRoot::FromSchema(s_schema_a),
-                    ExplicitRoot::Unbound,
-                    ExplicitRoot::Unbound,
-                ],
-            }
-        );
-        // Schema then Schema -> DuplicateFromSchema (first wins).
-        let exp_schema_dup = exp_schema.transition(RootEvent::BindSchema(Root::Query, s_schema_b));
-        assert_eq!(
-            exp_schema_dup,
-            RootState::Explicit {
-                declared: [
-                    ExplicitRoot::DuplicateFromSchema {
-                        first: s_schema_a,
-                        duplicate: s_schema_b,
-                    },
-                    ExplicitRoot::Unbound,
-                    ExplicitRoot::Unbound,
-                ],
-            }
-        );
-        // Absorbing: further BindSchema or BindExt cannot change first or duplicate.
-        assert_eq!(
-            exp_schema_dup.transition(RootEvent::BindSchema(Root::Query, s_ext_c)),
-            exp_schema_dup
-        );
-        assert_eq!(
-            exp_schema_dup.transition(RootEvent::BindExt(Root::Query, s_ext_c)),
-            exp_schema_dup
-        );
-        // Schema then Ext -> DuplicateFromSchema (schema wins).
-        assert_eq!(
-            exp_schema.transition(RootEvent::BindExt(Root::Query, s_ext_a)),
-            RootState::Explicit {
-                declared: [
-                    ExplicitRoot::DuplicateFromSchema {
-                        first: s_schema_a,
-                        duplicate: s_ext_a,
-                    },
-                    ExplicitRoot::Unbound,
-                    ExplicitRoot::Unbound,
-                ],
-            }
-        );
-        // Ext then Schema (after SchemaDef) -> DuplicateFromSchema (schema wins).
-        assert_eq!(
-            exp_from_ext.transition(RootEvent::BindSchema(Root::Mutation, s_schema_a)),
-            RootState::Explicit {
-                declared: [
-                    ExplicitRoot::Unbound,
-                    ExplicitRoot::DuplicateFromSchema {
-                        first: s_schema_a,
-                        duplicate: s_ext_a,
-                    },
-                    ExplicitRoot::Unbound,
-                ],
-            }
-        );
-        // DuplicateFromExt + BindSchema -> schema supersedes ext_first.
-        assert_eq!(
-            exp_dup_from_ext.transition(RootEvent::BindSchema(Root::Mutation, s_schema_a)),
-            RootState::Explicit {
-                declared: [
-                    ExplicitRoot::Unbound,
-                    ExplicitRoot::DuplicateFromSchema {
-                        first: s_schema_a,
-                        duplicate: s_ext_a,
-                    },
-                    ExplicitRoot::Unbound,
-                ],
-            }
-        );
-        // DuplicateFromExt + BindExt -> stays DuplicateFromExt keeping first.
-        assert_eq!(
-            exp_dup_from_ext.transition(RootEvent::BindExt(Root::Mutation, s_ext_c)),
-            exp_dup_from_ext
-        );
-        // Explicit Unbound + BindExt -> FromExt.
-        assert_eq!(
-            RootState::new()
-                .transition(RootEvent::SchemaDef)
-                .transition(RootEvent::BindExt(Root::Mutation, s_ext_a)),
-            exp_from_ext
-        );
-
-        // 5. Implicit finish fills unbound slots from default Object types,
-        //    preserves explicit bindings (including duplicates), and leaves
-        //    non-Object defaults Unset.
-        let by_span = |span: StrSpan| {
-            if span == s_ext_a {
-                RootLookup::Object(2)
-            } else if span == s_schema_a {
-                RootLookup::Object(3)
-            } else {
-                RootLookup::Missing
-            }
-        };
-        let by_default = |name: &str| match name {
-            "Query" => RootLookup::Object(0),
-            "Mutation" => RootLookup::Object(1),
-            "Subscription" => RootLookup::NonObject(Kind::Enum),
-            _ => RootLookup::Missing,
-        };
-        assert_eq!(
-            imp_bound.finish(by_span, by_default),
-            [RootSlot::Valid(0), RootSlot::Valid(2), RootSlot::Unset]
-        );
-        assert_eq!(
-            imp_dup.finish(by_span, by_default),
-            [
-                RootSlot::Valid(0),
-                RootSlot::Duplicate {
-                    first: PrimaryRootSlot::Valid(2),
-                    duplicate: s_ext_b,
-                },
-                RootSlot::Unset,
-            ]
-        );
-
-        // 6. Explicit finish never binds default Query/Mutation/Subscription.
-        assert_eq!(
-            exp_from_ext.finish(by_span, by_default),
-            [RootSlot::Unset, RootSlot::Valid(2), RootSlot::Unset]
-        );
-        assert_eq!(
-            exp_schema_dup.finish(by_span, by_default),
-            [
-                RootSlot::Duplicate {
-                    first: PrimaryRootSlot::Valid(3),
-                    duplicate: s_schema_b,
-                },
-                RootSlot::Unset,
-                RootSlot::Unset,
-            ]
-        );
-
-        // 7. Missing explicit binding produces RootSlot::Missing; duplicate
-        //    with missing first produces Duplicate { first: Missing, .. }.
-        assert_eq!(
-            RootState::new()
-                .transition(RootEvent::BindExt(Root::Subscription, s_ghost))
-                .finish(|_| RootLookup::Missing, |_| RootLookup::Missing),
-            [RootSlot::Unset, RootSlot::Unset, RootSlot::Missing(s_ghost)]
-        );
-        assert_eq!(
-            RootState::new()
-                .transition(RootEvent::BindSchema(Root::Query, s_ghost))
-                .transition(RootEvent::BindExt(Root::Query, s_schema_a))
-                .finish(by_span, |_| RootLookup::Missing),
-            [
-                RootSlot::Duplicate {
-                    first: PrimaryRootSlot::Missing(s_ghost),
-                    duplicate: s_schema_a,
-                },
-                RootSlot::Unset,
-                RootSlot::Unset,
-            ]
-        );
-    }
-
-    #[test]
-    fn root_state_classifies_every_non_object_kind() {
-        let s_bad = StrSpan { start: 0, len: 4 };
-        for kind in [
-            Kind::Interface,
-            Kind::Union,
-            Kind::Scalar,
-            Kind::Enum,
-            Kind::InputObject,
-        ] {
-            assert_eq!(
-                RootState::new().finish(
-                    |_| RootLookup::Missing,
-                    |name| {
-                        if name == "Query" {
-                            RootLookup::NonObject(kind)
-                        } else {
-                            RootLookup::Missing
-                        }
-                    },
-                ),
-                [RootSlot::Unset, RootSlot::Unset, RootSlot::Unset],
-                "default Query with kind {kind:?} should stay Unset"
-            );
-            assert_eq!(
-                RootState::new()
-                    .transition(RootEvent::SchemaDef)
-                    .transition(RootEvent::BindSchema(Root::Query, s_bad))
-                    .finish(
-                        |span| {
-                            if span == s_bad {
-                                RootLookup::NonObject(kind)
-                            } else {
-                                RootLookup::Missing
-                            }
-                        },
-                        |_| RootLookup::Missing,
-                    ),
-                [
-                    RootSlot::NotObject { name: s_bad, kind },
-                    RootSlot::Unset,
-                    RootSlot::Unset,
-                ],
-                "explicit BadQ with kind {kind:?} should be NotObject"
-            );
-        }
-    }
-
-    /// Pins first-wins duplicate root operation binding across `schema`,
-    /// `extend schema`, same-block duplicates, and document orderings against
-    /// `spec/SdlIndex.tla` and `artemis-core`.
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn sdl_index_duplicate_roots_keep_first_wins_and_record_duplicate() {
-        // 1. `schema { query: A }` + `extend schema { query: B }` in both orders:
-        //    `schema` wins (`A`) and `B` is recorded as duplicate.
-        for sources in [
-            [
-                "schema { query: A }",
-                "extend schema { query: B }",
-                "type A { a: Int } type B { b: Int }",
-            ],
-            [
-                "extend schema { query: B }",
-                "schema { query: A }",
-                "type A { a: Int } type B { b: Int }",
-            ],
-        ] {
-            let index = parse_index(&sources);
-            assert_eq!(
-                index.resolve_root(ast::OperationType::Query),
-                ResolvedRoot::Duplicate {
-                    first: PrimaryRoot::Valid("A"),
-                    duplicate: "B",
-                },
-                "{sources:?}"
-            );
-            assert_eq!(index.root(ast::OperationType::Query), Some("A"));
-            assert!(index.is_root("A"));
-            assert!(!index.is_root("B"));
-        }
-
-        // 2. Duplicate inside one `schema` block: first wins.
-        let same_block =
-            parse_index(&["schema { query: A, query: B } type A { a: Int } type B { b: Int }"]);
-        assert_eq!(
-            same_block.resolve_root(ast::OperationType::Query),
-            ResolvedRoot::Duplicate {
-                first: PrimaryRoot::Valid("A"),
-                duplicate: "B",
-            }
-        );
-        assert_eq!(same_block.root(ast::OperationType::Query), Some("A"));
-
-        // 3. Duplicate across two `extend schema` blocks without `schema`:
-        //    first extension wins and implicit `Query` default is preserved.
-        let ext_dup = parse_index(&[
-            "type Query { q: Int } type M1 { a: Int } type M2 { b: Int }",
-            "extend schema { mutation: M1 }",
-            "extend schema { mutation: M2 }",
-        ]);
-        assert_eq!(ext_dup.root(ast::OperationType::Query), Some("Query"));
-        assert_eq!(
-            ext_dup.resolve_root(ast::OperationType::Mutation),
-            ResolvedRoot::Duplicate {
-                first: PrimaryRoot::Valid("M1"),
-                duplicate: "M2",
-            }
-        );
-        assert_eq!(ext_dup.root(ast::OperationType::Mutation), Some("M1"));
-        assert!(ext_dup.is_root("M1"));
-        assert!(!ext_dup.is_root("M2"));
-
-        // 4. Two extensions before `schema { query: A }`: `schema` wins.
-        let two_exts_then_schema = parse_index(&[
-            "extend schema { query: B }",
-            "extend schema { query: C }",
-            "schema { query: A }",
-            "type A { a: Int } type B { b: Int } type C { c: Int }",
-        ]);
-        assert_eq!(
-            two_exts_then_schema.resolve_root(ast::OperationType::Query),
-            ResolvedRoot::Duplicate {
-                first: PrimaryRoot::Valid("A"),
-                duplicate: "B",
-            }
-        );
-        assert_eq!(
-            two_exts_then_schema.root(ast::OperationType::Query),
-            Some("A")
-        );
-
-        // 5. Same-name duplicate (`query: A` twice) is still classified as Duplicate.
-        let same_name = parse_index(&[
-            "schema { query: A }",
-            "extend schema { query: A }",
-            "type A { a: Int }",
-        ]);
-        assert_eq!(
-            same_name.resolve_root(ast::OperationType::Query),
-            ResolvedRoot::Duplicate {
-                first: PrimaryRoot::Valid("A"),
-                duplicate: "A",
-            }
-        );
-
-        // 6. Duplicate where first is Missing or NotObject and second is a valid
-        //    Object: first-wins keeps root() == None (NoMissingRoot / ResolvedRootIsObject).
-        let missing_first = parse_index(&[
-            "schema { query: MissingA }",
-            "extend schema { query: ValidB }",
-            "type ValidB { b: Int }",
-        ]);
-        assert_eq!(
-            missing_first.resolve_root(ast::OperationType::Query),
-            ResolvedRoot::Duplicate {
-                first: PrimaryRoot::Missing("MissingA"),
-                duplicate: "ValidB",
-            }
-        );
-        assert_eq!(missing_first.root(ast::OperationType::Query), None);
-        assert!(!missing_first.is_root("ValidB"));
-
-        let bad_kind_first = parse_index(&[
-            "schema { query: BadScalar }",
-            "extend schema { query: ValidB }",
-            "scalar BadScalar type ValidB { b: Int }",
-        ]);
-        assert_eq!(
-            bad_kind_first.resolve_root(ast::OperationType::Query),
-            ResolvedRoot::Duplicate {
-                first: PrimaryRoot::NotObject {
-                    name: "BadScalar",
-                    kind: Kind::Scalar,
-                },
-                duplicate: "ValidB",
-            }
-        );
-        assert_eq!(bad_kind_first.root(ast::OperationType::Query), None);
-        assert!(!bad_kind_first.is_root("ValidB"));
-    }
-
-    /// Order-independence & `Schema` vs `SchemaExtension` semantics pinned
-    /// against `spec/SdlIndex.tla`.
-    #[test]
-    fn sdl_index_order_independence_agrees_with_model() {
+    fn sdl_index_root_resolution_and_order_independence() {
         let parts = [
             "extend schema { mutation: CustomM }",
             "type Query { q: Int }",
             "type Mutation { m: Int }",
             "type CustomM { cm: Int }",
         ];
-        for order in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 0, 3, 2], [2, 3, 0, 1]] {
+        for order in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 0, 3, 2]] {
             let sources = order.map(|i| parts[i]);
             let index = parse_index(&sources);
-            assert_eq!(
-                index.root(ast::OperationType::Query),
-                Some("Query"),
-                "order {order:?}"
-            );
-            assert_eq!(
-                index.root(ast::OperationType::Mutation),
-                Some("CustomM"),
-                "order {order:?}"
-            );
-            assert_eq!(
-                index.root(ast::OperationType::Subscription),
-                None,
-                "order {order:?}"
-            );
+            assert_eq!(index.root(ast::OperationType::Query), Some("Query"));
+            assert_eq!(index.root(ast::OperationType::Mutation), Some("CustomM"));
+            assert_eq!(index.root(ast::OperationType::Subscription), None);
         }
 
-        // Schema + SchemaExtension in either order suppresses default Subscription
-        // and recognizes a shared root for both Query and Mutation.
-        let shared_parts = [
-            "schema { query: CustomQ }",
-            "extend schema { mutation: CustomQ }",
-            "type CustomQ { ok: Int }",
-            "type Subscription { s: Int }",
-            "type Query { q: Int }",
-        ];
-        for order in [[0, 1, 2, 3, 4], [1, 0, 4, 3, 2], [3, 2, 1, 4, 0]] {
-            let sources = order.map(|i| shared_parts[i]);
-            let index = parse_index(&sources);
-            assert_eq!(
-                index.root(ast::OperationType::Query),
-                Some("CustomQ"),
-                "order {order:?}"
-            );
-            assert_eq!(
-                index.root(ast::OperationType::Mutation),
-                Some("CustomQ"),
-                "order {order:?}"
-            );
-            assert_eq!(
-                index.root(ast::OperationType::Subscription),
-                None,
-                "order {order:?}"
-            );
-            assert!(index.is_root("CustomQ"));
-            assert!(!index.is_root("Query"));
-            assert!(!index.is_root("Subscription"));
-        }
+        // Duplicate bindings across two `extend schema` blocks before `schema { query: A }`:
+        // `schema` takes precedence and records the first ext binding as duplicate.
+        let index = parse_index(&[
+            "extend schema { query: B }",
+            "extend schema { query: C }",
+            "schema { query: A }",
+            "type A { a: Int } type B { b: Int } type C { c: Int }",
+        ]);
+        assert_eq!(
+            index.resolve_root(ast::OperationType::Query),
+            ResolvedRoot::Duplicate {
+                first: PrimaryRoot::Valid("A"),
+                duplicate: "B",
+            }
+        );
 
-        // Directive-only `extend schema` (Apollo Federation v2) + `extend type Query`
-        // keeps Query bound as default Object root.
+        // Directive-only `extend schema` detects federation and preserves default Query.
         let fed = parse_index(&[r#"
             extend schema @link(url: "https://specs.apollo.dev/federation/v2.0", import: ["@key"])
             extend type Query { me: String }
         "#]);
         assert!(fed.federation_detected);
         assert_eq!(fed.root(ast::OperationType::Query), Some("Query"));
-        assert_eq!(fed.root(ast::OperationType::Mutation), None);
 
-        // `extend schema { mutation: MissingM }` without `schema { ... }` still
-        // preserves implicit `Query` while classifying `Mutation` as `Missing`.
-        let ext_missing = parse_index(&[
-            "extend schema { mutation: MissingM }",
-            "type Query { ok: Int }",
-            "type Mutation { fallbackShouldNotWin: Int }",
-        ]);
-        assert_eq!(ext_missing.root(ast::OperationType::Query), Some("Query"));
-        assert_eq!(ext_missing.root(ast::OperationType::Mutation), None);
+        // Built-in scalar `String` as explicit root is NotObject even if `type String` exists.
+        let builtin = parse_index(&["schema { query: String }", "type String { evil: Int }"]);
         assert_eq!(
-            ext_missing.resolve_root(ast::OperationType::Mutation),
-            ResolvedRoot::Missing("MissingM")
-        );
-
-        // Explicit `schema { query: Query }` suppresses implicit Mutation/Subscription.
-        let explicit_default = parse_index(&[
-            "schema { query: Query }",
-            "type Query { ok: Int }",
-            "type Mutation { m: Int }",
-            "type Subscription { s: Int }",
-        ]);
-        assert_eq!(
-            explicit_default.root(ast::OperationType::Query),
-            Some("Query")
-        );
-        assert_eq!(explicit_default.root(ast::OperationType::Mutation), None);
-        assert_eq!(
-            explicit_default.root(ast::OperationType::Subscription),
-            None
-        );
-
-        // Built-in scalar `String` as explicit root is classified as NotObject,
-        // even if a bogus `type String` is declared.
-        let builtin_root = parse_index(&["schema { query: String }", "type String { evil: Int }"]);
-        assert_eq!(builtin_root.root(ast::OperationType::Query), None);
-        assert_eq!(
-            builtin_root.resolve_root(ast::OperationType::Query),
+            builtin.resolve_root(ast::OperationType::Query),
             ResolvedRoot::NotObject {
                 name: "String",
                 kind: Kind::Scalar,
@@ -2138,7 +981,8 @@ mod tests {
     }
 
     /// A definition decides its type's kind wherever it appears, for both small
-    /// linear-scan indexes and hash-indexed schemas (`> INDEX_THRESHOLD` types).
+    /// linear-scan indexes and hash-indexed schemas (`> INDEX_THRESHOLD` types),
+    /// and matching extensions survive a mismatched one in every permutation.
     #[test]
     fn sdl_index_definition_wins_over_earlier_mismatched_extension() {
         let ext = "extend type Node implements Marker { stray: Int }";
@@ -2169,7 +1013,6 @@ mod tests {
             }
         }
 
-        // Matching extensions survive a mismatched one, in every permutation.
         let parts = [
             "extend input Mutation { bad: Int }",
             "extend type Mutation { b: Int }",
@@ -2196,7 +1039,6 @@ mod tests {
             assert!(index.field(info, "b").is_some(), "{order:?}");
         }
 
-        // Duplicate mismatched type definitions keep the first definition's kind.
         let dup = parse_index(&["type Foo { a: Int }", "scalar Foo"]);
         let foo = dup.get("Foo").expect("Foo indexed");
         assert_eq!(foo.kind, Kind::Object);

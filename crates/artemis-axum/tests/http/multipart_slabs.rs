@@ -129,29 +129,11 @@ async fn bodies_are_the_framed_payloads_whatever_the_consumer_keeps() {
 /// part, and terminate with the close delimiter.
 #[tokio::test]
 async fn a_serialization_panic_ends_multipart_cleanly() {
-    use std::any::Any;
     use std::sync::Arc;
 
-    use artemis_core::{ObjectField, OrderedMap, TypedObject};
+    use artemis_core::TypedObject;
 
-    struct PanickingTyped;
-    impl TypedObject for PanickingTyped {
-        fn type_name(&self) -> &'static str {
-            "PanickingTyped"
-        }
-        fn field(&self, _name: &str) -> Option<ObjectField<'_>> {
-            None
-        }
-        fn to_value_object(&self) -> OrderedMap<String, Value> {
-            panic!("boom during multipart serialization");
-        }
-        fn as_any(&self) -> &(dyn Any + Send + Sync) {
-            self
-        }
-        fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
-            self
-        }
-    }
+    use crate::common::PanickingTyped;
 
     let srv = Server::builder()
         .sdl("scalar Json type Query { hello: String! boom: Json! }")
@@ -162,7 +144,10 @@ async fn a_serialization_panic_ends_multipart_cleanly() {
                 ("pad", Value::from("a".repeat(3000))),
                 (
                     "boom",
-                    Value::Typed(Arc::new(PanickingTyped) as Arc<dyn TypedObject>),
+                    Value::Typed(
+                        Arc::new(PanickingTyped("boom during multipart serialization"))
+                            as Arc<dyn TypedObject>,
+                    ),
                 ),
             ]))
         })

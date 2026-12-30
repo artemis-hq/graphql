@@ -1,5 +1,9 @@
 //! [`GraphQL`]: the GraphQL-over-HTTP `tower::Service`.
 
+mod body;
+mod context_chain;
+mod hooks;
+
 use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
@@ -8,27 +12,33 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use artemis_core::{TimeoutBudget, TimeoutFuture, Timer, resolve_timeout};
-use artemis_server::{
-    Request, Server, persisted_query_not_supported_response, request_timeout_response,
-};
+use artemis_core::{TimeoutBudget, resolve_timeout};
+use artemis_server::{Request, Server, persisted_query_not_supported_response};
 #[cfg(feature = "graphiql")]
 use axum::response::IntoResponse;
 use axum::response::Response;
 use bytes::Bytes;
-use http::header::CONTENT_LENGTH;
 use http::request::Parts;
-use http::{HeaderMap, HeaderValue, Method};
-use http_body_util::{BodyExt, LengthLimitError, Limited};
+use http::{HeaderMap, Method};
 
+use self::body::{
+    decode_post_body, maybe_without_body, parse_content_length, read_body,
+    read_body_with_timeout_boxed,
+};
+use self::context_chain::{RequestParts, resolve_context};
+pub(crate) use self::hooks::{
+    AsyncBorrowedContextFn, AsyncContextFn, BorrowedContextHook, ContextHook,
+};
+use self::hooks::{
+    BoxError, BoxFuture, ContextHookRegistration, ContextHooks, HookList, HookListRegistration,
+    ResponseHook, ResponseHooks, ResponseSerializeHook, ResponseSerializeHooks,
+};
 use crate::extract::{
-    GetParams, body_event, decode_get, early_rejection, federated_tracing_request, finish_decoding,
-    query_event,
+    decode_get, early_rejection, federated_tracing_request, finish_decoding, query_event,
 };
 use crate::hook::{ContextOutput, marker};
 use crate::lifecycle::{
-    Delivery, Event, Failure, MethodKind, Outcome, Reply, Stage, TimeoutPolicy,
-    clamp_request_budget, negotiate,
+    Delivery, Event, Failure, MethodKind, Outcome, Reply, Stage, TimeoutPolicy, negotiate,
 };
 use crate::params;
 use crate::rejection::GraphQLRejection;
@@ -43,243 +53,27 @@ pub const DEFAULT_BODY_LIMIT: usize = 2 * 1024 * 1024;
 #[cfg(feature = "sse")]
 pub const DEFAULT_SSE_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(12);
 
-type BoxError = Box<dyn std::error::Error + Send + Sync>;
-type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
-
-pub(crate) type SyncContextFn = dyn Fn(Parts, Request) -> Result<Request, Response> + Send + Sync;
-pub(crate) type AsyncContextFn =
-    dyn Fn(Parts, Request) -> BoxFuture<Result<Request, Response>> + Send + Sync;
-pub(crate) type SyncBorrowedContextFn =
-    dyn Fn(&Parts, Request) -> Result<Request, Response> + Send + Sync;
-pub(crate) type AsyncBorrowedContextFn =
-    dyn Fn(&Parts, Request) -> BoxFuture<Result<Request, Response>> + Send + Sync;
-pub(crate) type ResponseHook = dyn Fn(&artemis_server::Response, &mut Response) + Send + Sync;
-pub(crate) type ResponseSerializeHook =
-    dyn Fn(&artemis_server::Response, &ResponseSerializeMetrics, &mut Response) + Send + Sync;
-
 #[derive(Clone)]
-pub(crate) enum ContextHook {
-    Sync(Arc<SyncContextFn>),
-    Async(Arc<AsyncContextFn>),
-}
-
-#[derive(Clone)]
-pub(crate) enum BorrowedContextHook {
-    Sync(Arc<SyncBorrowedContextFn>),
-    Async(Arc<AsyncBorrowedContextFn>),
-}
-
-/// Configured context hook chain for a [`GraphQL`] endpoint.
-#[derive(Clone)]
-pub(crate) enum ContextHooks {
-    /// No context hooks registered: `Parts` is not captured into async state.
-    None,
-    /// Single owned-`Parts` hook registered via [`GraphQL::context`].
-    Owned(ContextHook),
-    /// One or more borrowed-`&Parts` hooks registered via [`GraphQL::and_context`].
-    Borrowed(Arc<[BorrowedContextHook]>),
-    /// One or more borrowed-`&Parts` hooks (run first, in registration order)
-    /// followed by a trailing owned-`Parts` hook from an earlier [`GraphQL::context`].
-    BorrowedThenOwned {
-        borrowed: Arc<[BorrowedContextHook]>,
-        owned: ContextHook,
-    },
-}
-
-pub(crate) enum ContextHookRegistration {
-    ReplaceOwned(ContextHook),
-    AppendBorrowed(BorrowedContextHook),
-}
-
-impl ContextHooks {
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        matches!(self, Self::None)
-    }
-
-    #[deny(clippy::wildcard_enum_match_arm)]
-    pub(crate) fn register(self, event: ContextHookRegistration) -> Self {
-        match self {
-            Self::None => match event {
-                ContextHookRegistration::ReplaceOwned(owned) => Self::Owned(owned),
-                ContextHookRegistration::AppendBorrowed(hook) => Self::Borrowed(Arc::from([hook])),
-            },
-            Self::Owned(existing_owned) => match event {
-                ContextHookRegistration::ReplaceOwned(owned) => Self::Owned(owned),
-                ContextHookRegistration::AppendBorrowed(hook) => Self::BorrowedThenOwned {
-                    borrowed: Arc::from([hook]),
-                    owned: existing_owned,
-                },
-            },
-            Self::Borrowed(existing) => match event {
-                ContextHookRegistration::ReplaceOwned(owned) => Self::Owned(owned),
-                ContextHookRegistration::AppendBorrowed(hook) => {
-                    Self::Borrowed(append_arc_slice(&existing, hook))
-                }
-            },
-            Self::BorrowedThenOwned {
-                borrowed,
-                owned: existing_owned,
-            } => match event {
-                ContextHookRegistration::ReplaceOwned(owned) => Self::Owned(owned),
-                ContextHookRegistration::AppendBorrowed(hook) => Self::BorrowedThenOwned {
-                    borrowed: append_arc_slice(&borrowed, hook),
-                    owned: existing_owned,
-                },
-            },
-        }
-    }
-}
-
-/// Configured outbound response hooks for a [`GraphQL`] endpoint.
-#[derive(Clone)]
-pub(crate) enum ResponseHooks {
-    /// No response hooks registered (zero-overhead fast path).
-    None,
-    /// Single response hook (no slice allocation).
-    One(Arc<ResponseHook>),
-    /// Multiple response hooks invoked in registration order.
-    Many(Arc<[Arc<ResponseHook>]>),
-}
-
-pub(crate) enum ResponseHookRegistration {
-    Replace(Arc<ResponseHook>),
-    Append(Arc<ResponseHook>),
-}
-
-impl ResponseHooks {
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        matches!(self, Self::None)
-    }
-
-    #[deny(clippy::wildcard_enum_match_arm)]
-    pub(crate) fn register(self, event: ResponseHookRegistration) -> Self {
-        match self {
-            Self::None => match event {
-                ResponseHookRegistration::Replace(hook)
-                | ResponseHookRegistration::Append(hook) => Self::One(hook),
-            },
-            Self::One(first) => match event {
-                ResponseHookRegistration::Replace(hook) => Self::One(hook),
-                ResponseHookRegistration::Append(second) => Self::Many(Arc::from([first, second])),
-            },
-            Self::Many(existing) => match event {
-                ResponseHookRegistration::Replace(hook) => Self::One(hook),
-                ResponseHookRegistration::Append(hook) => {
-                    Self::Many(append_arc_slice(&existing, hook))
-                }
-            },
-        }
-    }
-
-    #[inline]
-    #[deny(clippy::wildcard_enum_match_arm)]
-    pub(crate) fn run(&self, gql: &artemis_server::Response, http_response: &mut Response) {
-        match self {
-            Self::None => {}
-            Self::One(hook) => hook(gql, http_response),
-            Self::Many(hooks) => {
-                for hook in hooks.iter() {
-                    hook(gql, http_response);
-                }
-            }
-        }
-    }
-}
-
-/// Configured response-serialization observation hooks for a [`GraphQL`] endpoint.
-#[derive(Clone)]
-pub(crate) enum ResponseSerializeHooks {
-    /// No serialization hooks registered (zero clock overhead fast path).
-    None,
-    /// Single serialization hook (no slice allocation).
-    One(Arc<ResponseSerializeHook>),
-    /// Multiple serialization hooks invoked in registration order.
-    Many(Arc<[Arc<ResponseSerializeHook>]>),
-}
-
-pub(crate) enum ResponseSerializeHookRegistration {
-    Replace(Arc<ResponseSerializeHook>),
-    Append(Arc<ResponseSerializeHook>),
-}
-
-impl ResponseSerializeHooks {
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        matches!(self, Self::None)
-    }
-
-    #[deny(clippy::wildcard_enum_match_arm)]
-    pub(crate) fn register(self, event: ResponseSerializeHookRegistration) -> Self {
-        match self {
-            Self::None => match event {
-                ResponseSerializeHookRegistration::Replace(hook)
-                | ResponseSerializeHookRegistration::Append(hook) => Self::One(hook),
-            },
-            Self::One(first) => match event {
-                ResponseSerializeHookRegistration::Replace(hook) => Self::One(hook),
-                ResponseSerializeHookRegistration::Append(second) => {
-                    Self::Many(Arc::from([first, second]))
-                }
-            },
-            Self::Many(existing) => match event {
-                ResponseSerializeHookRegistration::Replace(hook) => Self::One(hook),
-                ResponseSerializeHookRegistration::Append(hook) => {
-                    Self::Many(append_arc_slice(&existing, hook))
-                }
-            },
-        }
-    }
-
-    #[inline]
-    #[deny(clippy::wildcard_enum_match_arm)]
-    pub(crate) fn run(
-        &self,
-        gql: &artemis_server::Response,
-        metrics: &ResponseSerializeMetrics,
-        http_response: &mut Response,
-    ) {
-        match self {
-            Self::None => {}
-            Self::One(hook) => hook(gql, metrics, http_response),
-            Self::Many(hooks) => {
-                for hook in hooks.iter() {
-                    hook(gql, metrics, http_response);
-                }
-            }
-        }
-    }
-}
-
-fn append_arc_slice<T: Clone>(existing: &[T], item: T) -> Arc<[T]> {
-    let mut next = Vec::with_capacity(existing.len() + 1);
-    next.extend_from_slice(existing);
-    next.push(item);
-    Arc::from(next)
-}
-
-#[derive(Clone)]
-struct GraphQLConfig {
-    server: Server,
-    body_limit: usize,
-    timeout: Option<Duration>,
-    context: ContextHooks,
-    on_response: ResponseHooks,
-    on_response_serialized: ResponseSerializeHooks,
+pub(crate) struct GraphQLConfig {
+    pub(crate) server: Server,
+    pub(crate) body_limit: usize,
+    pub(crate) timeout: Option<Duration>,
+    pub(crate) context: ContextHooks,
+    pub(crate) on_response: ResponseHooks,
+    pub(crate) on_response_serialized: ResponseSerializeHooks,
     #[cfg(feature = "graphiql")]
-    graphiql: bool,
-    multipart: bool,
+    pub(crate) graphiql: bool,
+    pub(crate) multipart: bool,
     #[cfg(feature = "sse")]
-    sse: bool,
+    pub(crate) sse: bool,
     #[cfg(feature = "sse")]
-    sse_keep_alive: Option<std::time::Duration>,
-    shutdown: Option<crate::Shutdown>,
+    pub(crate) sse_keep_alive: Option<std::time::Duration>,
+    pub(crate) shutdown: Option<crate::Shutdown>,
 }
 
 impl GraphQLConfig {
     #[inline]
-    fn timeout_policy(&self) -> TimeoutPolicy {
+    pub(crate) fn timeout_policy(&self) -> TimeoutPolicy {
         TimeoutPolicy {
             endpoint: self.timeout,
             server: self.server.timeout(),
@@ -454,8 +248,8 @@ impl GraphQL {
                 body_limit: DEFAULT_BODY_LIMIT,
                 timeout: None,
                 context: ContextHooks::None,
-                on_response: ResponseHooks::None,
-                on_response_serialized: ResponseSerializeHooks::None,
+                on_response: HookList::None,
+                on_response_serialized: HookList::None,
                 #[cfg(feature = "graphiql")]
                 graphiql: true,
                 multipart: true,
@@ -748,8 +542,8 @@ impl GraphQL {
     {
         let hook: Arc<ResponseHook> = Arc::new(hook);
         self.with(|c| {
-            let prev = std::mem::replace(&mut c.on_response, ResponseHooks::None);
-            c.on_response = prev.register(ResponseHookRegistration::Replace(hook));
+            let prev = std::mem::replace(&mut c.on_response, HookList::None);
+            c.on_response = prev.register(HookListRegistration::Replace(hook));
         })
     }
 
@@ -804,8 +598,8 @@ impl GraphQL {
     {
         let hook: Arc<ResponseHook> = Arc::new(hook);
         self.with(|c| {
-            let prev = std::mem::replace(&mut c.on_response, ResponseHooks::None);
-            c.on_response = prev.register(ResponseHookRegistration::Append(hook));
+            let prev = std::mem::replace(&mut c.on_response, HookList::None);
+            c.on_response = prev.register(HookListRegistration::Append(hook));
         })
     }
 
@@ -849,10 +643,8 @@ impl GraphQL {
     {
         let hook: Arc<ResponseSerializeHook> = Arc::new(hook);
         self.with(|c| {
-            let prev =
-                std::mem::replace(&mut c.on_response_serialized, ResponseSerializeHooks::None);
-            c.on_response_serialized =
-                prev.register(ResponseSerializeHookRegistration::Replace(hook));
+            let prev = std::mem::replace(&mut c.on_response_serialized, HookList::None);
+            c.on_response_serialized = prev.register(HookListRegistration::Replace(hook));
         })
     }
 
@@ -900,10 +692,8 @@ impl GraphQL {
     {
         let hook: Arc<ResponseSerializeHook> = Arc::new(hook);
         self.with(|c| {
-            let prev =
-                std::mem::replace(&mut c.on_response_serialized, ResponseSerializeHooks::None);
-            c.on_response_serialized =
-                prev.register(ResponseSerializeHookRegistration::Append(hook));
+            let prev = std::mem::replace(&mut c.on_response_serialized, HookList::None);
+            c.on_response_serialized = prev.register(HookListRegistration::Append(hook));
         })
     }
 
@@ -1021,7 +811,7 @@ impl GraphQL {
                 match finish_decoding(stage, decoded) {
                     Ok((delivery, params)) => Prepared::Decoded {
                         method,
-                        stage: Stage::Decoded(delivery),
+                        delivery,
                         parts: self.capture_parts(parts),
                         params,
                         budget,
@@ -1035,10 +825,9 @@ impl GraphQL {
                 let checked = params::check_content_type(&parts.headers);
                 let stage = stage.on(Event::ContentType(checked.is_ok()));
                 if let Err(rejection) = checked {
+                    debug_assert_eq!(stage, Stage::Done(Reply::Rejected(rejection.failure())));
                     return Prepared::Ready(
-                        finish_decoding(stage, Err(rejection))
-                            .unwrap_err()
-                            .into_response_with_headers(reclaim_headers(parts.headers)),
+                        rejection.into_response_with_headers(reclaim_headers(parts.headers)),
                     );
                 }
                 let limit = self.config.body_limit;
@@ -1046,15 +835,17 @@ impl GraphQL {
                 if declared.is_some_and(|len| len > limit as u64) {
                     let rejection = GraphQLRejection::payload_too_large(limit);
                     let stage = stage.on(Event::BodyDecoded(Err(rejection.failure())));
+                    debug_assert_eq!(stage, Stage::Done(Reply::Rejected(rejection.failure())));
                     return Prepared::Ready(
-                        finish_decoding(stage, Err(rejection))
-                            .unwrap_err()
-                            .into_response_with_headers(reclaim_headers(parts.headers)),
+                        rejection.into_response_with_headers(reclaim_headers(parts.headers)),
                     );
                 }
+                let Stage::ReadingBody(delivery) = stage else {
+                    unreachable!("ContentType(true) always enters ReadingBody: {stage:?}");
+                };
                 let parts = self.capture_parts(parts);
                 Prepared::Post(PreparedPost {
-                    stage,
+                    delivery,
                     declared,
                     parts,
                     body,
@@ -1109,10 +900,76 @@ impl GraphQL {
     }
 }
 
-/// Execute a prepared request in a single flat async state machine so
-/// intermediate `Parts`, `Params`, and `Request` values are not duplicated
-/// across nested `async fn` frames, and only `stage` + `Server::execute` stay
-/// live across the execution `.await`.
+struct PreparedPost<B> {
+    delivery: Delivery,
+    declared: Option<u64>,
+    parts: RequestParts,
+    body: B,
+    budget: Option<TimeoutBudget>,
+}
+
+enum Prepared<B> {
+    Ready(Response),
+    Post(PreparedPost<B>),
+    Decoded {
+        method: MethodKind,
+        delivery: Delivery,
+        parts: RequestParts,
+        params: params::Params,
+        budget: Option<TimeoutBudget>,
+    },
+}
+
+/// Read + decode a POST body and run the context hook chain, returning the
+/// `Executing` stage, normalized `Request`, and any recycled headers.
+async fn decode_and_apply_post<B>(
+    config: &Arc<GraphQLConfig>,
+    post: PreparedPost<B>,
+) -> Result<(Stage, Request, HeaderMap), Response>
+where
+    B: http_body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<BoxError>,
+{
+    let PreparedPost {
+        delivery,
+        declared,
+        parts,
+        body,
+        budget,
+    } = post;
+    let body_res = match budget {
+        None => read_body(config.body_limit, declared, body).await,
+        Some(b) => read_body_with_timeout_boxed(config, declared, body, b).await,
+    };
+    let (delivery, params) = match decode_post_body(delivery, body_res) {
+        Ok(v) => v,
+        Err(rejection) => return Err(rejection.into_response_with_headers(parts.into_headers())),
+    };
+    resolve_context(config, MethodKind::Post, delivery, parts, params, budget).await
+}
+
+/// Execute a single (non-streamed) request and run response hooks.
+async fn execute_single(
+    config: &GraphQLConfig,
+    stage: Stage,
+    mut request: Request,
+    headers: HeaderMap,
+) -> Response {
+    crate::timer::attach_if_needed(&mut request, &config.server);
+    let response = if params::unsupported_persisted(&request, &config.server) {
+        persisted_query_not_supported_response()
+    } else {
+        config.server.execute(request).await
+    };
+    finish_executed(
+        stage.on(Event::of_response(&response)),
+        &response,
+        headers,
+        config,
+    )
+}
+
+/// Execute a prepared request for [`GraphQL::handle`].
 async fn run_prepared<B>(
     config: &Arc<GraphQLConfig>,
     prepared: Prepared<B>,
@@ -1122,107 +979,45 @@ where
     B: http_body::Body<Data = Bytes> + Send + 'static,
     B::Error: Into<BoxError>,
 {
-    let response = {
-        let (stage, mut request, headers) = {
-            let (method, stage, parts, params, budget) = match prepared {
-                Prepared::Ready(response) => return maybe_without_body(response, is_head),
-                Prepared::Post(post) => {
-                    let PreparedPost {
-                        stage,
-                        declared,
-                        parts,
-                        body,
-                        budget,
-                    } = post;
-                    let body_res = match budget {
-                        None => read_body(config.body_limit, declared, body).await,
-                        Some(b) => read_body_with_timeout_boxed(config, declared, body, b).await,
-                    };
-                    match decode_post_body(stage, body_res) {
-                        Ok((delivery, params)) => (
-                            MethodKind::Post,
-                            Stage::Decoded(delivery),
-                            parts,
-                            params,
-                            budget,
-                        ),
-                        Err(rejection) => {
-                            return maybe_without_body(
-                                rejection.into_response_with_headers(parts.into_headers()),
-                                is_head,
-                            );
-                        }
-                    }
-                }
-                Prepared::Decoded {
-                    method,
-                    stage,
-                    parts,
-                    params,
-                    budget,
-                } => (method, stage, parts, params, budget),
-            };
-            match apply_context_start(config, method, stage, parts, params, budget) {
-                ContextStep::Done(res, headers) => match res {
-                    Ok((stage, request)) => (stage, request, headers),
-                    Err(response) => return maybe_without_body(response, is_head),
-                },
-                ContextStep::Async {
-                    method,
-                    stage,
-                    budget,
-                    fut,
-                } => {
-                    let hooked = fut.await;
-                    match finish_context(
-                        method,
-                        stage,
-                        budget,
-                        config.timeout_policy(),
-                        hooked,
-                        HeaderMap::new(),
-                    ) {
-                        Ok((stage, request)) => (stage, request, HeaderMap::new()),
-                        Err(response) => return maybe_without_body(response, is_head),
-                    }
-                }
-            }
-        };
-        attach_transport_timer(config, &mut request);
-        let unsupported = params::unsupported_persisted(&request, &config.server);
-        match stage {
-            Stage::Executing(Delivery::Single(_)) => {
-                let response = if unsupported {
-                    persisted_query_not_supported_response()
-                } else {
-                    config.server.execute(request).await
-                };
-                finish_executed(
-                    stage.on(Event::of_response(&response)),
-                    &response,
-                    headers,
-                    config,
-                )
-            }
-            #[cfg(feature = "sse")]
-            Stage::Executing(Delivery::EventStream) => {
-                drop(headers);
-                execute_sse_boxed(config, stage, request, unsupported).await
-            }
-            Stage::Executing(Delivery::Multipart) => {
-                drop(headers);
-                execute_multipart_boxed(config, stage, request, unsupported).await
-            }
-            stage => unreachable!("after the context hook: {stage:?}"),
+    let prepared_exec = match prepared {
+        Prepared::Ready(response) => return maybe_without_body(response, is_head),
+        Prepared::Post(post) => decode_and_apply_post(config, post).await,
+        Prepared::Decoded {
+            method,
+            delivery,
+            parts,
+            params,
+            budget,
+        } => resolve_context(config, method, delivery, parts, params, budget).await,
+    };
+    let (stage, mut request, headers) = match prepared_exec {
+        Ok(v) => v,
+        Err(response) => return maybe_without_body(response, is_head),
+    };
+    let response = match stage {
+        Stage::Executing(Delivery::Single(_)) => {
+            execute_single(config, stage, request, headers).await
         }
+        #[cfg(feature = "sse")]
+        Stage::Executing(Delivery::EventStream) => {
+            drop(headers);
+            crate::timer::attach_if_needed(&mut request, &config.server);
+            let unsupported = params::unsupported_persisted(&request, &config.server);
+            execute_sse_boxed(config, stage, request, unsupported).await
+        }
+        Stage::Executing(Delivery::Multipart) => {
+            drop(headers);
+            crate::timer::attach_if_needed(&mut request, &config.server);
+            let unsupported = params::unsupported_persisted(&request, &config.server);
+            execute_multipart_boxed(config, stage, request, unsupported).await
+        }
+        stage => unreachable!("after the context hook: {stage:?}"),
     };
     maybe_without_body(response, is_head)
 }
 
-/// Service-level POST future for `Delivery::Single`: owns `Arc<GraphQLConfig>`
-/// directly in a flat async state machine with no streaming branches, no
-/// `MethodKind`/`is_head`, and every decode/hook temporary dropped before
-/// `Server::execute`.
+/// Service-level POST runner for `Delivery::Single` (no streaming state machines
+/// in the future layout).
 async fn run_post_single_service<B>(
     config: Arc<GraphQLConfig>,
     post: PreparedPost<B>,
@@ -1231,74 +1026,13 @@ where
     B: http_body::Body<Data = Bytes> + Send + 'static,
     B::Error: Into<BoxError>,
 {
-    let (stage, mut request, headers) = {
-        let PreparedPost {
-            stage,
-            declared,
-            parts,
-            body,
-            budget,
-        } = post;
-        let body_res = match budget {
-            None => read_body(config.body_limit, declared, body).await,
-            Some(b) => read_body_with_timeout_boxed(&config, declared, body, b).await,
-        };
-        let (delivery, params) = match decode_post_body(stage, body_res) {
-            Ok(v) => v,
-            Err(rejection) => {
-                return Ok(rejection.into_response_with_headers(parts.into_headers()));
-            }
-        };
-        match apply_context_start(
-            &config,
-            MethodKind::Post,
-            Stage::Decoded(delivery),
-            parts,
-            params,
-            budget,
-        ) {
-            ContextStep::Done(res, headers) => match res {
-                Ok((stage, request)) => (stage, request, headers),
-                Err(response) => return Ok(response),
-            },
-            ContextStep::Async {
-                method,
-                stage,
-                budget,
-                fut,
-            } => {
-                let hooked = fut.await;
-                match finish_context(
-                    method,
-                    stage,
-                    budget,
-                    config.timeout_policy(),
-                    hooked,
-                    HeaderMap::new(),
-                ) {
-                    Ok((stage, request)) => (stage, request, HeaderMap::new()),
-                    Err(response) => return Ok(response),
-                }
-            }
-        }
+    let (stage, request, headers) = match decode_and_apply_post(&config, post).await {
+        Ok(v) => v,
+        Err(response) => return Ok(response),
     };
-    attach_transport_timer(&config, &mut request);
-    let response = if params::unsupported_persisted(&request, &config.server) {
-        persisted_query_not_supported_response()
-    } else {
-        config.server.execute(request).await
-    };
-    Ok(finish_executed(
-        stage.on(Event::of_response(&response)),
-        &response,
-        headers,
-        &config,
-    ))
+    Ok(execute_single(&config, stage, request, headers).await)
 }
 
-/// Service-level POST future for `Delivery::EventStream`: runs body read,
-/// context hook, and `Server::subscribe` in one boxed future without double
-/// boxing `execute_sse_boxed`.
 #[cfg(feature = "sse")]
 async fn run_post_sse_service<B>(
     config: Arc<GraphQLConfig>,
@@ -1308,65 +1042,15 @@ where
     B: http_body::Body<Data = Bytes> + Send + 'static,
     B::Error: Into<BoxError>,
 {
-    let (stage, mut request) = {
-        let PreparedPost {
-            stage,
-            declared,
-            parts,
-            body,
-            budget,
-        } = post;
-        let body_res = match budget {
-            None => read_body(config.body_limit, declared, body).await,
-            Some(b) => read_body_with_timeout_boxed(&config, declared, body, b).await,
-        };
-        let (delivery, params) = match decode_post_body(stage, body_res) {
-            Ok(v) => v,
-            Err(rejection) => {
-                return Ok(rejection.into_response_with_headers(parts.into_headers()));
-            }
-        };
-        match apply_context_start(
-            &config,
-            MethodKind::Post,
-            Stage::Decoded(delivery),
-            parts,
-            params,
-            budget,
-        ) {
-            ContextStep::Done(res, _headers) => match res {
-                Ok((stage, request)) => (stage, request),
-                Err(response) => return Ok(response),
-            },
-            ContextStep::Async {
-                method,
-                stage,
-                budget,
-                fut,
-            } => {
-                let hooked = fut.await;
-                match finish_context(
-                    method,
-                    stage,
-                    budget,
-                    config.timeout_policy(),
-                    hooked,
-                    HeaderMap::new(),
-                ) {
-                    Ok((stage, request)) => (stage, request),
-                    Err(response) => return Ok(response),
-                }
-            }
-        }
+    let (stage, mut request, _headers) = match decode_and_apply_post(&config, post).await {
+        Ok(v) => v,
+        Err(response) => return Ok(response),
     };
-    attach_transport_timer(&config, &mut request);
+    crate::timer::attach_if_needed(&mut request, &config.server);
     let unsupported = params::unsupported_persisted(&request, &config.server);
     Ok(execute_sse_inline(&config, stage, request, unsupported).await)
 }
 
-/// Service-level POST future for `Delivery::Multipart`: runs body read,
-/// context hook, and `Server::execute_incremental` in one boxed future without
-/// double boxing `execute_multipart_boxed`.
 async fn run_post_multipart_service<B>(
     config: Arc<GraphQLConfig>,
     post: PreparedPost<B>,
@@ -1375,1196 +1059,95 @@ where
     B: http_body::Body<Data = Bytes> + Send + 'static,
     B::Error: Into<BoxError>,
 {
-    let (stage, mut request) = {
-        let PreparedPost {
-            stage,
-            declared,
-            parts,
-            body,
-            budget,
-        } = post;
-        let body_res = match budget {
-            None => read_body(config.body_limit, declared, body).await,
-            Some(b) => read_body_with_timeout_boxed(&config, declared, body, b).await,
-        };
-        let (delivery, params) = match decode_post_body(stage, body_res) {
-            Ok(v) => v,
-            Err(rejection) => {
-                return Ok(rejection.into_response_with_headers(parts.into_headers()));
-            }
-        };
-        match apply_context_start(
-            &config,
-            MethodKind::Post,
-            Stage::Decoded(delivery),
-            parts,
-            params,
-            budget,
-        ) {
-            ContextStep::Done(res, _headers) => match res {
-                Ok((stage, request)) => (stage, request),
-                Err(response) => return Ok(response),
-            },
-            ContextStep::Async {
-                method,
-                stage,
-                budget,
-                fut,
-            } => {
-                let hooked = fut.await;
-                match finish_context(
-                    method,
-                    stage,
-                    budget,
-                    config.timeout_policy(),
-                    hooked,
-                    HeaderMap::new(),
-                ) {
-                    Ok((stage, request)) => (stage, request),
-                    Err(response) => return Ok(response),
-                }
-            }
-        }
+    let (stage, mut request, _headers) = match decode_and_apply_post(&config, post).await {
+        Ok(v) => v,
+        Err(response) => return Ok(response),
     };
-    attach_transport_timer(&config, &mut request);
+    crate::timer::attach_if_needed(&mut request, &config.server);
     let unsupported = params::unsupported_persisted(&request, &config.server);
     Ok(execute_multipart_inline(&config, stage, request, unsupported).await)
 }
 
-#[inline]
-fn decode_post_body(
-    stage: Stage,
-    body_res: Result<BodyBytes, GraphQLRejection>,
-) -> Result<(Delivery, params::Params), GraphQLRejection> {
-    let decoded = match body_res {
-        Ok(body) => params::from_json_body(&body),
-        Err(rejection) => Err(rejection),
-    };
-    let stage = stage.on(body_event(&decoded));
-    finish_decoding(stage, decoded.map(GetParams::Checked))
-}
-
-/// Outcome of running the context hook (or its timeout guard).
-enum ContextResult {
-    Ok(Request),
-    Rejected(Response),
-    TimedOut,
-}
-
-impl From<Result<Request, Response>> for ContextResult {
-    #[inline]
-    fn from(res: Result<Request, Response>) -> Self {
-        match res {
-            Ok(req) => Self::Ok(req),
-            Err(resp) => Self::Rejected(resp),
-        }
-    }
-}
-
-/// Async context hook future: untimed single hooks poll their future directly
-/// without an extra wrapper; timed hooks and multi-hook async chains yield
-/// [`ContextResult`]; [`Done`](Self::Done) is terminal so completed or unwound
-/// inner futures are dropped immediately and can never be re-polled.
-enum ContextAsyncFuture {
-    Untimed(BoxFuture<Result<Request, Response>>),
-    Timed(BoxFuture<ContextResult>),
-    Done,
-}
-
-impl Future for ContextAsyncFuture {
-    type Output = ContextResult;
-
-    #[inline]
-    #[deny(clippy::wildcard_enum_match_arm)]
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        match std::mem::replace(this, Self::Done) {
-            Self::Untimed(mut fut) => match fut.as_mut().poll(cx) {
-                Poll::Pending => {
-                    *this = Self::Untimed(fut);
-                    Poll::Pending
-                }
-                Poll::Ready(res) => Poll::Ready(ContextResult::from(res)),
-            },
-            Self::Timed(mut fut) => match fut.as_mut().poll(cx) {
-                Poll::Pending => {
-                    *this = Self::Timed(fut);
-                    Poll::Pending
-                }
-                Poll::Ready(res) => Poll::Ready(res),
-            },
-            Self::Done => unreachable!("ContextAsyncFuture polled after completion"),
-        }
-    }
-}
-
-// `Done` is the common synchronous path and is unpacked immediately before any
-// `.await`, so boxing it would add an unnecessary allocation on every request.
-#[allow(clippy::large_enum_variant)]
-enum ContextStep {
-    Done(Result<(Stage, Request), Response>, HeaderMap),
-    Async {
-        method: MethodKind,
-        stage: Stage,
-        budget: Option<TimeoutBudget>,
-        fut: ContextAsyncFuture,
-    },
-}
-
-/// Narrow `request.deadline` and `request.timeout` against the active request
-/// budget and endpoint/server timeout policy via [`clamp_request_budget`].
-/// Never widens or drops an active budget (including per-event timeouts for
-/// live SSE subscriptions), while preserving a stricter deadline or timeout
-/// set by the context hook.
-#[inline]
-fn apply_request_budget(
-    request: &mut Request,
-    budget: Option<TimeoutBudget>,
-    policy: TimeoutPolicy,
-) {
-    let clamped = clamp_request_budget(
-        policy,
-        budget.map(|b| b.deadline),
-        request.deadline,
-        request.timeout,
-    );
-    request.deadline = clamped.deadline;
-    request.timeout = clamped.timeout;
-}
-
-/// Enforce transport-level invariants on `request` between hooks so a hook
-/// replacing `Request` never exposes loosened `GET`/`HEAD` operation types or
-/// a dropped endpoint/server timeout budget to subsequent hooks.
-#[inline]
-fn normalize_mid_chain_request(
-    request: &mut Request,
+struct DecodedRequest {
     method: MethodKind,
-    budget: Option<TimeoutBudget>,
-    policy: TimeoutPolicy,
-) {
-    method.restrict(request);
-    apply_request_budget(request, budget, policy);
-}
-
-/// Resolve the effective [`TimeoutBudget`] governing an upcoming async context
-/// hook, combining any endpoint/server budget with any stricter deadline or
-/// timeout set by earlier hooks in the chain.
-#[inline]
-fn resolve_step_budget(
-    request: &Request,
-    budget: Option<TimeoutBudget>,
-    policy: TimeoutPolicy,
-) -> Option<TimeoutBudget> {
-    let clamped = clamp_request_budget(
-        policy,
-        budget.map(|b| b.deadline),
-        request.deadline,
-        request.timeout,
-    );
-    resolve_timeout(clamped.deadline, clamped.timeout).or(budget)
-}
-
-/// Trailing owned-`Parts` hook (if any) to run after all borrowed hooks succeed.
-enum TailHook {
-    None,
-    Owned(ContextHook),
-}
-
-#[derive(Clone, Copy)]
-enum TailHookRef<'a> {
-    None,
-    Owned(&'a ContextHook),
-}
-
-impl TailHook {
-    #[inline]
-    #[deny(clippy::wildcard_enum_match_arm)]
-    fn as_ref(&self) -> TailHookRef<'_> {
-        match self {
-            Self::None => TailHookRef::None,
-            Self::Owned(owned) => TailHookRef::Owned(owned),
-        }
-    }
-}
-
-/// Outcome of synchronously advancing through a borrowed hook prefix (and any
-/// trailing synchronous owned hook) without boxing or invoking the next async
-/// hook.
-#[allow(clippy::large_enum_variant)]
-enum ChainStep {
-    /// All hooks ran synchronously without consuming `parts` (or a borrowed
-    /// hook rejected), so `parts.headers` may still be reclaimed.
-    DoneWithParts {
-        result: Result<Request, Response>,
-        parts: Box<Parts>,
-    },
-    /// A trailing synchronous owned hook ran and consumed `parts`.
-    DoneConsumed(Result<Request, Response>),
-    /// Reached an asynchronous borrowed hook (not yet invoked).
-    ReadyBorrowedAsync {
-        parts: Box<Parts>,
-        borrowed: Arc<[BorrowedContextHook]>,
-        next_index: usize,
-        hook: Arc<AsyncBorrowedContextFn>,
-        tail: TailHook,
-        request: Request,
-    },
-    /// Reached a trailing asynchronous owned hook (not yet invoked).
-    ReadyOwnedAsync {
-        parts: Box<Parts>,
-        hook: Arc<AsyncContextFn>,
-        request: Request,
-    },
-}
-
-/// Advance synchronously through `borrowed[start..]` and (if all succeed) any
-/// synchronous `tail` hook, stopping at the first error or the first
-/// asynchronous hook without invoking that async hook yet.
-#[allow(clippy::too_many_arguments)]
-#[deny(clippy::wildcard_enum_match_arm)]
-fn advance_sync_borrowed(
-    method: MethodKind,
-    budget: Option<TimeoutBudget>,
-    policy: TimeoutPolicy,
-    parts: Box<Parts>,
-    borrowed: &Arc<[BorrowedContextHook]>,
-    start: usize,
-    tail: TailHookRef<'_>,
-    mut request: Request,
-) -> ChainStep {
-    let mut index = start;
-    while let Some(hook) = borrowed.get(index) {
-        match hook {
-            BorrowedContextHook::Sync(f) => match f(&parts, request) {
-                Ok(mut next) => {
-                    normalize_mid_chain_request(&mut next, method, budget, policy);
-                    request = next;
-                    index += 1;
-                }
-                Err(response) => {
-                    return ChainStep::DoneWithParts {
-                        result: Err(response),
-                        parts,
-                    };
-                }
-            },
-            BorrowedContextHook::Async(hook) => {
-                return ChainStep::ReadyBorrowedAsync {
-                    parts,
-                    borrowed: Arc::clone(borrowed),
-                    next_index: index + 1,
-                    hook: Arc::clone(hook),
-                    tail: match tail {
-                        TailHookRef::None => TailHook::None,
-                        TailHookRef::Owned(owned) => TailHook::Owned(owned.clone()),
-                    },
-                    request,
-                };
-            }
-        }
-    }
-    match tail {
-        TailHookRef::None => ChainStep::DoneWithParts {
-            result: Ok(request),
-            parts,
-        },
-        TailHookRef::Owned(owned) => match owned {
-            ContextHook::Sync(f) => ChainStep::DoneConsumed(f(*parts, request)),
-            ContextHook::Async(hook) => ChainStep::ReadyOwnedAsync {
-                parts,
-                hook: Arc::clone(hook),
-                request,
-            },
-        },
-    }
-}
-
-/// Result of an async hook (or chain) that ran under the `enforced` budget.
-///
-/// Clamps the returned request to the enforced deadline, so execution keeps
-/// consuming that budget instead of restarting a tightened `request.timeout`
-/// (or losing it, if the hook replaced the request).
-#[inline]
-fn finish_enforced_hook(
-    result: Result<Request, Response>,
-    enforced: Option<TimeoutBudget>,
-) -> ContextResult {
-    match result {
-        Ok(mut request) => {
-            if let Some(TimeoutBudget { deadline, .. }) = enforced {
-                request.deadline = Some(request.deadline.map_or(deadline, |d| d.min(deadline)));
-            }
-            ContextResult::Ok(request)
-        }
-        Err(response) => ContextResult::Rejected(response),
-    }
-}
-
-/// Explicit inner timer state for mid-chain tightened deadlines inside
-/// [`ContextChainFuture`] (strictly tighter than any outer `TimeoutFuture`).
-enum ChainTimer {
-    /// No mid-chain deadline strictly tighter than the outer timeout budget.
-    None,
-    /// A tighter deadline is active; sleep will be armed lazily on `Poll::Pending`.
-    Unarmed { budget: TimeoutBudget },
-    /// A sleep future is armed for the tightened deadline.
-    Armed {
-        budget: TimeoutBudget,
-        sleep: BoxFuture<()>,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ChainTimerCheck {
-    Active,
-    Expired,
-}
-
-impl ChainTimer {
-    /// The mid-chain budget this timer enforces, if any.
-    #[inline]
-    #[deny(clippy::wildcard_enum_match_arm)]
-    fn budget(&self) -> Option<TimeoutBudget> {
-        match self {
-            Self::None => None,
-            Self::Unarmed { budget } | Self::Armed { budget, .. } => Some(*budget),
-        }
-    }
-
-    #[deny(clippy::wildcard_enum_match_arm)]
-    fn poll_before_inner(&mut self, cx: &mut Context<'_>) -> ChainTimerCheck {
-        match self {
-            Self::None => ChainTimerCheck::Active,
-            Self::Unarmed { budget } => {
-                if budget.is_expired() {
-                    ChainTimerCheck::Expired
-                } else {
-                    ChainTimerCheck::Active
-                }
-            }
-            Self::Armed { budget, sleep } => {
-                if budget.is_expired() || sleep.as_mut().poll(cx).is_ready() {
-                    ChainTimerCheck::Expired
-                } else {
-                    ChainTimerCheck::Active
-                }
-            }
-        }
-    }
-
-    #[deny(clippy::wildcard_enum_match_arm)]
-    fn arm_on_pending(self, timer: &Arc<dyn Timer>, cx: &mut Context<'_>) -> Result<Self, ()> {
-        match self {
-            Self::None => Ok(Self::None),
-            Self::Unarmed { budget } => {
-                if budget.is_expired() {
-                    return Err(());
-                }
-                let rem = budget.remaining().min(budget.duration);
-                if rem.is_zero() {
-                    return Err(());
-                }
-                let mut sleep = timer.sleep(rem);
-                if sleep.as_mut().poll(cx).is_ready() {
-                    return Err(());
-                }
-                Ok(Self::Armed { budget, sleep })
-            }
-            Self::Armed { budget, sleep } => {
-                if budget.is_expired() {
-                    Err(())
-                } else {
-                    Ok(Self::Armed { budget, sleep })
-                }
-            }
-        }
-    }
-
-    #[deny(clippy::wildcard_enum_match_arm)]
-    fn narrow(
-        self,
-        outer_deadline: Option<std::time::Instant>,
-        step_budget: Option<TimeoutBudget>,
-    ) -> Self {
-        let Some(sb) = step_budget else {
-            return self;
-        };
-        if outer_deadline.is_some_and(|outer| sb.deadline >= outer) {
-            return self;
-        }
-        match self {
-            Self::None => Self::Unarmed { budget: sb },
-            Self::Unarmed { budget } => {
-                if sb.deadline < budget.deadline {
-                    Self::Unarmed { budget: sb }
-                } else {
-                    Self::Unarmed { budget }
-                }
-            }
-            Self::Armed { budget, sleep } => {
-                if sb.deadline < budget.deadline {
-                    Self::Unarmed { budget: sb }
-                } else {
-                    Self::Armed { budget, sleep }
-                }
-            }
-        }
-    }
-}
-
-/// Explicit poll state machine for an in-flight asynchronous context hook chain.
-enum ChainState {
-    /// Polling a borrowed async hook with more hooks (borrowed or owned)
-    /// remaining after it.
-    PollingBorrowed {
-        parts: Box<Parts>,
-        borrowed: Arc<[BorrowedContextHook]>,
-        next_index: usize,
-        tail: TailHook,
-        fut: BoxFuture<Result<Request, Response>>,
-    },
-    /// Polling the final async hook in the chain (either the last borrowed
-    /// hook or the trailing owned-`Parts` hook); `parts` is no longer needed.
-    PollingLast {
-        fut: BoxFuture<Result<Request, Response>>,
-    },
-    /// Terminal state (completed, rejected, timed out, or moved out during a poll step).
-    Done,
-}
-
-#[deny(clippy::wildcard_enum_match_arm)]
-fn start_borrowed_async_state(
-    parts: Box<Parts>,
-    borrowed: Arc<[BorrowedContextHook]>,
-    next_index: usize,
-    hook: &AsyncBorrowedContextFn,
-    tail: TailHook,
-    request: Request,
-) -> ChainState {
-    let fut = hook(&parts, request);
-    match tail {
-        TailHook::None if next_index >= borrowed.len() => ChainState::PollingLast { fut },
-        TailHook::None | TailHook::Owned(_) => ChainState::PollingBorrowed {
-            parts,
-            borrowed,
-            next_index,
-            tail,
-            fut,
-        },
-    }
-}
-
-/// Future driving a multi-hook context chain once an asynchronous hook is
-/// reached, enforcing mid-chain tightened deadlines and endpoint invariants
-/// across hook boundaries.
-struct ContextChainFuture {
-    method: MethodKind,
-    policy: TimeoutPolicy,
-    /// Budget of the `TimeoutFuture` wrapping the whole chain: the endpoint or
-    /// server budget, or a stricter one set by the synchronous hook prefix.
-    outer_budget: Option<TimeoutBudget>,
-    timer: Arc<dyn Timer>,
-    chain_timer: ChainTimer,
-    state: ChainState,
-}
-
-impl ContextChainFuture {
-    /// Advance the chain after a borrowed async hook resolved `Ok(request)`.
-    /// Returns `Some(result)` if the chain completed, rejected, or timed out,
-    /// or `None` after installing the next async hook state and narrowed timer.
-    #[deny(clippy::wildcard_enum_match_arm)]
-    fn advance_after_borrowed_ok(
-        &mut self,
-        parts: Box<Parts>,
-        borrowed: &Arc<[BorrowedContextHook]>,
-        next_index: usize,
-        tail: TailHookRef<'_>,
-        mut request: Request,
-        chain_timer: ChainTimer,
-    ) -> Option<ContextResult> {
-        // A `chain_timer` is always strictly tighter than `outer_budget`, which
-        // is itself at least as tight as any endpoint budget.
-        let enforced = chain_timer.budget().or(self.outer_budget);
-        normalize_mid_chain_request(&mut request, self.method, enforced, self.policy);
-        match advance_sync_borrowed(
-            self.method,
-            enforced,
-            self.policy,
-            parts,
-            borrowed,
-            next_index,
-            tail,
-            request,
-        ) {
-            ChainStep::DoneWithParts { result, parts: _ } | ChainStep::DoneConsumed(result) => {
-                Some(finish_enforced_hook(result, enforced))
-            }
-            ChainStep::ReadyBorrowedAsync {
-                parts,
-                borrowed,
-                next_index,
-                hook,
-                tail,
-                request,
-            } => {
-                let step_budget = resolve_step_budget(&request, enforced, self.policy);
-                if step_budget.is_some_and(TimeoutBudget::is_expired) {
-                    return Some(ContextResult::TimedOut);
-                }
-                self.chain_timer =
-                    chain_timer.narrow(self.outer_budget.map(|b| b.deadline), step_budget);
-                self.state =
-                    start_borrowed_async_state(parts, borrowed, next_index, &*hook, tail, request);
-                None
-            }
-            ChainStep::ReadyOwnedAsync {
-                parts,
-                hook,
-                request,
-            } => {
-                let step_budget = resolve_step_budget(&request, enforced, self.policy);
-                if step_budget.is_some_and(TimeoutBudget::is_expired) {
-                    return Some(ContextResult::TimedOut);
-                }
-                self.chain_timer =
-                    chain_timer.narrow(self.outer_budget.map(|b| b.deadline), step_budget);
-                self.state = ChainState::PollingLast {
-                    fut: hook(*parts, request),
-                };
-                None
-            }
-        }
-    }
-}
-
-impl Future for ContextChainFuture {
-    type Output = ContextResult;
-
-    #[deny(clippy::wildcard_enum_match_arm)]
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        loop {
-            let state = std::mem::replace(&mut this.state, ChainState::Done);
-            let mut chain_timer = std::mem::replace(&mut this.chain_timer, ChainTimer::None);
-            match state {
-                ChainState::PollingBorrowed {
-                    parts,
-                    borrowed,
-                    next_index,
-                    tail,
-                    mut fut,
-                } => {
-                    match chain_timer.poll_before_inner(cx) {
-                        ChainTimerCheck::Expired => return Poll::Ready(ContextResult::TimedOut),
-                        ChainTimerCheck::Active => {}
-                    }
-                    match fut.as_mut().poll(cx) {
-                        Poll::Pending => match chain_timer.arm_on_pending(&this.timer, cx) {
-                            Ok(armed) => {
-                                this.chain_timer = armed;
-                                this.state = ChainState::PollingBorrowed {
-                                    parts,
-                                    borrowed,
-                                    next_index,
-                                    tail,
-                                    fut,
-                                };
-                                return Poll::Pending;
-                            }
-                            Err(()) => return Poll::Ready(ContextResult::TimedOut),
-                        },
-                        Poll::Ready(Err(response)) => {
-                            return Poll::Ready(ContextResult::Rejected(response));
-                        }
-                        Poll::Ready(Ok(request)) => {
-                            // Release the completed hook before starting the next.
-                            drop(fut);
-                            if let Some(done) = this.advance_after_borrowed_ok(
-                                parts,
-                                &borrowed,
-                                next_index,
-                                tail.as_ref(),
-                                request,
-                                chain_timer,
-                            ) {
-                                return Poll::Ready(done);
-                            }
-                        }
-                    }
-                }
-                ChainState::PollingLast { mut fut } => {
-                    match chain_timer.poll_before_inner(cx) {
-                        ChainTimerCheck::Expired => return Poll::Ready(ContextResult::TimedOut),
-                        ChainTimerCheck::Active => {}
-                    }
-                    match fut.as_mut().poll(cx) {
-                        Poll::Pending => match chain_timer.arm_on_pending(&this.timer, cx) {
-                            Ok(armed) => {
-                                this.chain_timer = armed;
-                                this.state = ChainState::PollingLast { fut };
-                                return Poll::Pending;
-                            }
-                            Err(()) => return Poll::Ready(ContextResult::TimedOut),
-                        },
-                        Poll::Ready(result) => {
-                            let enforced = chain_timer.budget().or(this.outer_budget);
-                            return Poll::Ready(finish_enforced_hook(result, enforced));
-                        }
-                    }
-                }
-                ChainState::Done => {
-                    unreachable!("ContextChainFuture polled after completion")
-                }
-            }
-        }
-    }
-}
-
-/// Outlined and boxed so multi-hook async chain state never bloats the common
-/// zero-hook or sync-hook request futures.
-#[cold]
-fn context_chain_boxed(chain: ContextChainFuture) -> BoxFuture<ContextResult> {
-    Box::pin(chain)
-}
-
-#[cold]
-fn timeout_context_chain_boxed(
-    chain: ContextChainFuture,
-    budget: TimeoutBudget,
-    timer: Option<Arc<dyn Timer>>,
-) -> BoxFuture<ContextResult> {
-    Box::pin(async move {
-        match TimeoutFuture::new(chain, budget, timer).await {
-            Ok(res) => res,
-            Err(_) => ContextResult::TimedOut,
-        }
-    })
-}
-
-#[inline]
-#[deny(clippy::wildcard_enum_match_arm)]
-fn expect_full_parts(parts: RequestParts) -> Box<Parts> {
-    match parts {
-        RequestParts::Full(parts) => parts,
-        RequestParts::RecycledHeaders { .. } => {
-            unreachable!("parts retained whenever a context hook is set")
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn finish_async_context_step(
-    config: &GraphQLConfig,
-    method: MethodKind,
-    stage: Stage,
-    budget: Option<TimeoutBudget>,
-    policy: TimeoutPolicy,
-    parts: Box<Parts>,
-    request: Request,
-    make_fut: impl FnOnce(Box<Parts>, Request) -> BoxFuture<Result<Request, Response>>,
-) -> ContextStep {
-    if let Some(rem) = resolve_step_budget(&request, budget, policy) {
-        if rem.is_expired() {
-            return ContextStep::Done(
-                finish_context(
-                    method,
-                    stage,
-                    budget,
-                    policy,
-                    ContextResult::TimedOut,
-                    reclaim_headers(parts.headers),
-                ),
-                HeaderMap::new(),
-            );
-        }
-        let timer = Some(resolve_timer(config));
-        let inner = make_fut(parts, request);
-        ContextStep::Async {
-            method,
-            stage,
-            budget,
-            fut: ContextAsyncFuture::Timed(timeout_context_hook_boxed(inner, rem, timer)),
-        }
-    } else {
-        ContextStep::Async {
-            method,
-            stage,
-            budget,
-            fut: ContextAsyncFuture::Untimed(make_fut(parts, request)),
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn finish_async_chain_step(
-    config: &GraphQLConfig,
-    method: MethodKind,
-    stage: Stage,
-    budget: Option<TimeoutBudget>,
-    policy: TimeoutPolicy,
-    parts: Box<Parts>,
-    borrowed: Arc<[BorrowedContextHook]>,
-    next_index: usize,
-    hook: &AsyncBorrowedContextFn,
-    tail: TailHook,
-    request: Request,
-) -> ContextStep {
-    let step_budget = resolve_step_budget(&request, budget, policy);
-    if step_budget.is_some_and(TimeoutBudget::is_expired) {
-        return ContextStep::Done(
-            finish_context(
-                method,
-                stage,
-                budget,
-                policy,
-                ContextResult::TimedOut,
-                reclaim_headers(parts.headers),
-            ),
-            HeaderMap::new(),
-        );
-    }
-    let timer = resolve_timer(config);
-    let chain_state = start_borrowed_async_state(parts, borrowed, next_index, hook, tail, request);
-    let chain = ContextChainFuture {
-        method,
-        policy,
-        outer_budget: step_budget,
-        timer: Arc::clone(&timer),
-        chain_timer: ChainTimer::None,
-        state: chain_state,
-    };
-    let fut = match step_budget {
-        Some(rem) => {
-            ContextAsyncFuture::Timed(timeout_context_chain_boxed(chain, rem, Some(timer)))
-        }
-        None => ContextAsyncFuture::Timed(context_chain_boxed(chain)),
-    };
-    ContextStep::Async {
-        method,
-        stage,
-        budget,
-        fut,
-    }
-}
-
-#[deny(clippy::wildcard_enum_match_arm)]
-#[allow(clippy::too_many_arguments)]
-fn run_borrowed_start(
-    config: &GraphQLConfig,
-    method: MethodKind,
-    stage: Stage,
-    budget: Option<TimeoutBudget>,
-    policy: TimeoutPolicy,
-    parts: Box<Parts>,
-    borrowed: &Arc<[BorrowedContextHook]>,
-    tail: TailHookRef<'_>,
-    request: Request,
-) -> ContextStep {
-    match advance_sync_borrowed(method, budget, policy, parts, borrowed, 0, tail, request) {
-        ChainStep::DoneWithParts { result, parts } => {
-            let headers = match &result {
-                Ok(_) => reclaim_headers(parts.headers),
-                Err(_) => HeaderMap::new(),
-            };
-            ContextStep::Done(
-                finish_context(
-                    method,
-                    stage,
-                    budget,
-                    policy,
-                    ContextResult::from(result),
-                    HeaderMap::new(),
-                ),
-                headers,
-            )
-        }
-        ChainStep::DoneConsumed(result) => ContextStep::Done(
-            finish_context(
-                method,
-                stage,
-                budget,
-                policy,
-                ContextResult::from(result),
-                HeaderMap::new(),
-            ),
-            HeaderMap::new(),
-        ),
-        ChainStep::ReadyBorrowedAsync {
-            parts,
-            borrowed,
-            next_index,
-            hook,
-            tail,
-            request,
-        } => match tail {
-            TailHook::None if next_index >= borrowed.len() => finish_async_context_step(
-                config,
-                method,
-                stage,
-                budget,
-                policy,
-                parts,
-                request,
-                move |parts, request| hook(&parts, request),
-            ),
-            TailHook::None | TailHook::Owned(_) => finish_async_chain_step(
-                config, method, stage, budget, policy, parts, borrowed, next_index, &*hook, tail,
-                request,
-            ),
-        },
-        ChainStep::ReadyOwnedAsync {
-            parts,
-            hook,
-            request,
-        } => finish_async_context_step(
-            config,
-            method,
-            stage,
-            budget,
-            policy,
-            parts,
-            request,
-            |parts, request| hook(*parts, request),
-        ),
-    }
-}
-
-#[inline]
-fn apply_context_start(
-    config: &GraphQLConfig,
-    method: MethodKind,
-    stage: Stage,
-    parts: RequestParts,
-    params: params::Params,
-    budget: Option<TimeoutBudget>,
-) -> ContextStep {
-    if matches!(config.context, ContextHooks::None) {
-        let (headers, federated_trace) = match parts {
-            RequestParts::RecycledHeaders {
-                headers,
-                federated_trace,
-            } => (headers, federated_trace),
-            RequestParts::Full(parts) => {
-                let trace = config
-                    .server
-                    .has_federated_tracing()
-                    .then(|| federated_tracing_request(&parts.headers))
-                    .flatten();
-                (reclaim_headers(parts.headers), trace)
-            }
-        };
-        let mut request = params.into_request();
-        if let Some(trace) = federated_trace {
-            request.data.insert(trace);
-        }
-        let stage = stage.on(Event::Context(true));
-        method.restrict(&mut request);
-        apply_request_budget(&mut request, budget, config.timeout_policy());
-        return ContextStep::Done(Ok((stage, request)), headers);
-    }
-    apply_context_hooks_start(config, method, stage, parts, params, budget)
-}
-
-#[inline(never)]
-#[deny(clippy::wildcard_enum_match_arm)]
-fn apply_context_hooks_start(
-    config: &GraphQLConfig,
-    method: MethodKind,
-    stage: Stage,
-    parts: RequestParts,
-    params: params::Params,
-    budget: Option<TimeoutBudget>,
-) -> ContextStep {
-    let policy = config.timeout_policy();
-    let parts = expect_full_parts(parts);
-    let mut request = attach_federated_trace(config, &parts.headers, params.into_request());
-    method.restrict(&mut request);
-    apply_request_budget(&mut request, budget, policy);
-    match &config.context {
-        ContextHooks::None => unreachable!("handled inline in apply_context_start"),
-        ContextHooks::Owned(owned) => match owned {
-            ContextHook::Sync(hook) => {
-                let hooked = hook(*parts, request);
-                ContextStep::Done(
-                    finish_context(
-                        method,
-                        stage,
-                        budget,
-                        policy,
-                        ContextResult::from(hooked),
-                        HeaderMap::new(),
-                    ),
-                    HeaderMap::new(),
-                )
-            }
-            ContextHook::Async(hook) => finish_async_context_step(
-                config,
-                method,
-                stage,
-                budget,
-                policy,
-                parts,
-                request,
-                |p, req| hook(*p, req),
-            ),
-        },
-        ContextHooks::Borrowed(borrowed) => run_borrowed_start(
-            config,
-            method,
-            stage,
-            budget,
-            policy,
-            parts,
-            borrowed,
-            TailHookRef::None,
-            request,
-        ),
-        ContextHooks::BorrowedThenOwned { borrowed, owned } => run_borrowed_start(
-            config,
-            method,
-            stage,
-            budget,
-            policy,
-            parts,
-            borrowed,
-            TailHookRef::Owned(owned),
-            request,
-        ),
-    }
-}
-
-#[inline]
-fn attach_transport_timer(config: &GraphQLConfig, request: &mut Request) {
-    if request.timer.is_none()
-        && config.server.timer().is_none()
-        && (request.timeout.is_some()
-            || request.deadline.is_some()
-            || config.server.timeout().is_some())
-    {
-        request.timer = Some(crate::timer::transport_timer());
-    }
-}
-
-fn resolve_timer(config: &GraphQLConfig) -> Arc<dyn Timer> {
-    config
-        .server
-        .timer()
-        .cloned()
-        .unwrap_or_else(crate::timer::transport_timer)
-}
-
-/// Outlined and boxed so `TimeoutFuture` does not bloat untimed requests'
-/// futures.
-#[cold]
-fn read_body_with_timeout_boxed<B>(
-    config: &Arc<GraphQLConfig>,
-    declared: Option<u64>,
-    body: B,
-    budget: TimeoutBudget,
-) -> BoxFuture<Result<BodyBytes, GraphQLRejection>>
-where
-    B: http_body::Body<Data = Bytes> + Send + 'static,
-    B::Error: Into<BoxError>,
-{
-    let limit = config.body_limit;
-    let timer = Some(resolve_timer(config));
-    Box::pin(async move {
-        if budget.is_expired() {
-            return Err(GraphQLRejection::request_timeout());
-        }
-        match TimeoutFuture::new(read_body(limit, declared, body), budget, timer).await {
-            Ok(res) => res,
-            Err(_) => Err(GraphQLRejection::request_timeout()),
-        }
-    })
-}
-
-#[cold]
-fn timeout_context_hook_boxed(
-    inner: BoxFuture<Result<Request, Response>>,
-    budget: TimeoutBudget,
-    timer: Option<Arc<dyn Timer>>,
-) -> BoxFuture<ContextResult> {
-    Box::pin(async move {
-        match TimeoutFuture::new(inner, budget, timer).await {
-            Ok(res) => finish_enforced_hook(res, Some(budget)),
-            Err(_) => ContextResult::TimedOut,
-        }
-    })
-}
-
-#[inline]
-#[deny(clippy::wildcard_enum_match_arm)]
-fn finish_context(
-    method: MethodKind,
-    stage: Stage,
-    budget: Option<TimeoutBudget>,
-    policy: TimeoutPolicy,
-    hooked: ContextResult,
-    headers: HeaderMap,
-) -> Result<(Stage, Request), Response> {
-    match hooked {
-        ContextResult::Ok(mut request) => {
-            let stage = stage.on(Event::Context(true));
-            // Again after the hook, which may have replaced the request.
-            method.restrict(&mut request);
-            apply_request_budget(&mut request, budget, policy);
-            Ok((stage, request))
-        }
-        ContextResult::Rejected(response) => {
-            let _ = stage.on(Event::Context(false));
-            Err(response)
-        }
-        ContextResult::TimedOut => {
-            let Stage::Done(reply @ Reply::ContextTimeout) = stage.on(Event::ContextTimedOut)
-            else {
-                unreachable!("context timeout must end in Reply::ContextTimeout");
-            };
-            Err(crate::response::reply_response_with_headers(
-                reply,
-                &request_timeout_response(),
-                headers,
-            ))
-        }
-    }
-}
-
-async fn run_decoded_single_service(
-    config: Arc<GraphQLConfig>,
-    method: MethodKind,
-    stage: Stage,
+    delivery: Delivery,
     parts: RequestParts,
     params: params::Params,
     budget: Option<TimeoutBudget>,
     is_head: bool,
+}
+
+async fn run_decoded_single_service(
+    config: Arc<GraphQLConfig>,
+    decoded: DecodedRequest,
 ) -> Result<Response, Infallible> {
-    let (stage, mut request, headers) =
-        match apply_context_start(&config, method, stage, parts, params, budget) {
-            ContextStep::Done(res, headers) => match res {
-                Ok((stage, request)) => (stage, request, headers),
-                Err(response) => return Ok(maybe_without_body(response, is_head)),
-            },
-            ContextStep::Async {
-                method,
-                stage,
-                budget,
-                fut,
-            } => {
-                let hooked = fut.await;
-                match finish_context(
-                    method,
-                    stage,
-                    budget,
-                    config.timeout_policy(),
-                    hooked,
-                    HeaderMap::new(),
-                ) {
-                    Ok((stage, request)) => (stage, request, HeaderMap::new()),
-                    Err(response) => return Ok(maybe_without_body(response, is_head)),
-                }
-            }
-        };
-    attach_transport_timer(&config, &mut request);
-    let response = if params::unsupported_persisted(&request, &config.server) {
-        persisted_query_not_supported_response()
-    } else {
-        config.server.execute(request).await
+    let (stage, request, headers) = match resolve_context(
+        &config,
+        decoded.method,
+        decoded.delivery,
+        decoded.parts,
+        decoded.params,
+        decoded.budget,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(response) => return Ok(maybe_without_body(response, decoded.is_head)),
     };
     Ok(maybe_without_body(
-        finish_executed(
-            stage.on(Event::of_response(&response)),
-            &response,
-            headers,
-            &config,
-        ),
-        is_head,
+        execute_single(&config, stage, request, headers).await,
+        decoded.is_head,
     ))
 }
 
 #[cfg(feature = "sse")]
 async fn run_decoded_sse_service(
     config: Arc<GraphQLConfig>,
-    method: MethodKind,
-    stage: Stage,
-    parts: RequestParts,
-    params: params::Params,
-    budget: Option<TimeoutBudget>,
-    is_head: bool,
+    decoded: DecodedRequest,
 ) -> Result<Response, Infallible> {
-    let (stage, mut request) =
-        match apply_context_start(&config, method, stage, parts, params, budget) {
-            ContextStep::Done(res, _headers) => match res {
-                Ok((stage, request)) => (stage, request),
-                Err(response) => return Ok(maybe_without_body(response, is_head)),
-            },
-            ContextStep::Async {
-                method,
-                stage,
-                budget,
-                fut,
-            } => {
-                let hooked = fut.await;
-                match finish_context(
-                    method,
-                    stage,
-                    budget,
-                    config.timeout_policy(),
-                    hooked,
-                    HeaderMap::new(),
-                ) {
-                    Ok((stage, request)) => (stage, request),
-                    Err(response) => return Ok(maybe_without_body(response, is_head)),
-                }
-            }
-        };
-    attach_transport_timer(&config, &mut request);
+    let (stage, mut request, _headers) = match resolve_context(
+        &config,
+        decoded.method,
+        decoded.delivery,
+        decoded.parts,
+        decoded.params,
+        decoded.budget,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(response) => return Ok(maybe_without_body(response, decoded.is_head)),
+    };
+    crate::timer::attach_if_needed(&mut request, &config.server);
     let unsupported = params::unsupported_persisted(&request, &config.server);
     Ok(maybe_without_body(
         execute_sse_inline(&config, stage, request, unsupported).await,
-        is_head,
+        decoded.is_head,
     ))
 }
 
 async fn run_decoded_multipart_service(
     config: Arc<GraphQLConfig>,
-    method: MethodKind,
-    stage: Stage,
-    parts: RequestParts,
-    params: params::Params,
-    budget: Option<TimeoutBudget>,
-    is_head: bool,
+    decoded: DecodedRequest,
 ) -> Result<Response, Infallible> {
-    let (stage, mut request) =
-        match apply_context_start(&config, method, stage, parts, params, budget) {
-            ContextStep::Done(res, _headers) => match res {
-                Ok((stage, request)) => (stage, request),
-                Err(response) => return Ok(maybe_without_body(response, is_head)),
-            },
-            ContextStep::Async {
-                method,
-                stage,
-                budget,
-                fut,
-            } => {
-                let hooked = fut.await;
-                match finish_context(
-                    method,
-                    stage,
-                    budget,
-                    config.timeout_policy(),
-                    hooked,
-                    HeaderMap::new(),
-                ) {
-                    Ok((stage, request)) => (stage, request),
-                    Err(response) => return Ok(maybe_without_body(response, is_head)),
-                }
-            }
-        };
-    attach_transport_timer(&config, &mut request);
+    let (stage, mut request, _headers) = match resolve_context(
+        &config,
+        decoded.method,
+        decoded.delivery,
+        decoded.parts,
+        decoded.params,
+        decoded.budget,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(response) => return Ok(maybe_without_body(response, decoded.is_head)),
+    };
+    crate::timer::attach_if_needed(&mut request, &config.server);
     let unsupported = params::unsupported_persisted(&request, &config.server);
     Ok(maybe_without_body(
         execute_multipart_inline(&config, stage, request, unsupported).await,
-        is_head,
+        decoded.is_head,
     ))
 }
 
@@ -2687,138 +1270,6 @@ fn execute_multipart_boxed(
     Box::pin(async move { execute_multipart_inline(&config, stage, request, unsupported).await })
 }
 
-fn attach_federated_trace(
-    config: &GraphQLConfig,
-    headers: &http::HeaderMap,
-    request: Request,
-) -> Request {
-    if config.server.has_federated_tracing()
-        && let Some(trace) = federated_tracing_request(headers)
-    {
-        return request.data(trace);
-    }
-    request
-}
-
-/// Collected HTTP request body bytes: single-frame bodies borrow `Bytes`
-/// without copying, while multi-frame bodies keep their `Vec<u8>` directly
-/// without allocating `Bytes`'s `Box<Shared>`.
-enum BodyBytes {
-    One(Bytes),
-    Many(Vec<u8>),
-}
-
-impl std::ops::Deref for BodyBytes {
-    type Target = [u8];
-
-    #[inline]
-    fn deref(&self) -> &[u8] {
-        match self {
-            Self::One(bytes) => bytes,
-            Self::Many(vec) => vec,
-        }
-    }
-}
-
-async fn read_body<B>(
-    limit: usize,
-    declared: Option<u64>,
-    body: B,
-) -> Result<BodyBytes, GraphQLRejection>
-where
-    B: http_body::Body<Data = Bytes> + Send + 'static,
-    B::Error: Into<BoxError>,
-{
-    let limit_error = |e: BoxError| {
-        if e.is::<LengthLimitError>() {
-            GraphQLRejection::payload_too_large(limit)
-        } else {
-            GraphQLRejection::new(
-                Failure::BadRequest,
-                format!("failed to read the request body: {e}"),
-            )
-        }
-    };
-    // Collect the data frames: a body that arrives in one chunk (the
-    // common case in process and for small bodies) is returned as is,
-    // without a copy; several are concatenated once into a buffer sized
-    // from `Content-Length` without wrapping it in `Bytes::from(Vec)`.
-    let mut body = std::pin::pin!(Limited::new(body, limit));
-    let mut acc = BodyBytes::One(Bytes::new());
-    while let Some(frame) = body.frame().await {
-        let Ok(data) = frame.map_err(limit_error)?.into_data() else {
-            continue; // trailers
-        };
-        if data.is_empty() {
-            continue;
-        }
-        match &mut acc {
-            BodyBytes::Many(buf) => buf.extend_from_slice(&data),
-            BodyBytes::One(first) if first.is_empty() => {
-                *first = data;
-                if http_body::Body::is_end_stream(&*body) {
-                    break;
-                }
-            }
-            BodyBytes::One(first) => {
-                let hint = declared.and_then(|len| usize::try_from(len).ok());
-                let mut buf =
-                    Vec::with_capacity(hint.unwrap_or(0).max(first.len() + data.len()).min(limit));
-                buf.extend_from_slice(first);
-                buf.extend_from_slice(&data);
-                acc = BodyBytes::Many(buf);
-            }
-        }
-    }
-    Ok(acc)
-}
-
-enum RequestParts {
-    Full(Box<Parts>),
-    RecycledHeaders {
-        headers: HeaderMap,
-        federated_trace: Option<artemis_server::FederatedTracingRequest>,
-    },
-}
-
-impl RequestParts {
-    #[inline]
-    fn into_headers(self) -> HeaderMap {
-        match self {
-            Self::Full(parts) => reclaim_headers(parts.headers),
-            Self::RecycledHeaders { headers, .. } => headers,
-        }
-    }
-}
-
-struct PreparedPost<B> {
-    stage: Stage,
-    declared: Option<u64>,
-    parts: RequestParts,
-    body: B,
-    budget: Option<TimeoutBudget>,
-}
-
-enum Prepared<B> {
-    Ready(Response),
-    Post(PreparedPost<B>),
-    Decoded {
-        method: MethodKind,
-        stage: Stage,
-        parts: RequestParts,
-        params: params::Params,
-        budget: Option<TimeoutBudget>,
-    },
-}
-
-#[inline]
-fn parse_content_length(headers: &http::HeaderMap) -> Option<u64> {
-    headers
-        .get(CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-}
-
 /// The response for the stage an executed (or refused) request finished
 /// in: the GraphQL response as its reply says, or, for the server's refusal
 /// of a GET's mutation, the decode-time check's `405` (the same status,
@@ -2841,7 +1292,9 @@ fn finish_executed(
         }
         stage => unreachable!("after execution: {stage:?}"),
     };
-    config.on_response.run(response, &mut http_response);
+    config
+        .on_response
+        .for_each(|hook| hook(response, &mut http_response));
     http_response
 }
 
@@ -2863,29 +1316,11 @@ fn finish_executed_timed(
     };
     config
         .on_response_serialized
-        .run(response, &metrics, &mut http_response);
-    config.on_response.run(response, &mut http_response);
+        .for_each(|hook| hook(response, &metrics, &mut http_response));
+    config
+        .on_response
+        .for_each(|hook| hook(response, &mut http_response));
     http_response
-}
-
-/// Strip the body for a `HEAD` request while preserving `Content-Length`.
-#[inline]
-fn maybe_without_body(response: Response, is_head: bool) -> Response {
-    if is_head {
-        without_body(response)
-    } else {
-        response
-    }
-}
-
-/// A HEAD response: GET's status and headers, with `Content-Length` kept
-/// and no content (RFC 9110 §9.3.2).
-fn without_body(response: Response) -> Response {
-    let (mut parts, body) = response.into_parts();
-    if let Some(len) = http_body::Body::size_hint(&body).exact() {
-        parts.headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
-    }
-    Response::from_parts(parts, axum::body::Body::empty())
 }
 
 // `Ready(Response)` stays inline to avoid heap-boxing early rejections and
@@ -2962,6 +1397,7 @@ where
         Poll::Ready(Ok(()))
     }
 
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
         let (parts, body) = request.into_parts();
         let is_head = parts.method == Method::HEAD;
@@ -2969,68 +1405,62 @@ where
             Prepared::Ready(response) => {
                 GraphQLFuture::ready(maybe_without_body(response, is_head))
             }
-            Prepared::Post(post) => match post.stage {
-                Stage::ReadingBody(Delivery::Single(_)) => GraphQLFuture::pending(Box::pin(
-                    run_post_single_service(Arc::clone(&self.config), post),
-                )),
-                #[cfg(feature = "sse")]
-                Stage::ReadingBody(Delivery::EventStream) => GraphQLFuture::pending(Box::pin(
-                    run_post_sse_service(Arc::clone(&self.config), post),
-                )),
-                Stage::ReadingBody(Delivery::Multipart) => GraphQLFuture::pending(Box::pin(
-                    run_post_multipart_service(Arc::clone(&self.config), post),
-                )),
-                stage => unreachable!("PreparedPost must be in ReadingBody: {stage:?}"),
-            },
+            Prepared::Post(post) => {
+                match post.delivery {
+                    Delivery::Single(_) => GraphQLFuture::pending(Box::pin(
+                        run_post_single_service(Arc::clone(&self.config), post),
+                    )),
+                    #[cfg(feature = "sse")]
+                    Delivery::EventStream => GraphQLFuture::pending(Box::pin(
+                        run_post_sse_service(Arc::clone(&self.config), post),
+                    )),
+                    #[cfg(not(feature = "sse"))]
+                    Delivery::EventStream => unreachable!("SSE feature is disabled"),
+                    Delivery::Multipart => GraphQLFuture::pending(Box::pin(
+                        run_post_multipart_service(Arc::clone(&self.config), post),
+                    )),
+                }
+            }
             Prepared::Decoded {
                 method,
-                stage,
+                delivery,
                 parts,
                 params,
                 budget,
-            } => match stage {
-                Stage::Decoded(Delivery::Single(_)) => {
-                    GraphQLFuture::pending(Box::pin(run_decoded_single_service(
-                        Arc::clone(&self.config),
-                        method,
-                        stage,
-                        parts,
-                        params,
-                        budget,
-                        is_head,
-                    )))
+            } => {
+                let decoded = DecodedRequest {
+                    method,
+                    delivery,
+                    parts,
+                    params,
+                    budget,
+                    is_head,
+                };
+                match delivery {
+                    Delivery::Single(_) => GraphQLFuture::pending(Box::pin(
+                        run_decoded_single_service(Arc::clone(&self.config), decoded),
+                    )),
+                    #[cfg(feature = "sse")]
+                    Delivery::EventStream => GraphQLFuture::pending(Box::pin(
+                        run_decoded_sse_service(Arc::clone(&self.config), decoded),
+                    )),
+                    #[cfg(not(feature = "sse"))]
+                    Delivery::EventStream => unreachable!("SSE feature is disabled"),
+                    Delivery::Multipart => GraphQLFuture::pending(Box::pin(
+                        run_decoded_multipart_service(Arc::clone(&self.config), decoded),
+                    )),
                 }
-                #[cfg(feature = "sse")]
-                Stage::Decoded(Delivery::EventStream) => {
-                    GraphQLFuture::pending(Box::pin(run_decoded_sse_service(
-                        Arc::clone(&self.config),
-                        method,
-                        stage,
-                        parts,
-                        params,
-                        budget,
-                        is_head,
-                    )))
-                }
-                Stage::Decoded(Delivery::Multipart) => {
-                    GraphQLFuture::pending(Box::pin(run_decoded_multipart_service(
-                        Arc::clone(&self.config),
-                        method,
-                        stage,
-                        parts,
-                        params,
-                        budget,
-                        is_head,
-                    )))
-                }
-                stage => unreachable!("Prepared::Decoded must be in Decoded: {stage:?}"),
-            },
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::context_chain::{
+        ChainState, ChainTimer, ContextAsyncFuture, ContextChainFuture, ContextResult, ContextStep,
+        HookContext, TailHook, apply_context_start,
+    };
     use super::*;
 
     fn test_server() -> Server {
@@ -3069,80 +1499,24 @@ mod tests {
     }
 
     #[test]
-    fn context_selects_sync_or_async_fast_path() {
+    fn context_and_and_context_select_sync_or_async_fast_path() {
         let server = test_server();
 
-        let sync_closure = GraphQL::new(server.clone()).context(|_parts, request| Ok(request));
         assert!(matches!(
-            sync_closure.config.context,
+            GraphQL::new(server.clone())
+                .context(|_parts, request| Ok(request))
+                .config
+                .context,
             ContextHooks::Owned(ContextHook::Sync(_))
         ));
-
-        let sync_item = GraphQL::new(server.clone()).context(sync_fn);
         assert!(matches!(
-            sync_item.config.context,
-            ContextHooks::Owned(ContextHook::Sync(_))
-        ));
-
-        let async_closure =
-            GraphQL::new(server.clone()).context(|_parts, request| async move { Ok(request) });
-        assert!(matches!(
-            async_closure.config.context,
+            GraphQL::new(server.clone())
+                .context(async_fn)
+                .config
+                .context,
             ContextHooks::Owned(ContextHook::Async(_))
         ));
 
-        let async_item = GraphQL::new(server).context(async_fn);
-        assert!(matches!(
-            async_item.config.context,
-            ContextHooks::Owned(ContextHook::Async(_))
-        ));
-    }
-
-    #[test]
-    fn and_context_selects_sync_or_async_and_transitions_cleanly() {
-        let server = test_server();
-
-        let empty = GraphQL::new(server.clone());
-        assert!(empty.config.context.is_empty());
-
-        let sync_closure = GraphQL::new(server.clone()).and_context(|_parts, request| Ok(request));
-        match &sync_closure.config.context {
-            ContextHooks::Borrowed(hooks) => {
-                assert_eq!(hooks.len(), 1);
-                assert!(matches!(hooks[0], BorrowedContextHook::Sync(_)));
-            }
-            _ => panic!("expected Borrowed"),
-        }
-
-        let sync_item = GraphQL::new(server.clone()).and_context(sync_borrowed_fn);
-        match &sync_item.config.context {
-            ContextHooks::Borrowed(hooks) => {
-                assert_eq!(hooks.len(), 1);
-                assert!(matches!(hooks[0], BorrowedContextHook::Sync(_)));
-            }
-            _ => panic!("expected Borrowed"),
-        }
-
-        let async_closure =
-            GraphQL::new(server.clone()).and_context(|_parts, request| async move { Ok(request) });
-        match &async_closure.config.context {
-            ContextHooks::Borrowed(hooks) => {
-                assert_eq!(hooks.len(), 1);
-                assert!(matches!(hooks[0], BorrowedContextHook::Async(_)));
-            }
-            _ => panic!("expected Borrowed"),
-        }
-
-        let async_item = GraphQL::new(server.clone()).and_context(async_borrowed_fn);
-        match &async_item.config.context {
-            ContextHooks::Borrowed(hooks) => {
-                assert_eq!(hooks.len(), 1);
-                assert!(matches!(hooks[0], BorrowedContextHook::Async(_)));
-            }
-            _ => panic!("expected Borrowed"),
-        }
-
-        // Owned -> AppendBorrowed -> AppendBorrowed -> ReplaceOwned
         let composed = GraphQL::new(server)
             .context(sync_fn)
             .and_context(sync_borrowed_fn)
@@ -3156,262 +1530,11 @@ mod tests {
             }
             _ => panic!("expected BorrowedThenOwned"),
         }
-
-        let replaced = composed.context(async_fn);
-        assert!(matches!(
-            replaced.config.context,
-            ContextHooks::Owned(ContextHook::Async(_))
-        ));
-    }
-
-    #[test]
-    fn response_hooks_state_transitions() {
-        let server = test_server();
-
-        let none = GraphQL::new(server);
-        assert!(none.config.on_response.is_empty());
-
-        let one = none.and_on_response(|_, _| {});
-        assert!(matches!(one.config.on_response, ResponseHooks::One(_)));
-
-        let two = one.and_on_response(|_, _| {});
-        match &two.config.on_response {
-            ResponseHooks::Many(hooks) => assert_eq!(hooks.len(), 2),
-            _ => panic!("expected Many"),
-        }
-
-        let three = two.and_on_response(|_, _| {});
-        match &three.config.on_response {
-            ResponseHooks::Many(hooks) => assert_eq!(hooks.len(), 3),
-            _ => panic!("expected Many"),
-        }
-
-        let replaced = three.on_response(|_, _| {});
-        assert!(matches!(replaced.config.on_response, ResponseHooks::One(_)));
-    }
-
-    #[test]
-    fn response_serialize_hooks_state_transitions() {
-        let server = test_server();
-
-        let none = GraphQL::new(server);
-        assert!(none.config.on_response_serialized.is_empty());
-        assert!(format!("{none:?}").contains("on_response_serialized: false"));
-
-        let one = none.and_on_response_serialized(|_, _, _| {});
-        assert!(matches!(
-            one.config.on_response_serialized,
-            ResponseSerializeHooks::One(_)
-        ));
-        assert!(format!("{one:?}").contains("on_response_serialized: true"));
-
-        let two = one.and_on_response_serialized(|_, _, _| {});
-        match &two.config.on_response_serialized {
-            ResponseSerializeHooks::Many(hooks) => assert_eq!(hooks.len(), 2),
-            _ => panic!("expected Many"),
-        }
-
-        let three = two.and_on_response_serialized(|_, _, _| {});
-        match &three.config.on_response_serialized {
-            ResponseSerializeHooks::Many(hooks) => assert_eq!(hooks.len(), 3),
-            _ => panic!("expected Many"),
-        }
-
-        let replaced = three.on_response_serialized(|_, _, _| {});
-        assert!(matches!(
-            replaced.config.on_response_serialized,
-            ResponseSerializeHooks::One(_)
-        ));
-
-        // Exhaustive 6-pair transition check for ResponseSerializeHooks::register.
-        let noop: Arc<ResponseSerializeHook> = Arc::new(|_, _, _| {});
-        let cases: Vec<(ResponseSerializeHooks, usize, usize)> = vec![
-            (ResponseSerializeHooks::None, 1, 1),
-            (ResponseSerializeHooks::One(Arc::clone(&noop)), 1, 2),
-            (
-                ResponseSerializeHooks::Many(Arc::from([Arc::clone(&noop), Arc::clone(&noop)])),
-                1,
-                3,
-            ),
-        ];
-        for (state, want_replace, want_append) in cases {
-            let count = |h: &ResponseSerializeHooks| match h {
-                ResponseSerializeHooks::None => 0,
-                ResponseSerializeHooks::One(_) => 1,
-                ResponseSerializeHooks::Many(v) => v.len(),
-            };
-            assert_eq!(
-                count(
-                    &state
-                        .clone()
-                        .register(ResponseSerializeHookRegistration::Replace(Arc::clone(
-                            &noop
-                        )))
-                ),
-                want_replace
-            );
-            assert_eq!(
-                count(
-                    &state.register(ResponseSerializeHookRegistration::Append(Arc::clone(&noop)))
-                ),
-                want_append
-            );
-        }
-    }
-
-    #[test]
-    fn context_async_future_drops_inner_on_ready_and_rejects_repoll() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::task::Waker;
-
-        struct TrackingFuture<T> {
-            polls: Arc<AtomicUsize>,
-            dropped: Arc<AtomicBool>,
-            make_out: fn() -> T,
-        }
-
-        impl<T> Future for TrackingFuture<T> {
-            type Output = T;
-            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
-                self.polls.fetch_add(1, Ordering::SeqCst);
-                Poll::Ready((self.make_out)())
-            }
-        }
-
-        impl<T> Drop for TrackingFuture<T> {
-            fn drop(&mut self) {
-                self.dropped.store(true, Ordering::SeqCst);
-            }
-        }
-
-        let waker = Waker::noop();
-        let mut cx = Context::from_waker(waker);
-
-        // 1. Untimed variant
-        let polls = Arc::new(AtomicUsize::new(0));
-        let dropped = Arc::new(AtomicBool::new(false));
-        let mut fut = ContextAsyncFuture::Untimed(Box::pin(TrackingFuture {
-            polls: Arc::clone(&polls),
-            dropped: Arc::clone(&dropped),
-            make_out: || Ok(Request::new("{ ok }")),
-        }));
-        assert!(matches!(
-            Pin::new(&mut fut).poll(&mut cx),
-            Poll::Ready(ContextResult::Ok(_))
-        ));
-        assert!(
-            dropped.load(Ordering::SeqCst),
-            "Untimed inner future must be dropped immediately on Ready"
-        );
-        let repoll = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = Pin::new(&mut fut).poll(&mut cx);
-        }));
-        assert!(repoll.is_err(), "re-polling completed Untimed must panic");
-        assert_eq!(
-            polls.load(Ordering::SeqCst),
-            1,
-            "re-polling must not touch inner future"
-        );
-
-        // 2. Timed variant
-        let polls = Arc::new(AtomicUsize::new(0));
-        let dropped = Arc::new(AtomicBool::new(false));
-        let mut fut = ContextAsyncFuture::Timed(Box::pin(TrackingFuture {
-            polls: Arc::clone(&polls),
-            dropped: Arc::clone(&dropped),
-            make_out: || ContextResult::TimedOut,
-        }));
-        assert!(matches!(
-            Pin::new(&mut fut).poll(&mut cx),
-            Poll::Ready(ContextResult::TimedOut)
-        ));
-        assert!(
-            dropped.load(Ordering::SeqCst),
-            "Timed inner future must be dropped immediately on Ready"
-        );
-        let repoll = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = Pin::new(&mut fut).poll(&mut cx);
-        }));
-        assert!(repoll.is_err(), "re-polling completed Timed must panic");
-        assert_eq!(
-            polls.load(Ordering::SeqCst),
-            1,
-            "re-polling must not touch inner future"
-        );
-    }
-
-    #[test]
-    fn context_async_future_drops_inner_on_panic_and_rejects_repoll() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::task::Waker;
-
-        struct PanickingFuture<T> {
-            polls: Arc<AtomicUsize>,
-            dropped: Arc<AtomicBool>,
-            _marker: std::marker::PhantomData<T>,
-        }
-
-        impl<T> Future for PanickingFuture<T> {
-            type Output = T;
-            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
-                self.polls.fetch_add(1, Ordering::SeqCst);
-                panic!("boom in hook future");
-            }
-        }
-
-        impl<T> Drop for PanickingFuture<T> {
-            fn drop(&mut self) {
-                self.dropped.store(true, Ordering::SeqCst);
-            }
-        }
-
-        let waker = Waker::noop();
-        let mut cx = Context::from_waker(waker);
-
-        for timed in [false, true] {
-            let polls = Arc::new(AtomicUsize::new(0));
-            let dropped = Arc::new(AtomicBool::new(false));
-            let mut fut = if timed {
-                ContextAsyncFuture::Timed(Box::pin(PanickingFuture::<ContextResult> {
-                    polls: Arc::clone(&polls),
-                    dropped: Arc::clone(&dropped),
-                    _marker: std::marker::PhantomData,
-                }))
-            } else {
-                ContextAsyncFuture::Untimed(Box::pin(
-                    PanickingFuture::<Result<Request, Response>> {
-                        polls: Arc::clone(&polls),
-                        dropped: Arc::clone(&dropped),
-                        _marker: std::marker::PhantomData,
-                    },
-                ))
-            };
-
-            let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = Pin::new(&mut fut).poll(&mut cx);
-            }));
-            assert!(first.is_err());
-            assert!(
-                dropped.load(Ordering::SeqCst),
-                "panicked inner future must be dropped immediately during unwind (timed={timed})"
-            );
-
-            let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = Pin::new(&mut fut).poll(&mut cx);
-            }));
-            assert!(second.is_err());
-            assert_eq!(
-                polls.load(Ordering::SeqCst),
-                1,
-                "re-polling after unwind must not re-poll panicked inner future (timed={timed})"
-            );
-        }
     }
 
     /// Exhaustively pins `ContextHooks::register` (4 states × 2 events = 8 pairs)
-    /// and `ResponseHooks::register` (3 states × 2 events = 6 pairs) against
-    /// `RegisterReplaceOwned`, `RegisterAppendBorrowed`, `RegisterReplaceResp`,
-    /// and `RegisterAppendResp` in `spec/ContextHookChain.tla`.
+    /// and `HookList::register` (3 states × 2 events = 6 pairs) against
+    /// `spec/ContextHookChain.tla`.
     #[test]
     fn registration_transition_tables_match_model() {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3423,7 +1546,7 @@ mod tests {
         }
 
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        enum RespShape {
+        enum ListShape {
             None,
             One,
             Many(usize),
@@ -3442,11 +1565,11 @@ mod tests {
             }
         }
 
-        fn resp_shape(hooks: &ResponseHooks) -> RespShape {
+        fn list_shape<T: ?Sized>(hooks: &HookList<T>) -> ListShape {
             match hooks {
-                ResponseHooks::None => RespShape::None,
-                ResponseHooks::One(_) => RespShape::One,
-                ResponseHooks::Many(m) => RespShape::Many(m.len()),
+                HookList::None => ListShape::None,
+                HookList::One(_) => ListShape::One,
+                HookList::Many(m) => ListShape::Many(m.len()),
             }
         }
 
@@ -3494,28 +1617,94 @@ mod tests {
         }
 
         let noop: Arc<ResponseHook> = Arc::new(|_, _| {});
-        let resp_cases: Vec<(ResponseHooks, RespShape, RespShape)> = vec![
-            (ResponseHooks::None, RespShape::One, RespShape::One),
+        let list_cases: Vec<(ResponseHooks, ListShape, ListShape)> = vec![
+            (HookList::None, ListShape::One, ListShape::One),
             (
-                ResponseHooks::One(Arc::clone(&noop)),
-                RespShape::One,
-                RespShape::Many(2),
+                HookList::One(Arc::clone(&noop)),
+                ListShape::One,
+                ListShape::Many(2),
             ),
             (
-                ResponseHooks::Many(Arc::from([Arc::clone(&noop), Arc::clone(&noop)])),
-                RespShape::One,
-                RespShape::Many(3),
+                HookList::Many(Arc::from([Arc::clone(&noop), Arc::clone(&noop)])),
+                ListShape::One,
+                ListShape::Many(3),
             ),
         ];
 
-        for (state, expected_replace, expected_append) in resp_cases {
+        for (state, expected_replace, expected_append) in list_cases {
             let replaced = state
                 .clone()
-                .register(ResponseHookRegistration::Replace(Arc::clone(&noop)));
-            assert_eq!(resp_shape(&replaced), expected_replace);
+                .register(HookListRegistration::Replace(Arc::clone(&noop)));
+            assert_eq!(list_shape(&replaced), expected_replace);
 
-            let appended = state.register(ResponseHookRegistration::Append(Arc::clone(&noop)));
-            assert_eq!(resp_shape(&appended), expected_append);
+            let appended = state.register(HookListRegistration::Append(Arc::clone(&noop)));
+            assert_eq!(list_shape(&appended), expected_append);
+        }
+    }
+
+    #[test]
+    fn context_async_future_drops_inner_on_ready_or_panic_and_rejects_repoll() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::task::Waker;
+
+        struct TrackingFuture<T> {
+            polls: Arc<AtomicUsize>,
+            dropped: Arc<AtomicBool>,
+            make_out: fn() -> T,
+            panic: bool,
+        }
+
+        impl<T> Future for TrackingFuture<T> {
+            type Output = T;
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                assert!(!self.panic, "boom in hook future");
+                Poll::Ready((self.make_out)())
+            }
+        }
+
+        impl<T> Drop for TrackingFuture<T> {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        for (timed, panic) in [(false, false), (true, false), (false, true), (true, true)] {
+            let polls = Arc::new(AtomicUsize::new(0));
+            let dropped = Arc::new(AtomicBool::new(false));
+            let mut fut = if timed {
+                ContextAsyncFuture::Timed(Box::pin(TrackingFuture {
+                    polls: Arc::clone(&polls),
+                    dropped: Arc::clone(&dropped),
+                    make_out: || ContextResult::TimedOut,
+                    panic,
+                }))
+            } else {
+                ContextAsyncFuture::Untimed(Box::pin(TrackingFuture {
+                    polls: Arc::clone(&polls),
+                    dropped: Arc::clone(&dropped),
+                    make_out: || Ok(Request::new("{ ok }")),
+                    panic,
+                }))
+            };
+
+            let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Pin::new(&mut fut).poll(&mut cx)
+            }));
+            if panic {
+                assert!(first.is_err());
+            } else {
+                assert!(first.unwrap().is_ready());
+            }
+            assert!(dropped.load(Ordering::SeqCst));
+            let repoll = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = Pin::new(&mut fut).poll(&mut cx);
+            }));
+            assert!(repoll.is_err());
+            assert_eq!(polls.load(Ordering::SeqCst), 1);
         }
     }
 
@@ -3623,10 +1812,16 @@ mod tests {
             .into_parts();
 
         let mut chain = ContextChainFuture {
-            method: MethodKind::Post,
-            policy: TimeoutPolicy {
-                endpoint: None,
-                server: None,
+            ctx: HookContext {
+                method: MethodKind::Post,
+                stage: Stage::Decoded(Delivery::Single(
+                    crate::format::ResponseFormat::GraphQLResponseJson,
+                )),
+                budget: None,
+                policy: TimeoutPolicy {
+                    endpoint: None,
+                    server: None,
+                },
             },
             outer_budget: None,
             timer: crate::timer::transport_timer(),
@@ -3655,10 +1850,7 @@ mod tests {
             let _ = Pin::new(&mut chain).poll(&mut cx);
         }));
         assert!(first.is_err());
-        assert!(
-            dropped.load(Ordering::SeqCst),
-            "inner chain future must drop immediately on unwind"
-        );
+        assert!(dropped.load(Ordering::SeqCst));
         assert!(matches!(chain.state, ChainState::Done));
         assert!(matches!(chain.chain_timer, ChainTimer::None));
 
@@ -3677,15 +1869,17 @@ mod tests {
             .unwrap()
             .into_parts();
         let params = params::from_json_body(&Bytes::from_static(br#"{"query":"{ ok }"}"#)).unwrap();
-        match apply_context_start(
+        let ctx = HookContext::new(
             &graphql.config,
             MethodKind::Post,
-            Stage::Decoded(Delivery::Single(
-                crate::format::ResponseFormat::GraphQLResponseJson,
-            )),
+            Delivery::Single(crate::format::ResponseFormat::GraphQLResponseJson),
+            None,
+        );
+        match apply_context_start(
+            &graphql.config,
+            ctx,
             RequestParts::Full(Box::new(parts)),
             params,
-            None,
         ) {
             ContextStep::Async { fut, .. } => fut.await,
             ContextStep::Done(..) => panic!("expected an asynchronous hook to start"),
@@ -3764,8 +1958,9 @@ mod tests {
     #[tokio::test]
     async fn deadline_overrun_without_yielding_skips_next_async_hook() {
         use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Instant;
 
-        const TIGHTENED: Duration = Duration::from_millis(5);
+        const TIGHTENED: Duration = Duration::from_millis(2);
 
         for async_tightens in [false, true] {
             let next_called = Arc::new(AtomicBool::new(false));
@@ -3778,7 +1973,13 @@ mod tests {
                 graphql.and_context(|_, request| Ok(request.timeout(TIGHTENED)))
             }
             .and_context(|_, request| async move {
-                std::thread::sleep(TIGHTENED * 4);
+                // Overrun the enforced deadline without yielding or calling `thread::sleep`.
+                let deadline = request
+                    .deadline
+                    .unwrap_or_else(|| Instant::now() + TIGHTENED);
+                while Instant::now() <= deadline {
+                    std::hint::spin_loop();
+                }
                 Ok(request)
             })
             .and_context(move |_, request| {

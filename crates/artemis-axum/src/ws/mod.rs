@@ -118,8 +118,11 @@
 //! [`graphql-ws`]: https://github.com/enisdenjo/graphql-ws
 
 mod connection;
+mod init_hook;
 pub(crate) mod lifecycle;
 pub(crate) mod message;
+mod ops;
+mod wake;
 
 use std::convert::Infallible;
 use std::fmt;

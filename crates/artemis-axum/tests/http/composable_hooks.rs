@@ -796,9 +796,9 @@ async fn borrowed_rejection_skips_the_trailing_owned_context_hook() {
     }
 }
 
-// Uses real time because `TimeoutBudget` measures elapsed
-// `std::time::Instant`; `thread::sleep` sleeps *at least* its duration, so the
-// budget is always spent before the async hook is reached (no flakiness).
+// Uses a short monotonic spin past a 50µs endpoint budget so the budget is
+// deterministically spent in the sync hook without blocking a Tokio worker with
+// `std::thread::sleep`.
 #[tokio::test]
 async fn budget_spent_by_sync_hooks_skips_the_async_rest_of_the_chain() {
     let async_hook_called = Arc::new(AtomicBool::new(false));
@@ -811,13 +811,16 @@ async fn budget_spent_by_sync_hooks_skips_the_async_rest_of_the_chain() {
     let or = Arc::clone(&on_resp_ran);
 
     let svc = GraphQL::new(multi_data_server(Some(Arc::clone(&resolver_ran))))
-        .timeout(Some(Duration::from_millis(10)))
+        .timeout(Some(Duration::from_millis(5)))
         .context(move |_parts, req| {
             o.store(true, Ordering::SeqCst);
             async move { Ok(req) }
         })
         .and_context(|_parts, req| {
-            std::thread::sleep(Duration::from_millis(30));
+            let deadline = req.deadline.expect("endpoint timeout sets deadline");
+            while std::time::Instant::now() <= deadline {
+                std::hint::spin_loop();
+            }
             Ok(req)
         })
         .and_context(move |_parts, req| {

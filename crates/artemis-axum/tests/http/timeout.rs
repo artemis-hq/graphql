@@ -152,26 +152,31 @@ async fn http_slow_body_read_returns_408_and_drops_body() {
     assert!(body_dropped.load(Ordering::SeqCst));
 }
 
-// Uses real time because `TimeoutBudget` measures elapsed `std::time::Instant`
-// between the async context hook and GraphQL execution.
-#[tokio::test]
+// Paused tokio time with a large (10s) budget: the context hook elapses 10ms of
+// monotonic `std::time::Instant` so `budget.remaining() <= 9990ms`, and the
+// resolver awaits 9995ms of virtual time. If the shared deadline were reset to
+// a fresh 10s, the resolver would win; because it is preserved, the 504 fires
+// deterministically in ~10ms with >9.9s margin against OS scheduling jitter.
+#[tokio::test(start_paused = true)]
 async fn http_shared_deadline_spans_context_and_execution() {
     let server = Server::builder()
         .sdl("type Query { work: String! }")
-        .timeout(Some(Duration::from_millis(60)))
+        .timeout(Some(Duration::from_secs(10)))
         .query("work", |_| async {
-            tokio::time::sleep(Duration::from_millis(45)).await;
+            tokio::time::sleep(Duration::from_millis(9995)).await;
             Ok("done")
         })
         .build()
         .unwrap();
 
     let svc = GraphQL::new(server).context(|_parts, req| async move {
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        let target = std::time::Instant::now() + Duration::from_millis(10);
+        while std::time::Instant::now() < target {
+            std::hint::spin_loop();
+        }
         Ok(req)
     });
 
-    // 30ms context + 45ms resolver = 75ms > 60ms shared deadline -> 504.
     let r = send(svc, post(r#"{"query":"{ work }"}"#, Some(GQL))).await;
     assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT);
     assert!(r.body.contains(codes::REQUEST_TIMEOUT));
@@ -446,24 +451,26 @@ async fn context_hook_replacing_request_preserves_endpoint_timeout() {
 /// context hook replacing `Request` must keep the shared request deadline
 /// started at request arrival rather than resetting `Server::timeout` from
 /// scratch.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn async_context_hook_replacing_request_preserves_shared_server_deadline() {
     let server = Server::builder()
         .sdl("type Query { work: String! }")
-        .timeout(Some(Duration::from_millis(60)))
+        .timeout(Some(Duration::from_secs(10)))
         .query("work", |_| async {
-            tokio::time::sleep(Duration::from_millis(45)).await;
+            tokio::time::sleep(Duration::from_millis(9995)).await;
             Ok("done")
         })
         .build()
         .unwrap();
 
     let svc = GraphQL::new(server).context(|_parts, req| async move {
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        let target = std::time::Instant::now() + Duration::from_millis(10);
+        while std::time::Instant::now() < target {
+            std::hint::spin_loop();
+        }
         Ok(artemis_server::Request::new(req.query))
     });
 
-    // 30ms context + 45ms resolver = 75ms > 60ms shared deadline -> 504.
     let r = send(svc, post(r#"{"query":"{ work }"}"#, Some(GQL))).await;
     assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "body: {}", r.body);
     assert!(r.body.contains(codes::REQUEST_TIMEOUT), "body: {}", r.body);

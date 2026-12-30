@@ -31,13 +31,10 @@
 //! kernel's retransmission timeout.
 
 use std::convert::Infallible;
-use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use artemis_core::GraphQLError;
-use artemis_server::stream::Stream;
 use artemis_server::{Response as GraphQLResponseBody, ResponseStream};
 use axum::body::Body;
 use axum::response::Response;
@@ -47,7 +44,7 @@ use http::{HeaderMap, HeaderValue, StatusCode};
 use http_body::Frame;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 
-use crate::frame_buf::{FrameBuf, ReservePolicy};
+use crate::frame_buf::{FrameBuf, encode_frame_isolated, poll_response_isolated};
 
 /// `Content-Type` of an event stream.
 pub(crate) const EVENT_STREAM_CONTENT_TYPE: &str = "text/event-stream; charset=utf-8";
@@ -147,29 +144,9 @@ impl Stage {
     }
 }
 
-/// `event: next\ndata: <response>\n\n`. The serializer escapes every
-/// control character, so the JSON is one line. Writes into `frame_buf` and
-/// splits off an immutable `Bytes` frame so subsequent frames reuse the slab
-/// once the previous frame is dropped (or amortize into 4 KiB slabs once a
-/// consumer keeps prior frames in flight); `FrameBuf` bounds the size hint and
-/// retained slab and cleans up on panic unwind.
-fn next_event_into(
-    frame_buf: &mut FrameBuf,
-    events_emitted: &mut u8,
-    response: &GraphQLResponseBody,
-) -> Bytes {
-    let emitted = *events_emitted;
-    let frame = frame_buf.write_json_frame(
-        ReservePolicy::StreamAmortized {
-            frames_emitted: emitted,
-        },
-        b"event: next\ndata: ",
-        response,
-        b"\n\n",
-    );
-    *events_emitted = events_emitted.saturating_add(1);
-    frame
-}
+/// Prefix and suffix framing a `next` SSE event.
+const NEXT_PREFIX: &[u8] = b"event: next\ndata: ";
+const NEXT_SUFFIX: &[u8] = b"\n\n";
 
 /// Keep-alive timer state for an event stream: avoids storing a ~144-byte
 /// `tokio::time::Interval` inline when keep-alive is disabled.
@@ -197,7 +174,16 @@ impl EventStreamBody {
         match write {
             Write::Nothing => None,
             Write::Comment => Some(Bytes::from_static(COMMENT)),
-            Write::Next => response.map(|r| self.encode_next(r)),
+            Write::Next => response.map(|r| {
+                encode_frame_isolated(
+                    &mut self.stream,
+                    &mut self.frame_buf,
+                    &mut self.events_emitted,
+                    NEXT_PREFIX,
+                    r,
+                    NEXT_SUFFIX,
+                )
+            }),
             Write::Complete => {
                 self.stream = ResponseStream::finished();
                 self.keep_alive = KeepAlive::Off;
@@ -206,41 +192,6 @@ impl EventStreamBody {
                 Some(Bytes::from_static(COMPLETE))
             }
         }
-    }
-
-    /// Encode one `next` event, catching a mid-serialization panic (e.g. a user
-    /// `TypedObject::to_value_object()`) symmetrically with [`Self::poll_response`]:
-    /// finishes the stream and emits a clean terminal `Internal server error`
-    /// event into the already-cleaned framing buffer.
-    fn encode_next(&mut self, response: &GraphQLResponseBody) -> Bytes {
-        if let Ok(frame) = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            next_event_into(&mut self.frame_buf, &mut self.events_emitted, response)
-        })) {
-            return frame;
-        }
-        let old = std::mem::replace(&mut self.stream, ResponseStream::finished());
-        let _ = std::panic::catch_unwind(AssertUnwindSafe(move || drop(old)));
-        let err =
-            GraphQLResponseBody::from_errors(vec![GraphQLError::new("Internal server error")]);
-        next_event_into(&mut self.frame_buf, &mut self.events_emitted, &err)
-    }
-
-    /// Poll the response stream, turning a panic into a last response
-    /// carrying an error (the stream is finished after a panic).
-    fn poll_response(&mut self, cx: &mut Context<'_>) -> Poll<Option<GraphQLResponseBody>> {
-        if self.stream.is_finished() {
-            return Poll::Ready(None);
-        }
-        if let Ok(poll) = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            Pin::new(&mut self.stream).poll_next(cx)
-        })) {
-            return poll;
-        }
-        let old = std::mem::replace(&mut self.stream, ResponseStream::finished());
-        let _ = std::panic::catch_unwind(AssertUnwindSafe(move || drop(old)));
-        Poll::Ready(Some(GraphQLResponseBody::from_errors(vec![
-            GraphQLError::new("Internal server error"),
-        ])))
     }
 }
 
@@ -257,7 +208,7 @@ impl http_body::Body for EventStreamBody {
             Stage::Done | Stage::Aborted => return Poll::Ready(None),
             Stage::Opening => this.on(Event::Polled, None),
             Stage::Streaming if this.shutdown.is_triggered() => this.on(Event::Shutdown, None),
-            Stage::Streaming => match this.poll_response(cx) {
+            Stage::Streaming => match poll_response_isolated(&mut this.stream, cx) {
                 Poll::Ready(Some(response)) => this.on(Event::Response, Some(&response)),
                 Poll::Ready(None) => this.on(Event::Ended, None),
                 Poll::Pending => {
@@ -339,83 +290,28 @@ pub(crate) fn response(
 
 #[cfg(test)]
 mod tests {
+    use artemis_core::GraphQLError;
+    use artemis_server::stream::Stream;
+
     use super::*;
+    use crate::frame_buf::ReservePolicy;
 
-    #[test]
-    fn next_event_into_bounds_oversized_hint_and_cleans_up_on_panic() {
-        use std::any::Any;
-        use std::panic::{AssertUnwindSafe, catch_unwind};
-        use std::sync::Arc;
-
-        use artemis_core::{ObjectField, OrderedMap, TypedObject, Value};
-
-        use crate::frame_buf::FRAME_SLAB_MAX_RETAIN;
-
-        struct PanickingTyped;
-        impl TypedObject for PanickingTyped {
-            fn type_name(&self) -> &'static str {
-                "PanickingTyped"
-            }
-            fn field(&self, _name: &str) -> Option<ObjectField<'_>> {
-                None
-            }
-            fn to_value_object(&self) -> OrderedMap<String, Value> {
-                panic!("sse panic");
-            }
-            fn as_any(&self) -> &(dyn Any + Send + Sync) {
-                self
-            }
-            fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
-                self
-            }
-        }
-
-        let mut frame_buf = FrameBuf::new();
-        let mut emitted = 0u8;
-        let ok = GraphQLResponseBody::new(Some(Value::object([("a", Value::from(1))])), vec![]);
-        let first = next_event_into(&mut frame_buf, &mut emitted, &ok);
-        assert_eq!(emitted, 1);
-        assert_eq!(&first[..], b"event: next\ndata: {\"data\":{\"a\":1}}\n\n");
-
-        // Mid-serialization panic leaves `frame_buf` empty and clean.
-        let bad = GraphQLResponseBody::new(
-            Some(Value::object([
-                ("pad", Value::from("a".repeat(3000))),
-                (
-                    "boom",
-                    Value::Typed(Arc::new(PanickingTyped) as Arc<dyn TypedObject>),
-                ),
-            ])),
-            vec![],
+    fn next_event_into(
+        frame_buf: &mut FrameBuf,
+        events_emitted: &mut u8,
+        response: &GraphQLResponseBody,
+    ) -> Bytes {
+        let emitted = *events_emitted;
+        let frame = frame_buf.write_json_frame(
+            ReservePolicy::StreamAmortized {
+                frames_emitted: emitted,
+            },
+            NEXT_PREFIX,
+            response,
+            NEXT_SUFFIX,
         );
-        assert!(
-            catch_unwind(AssertUnwindSafe(|| next_event_into(
-                &mut frame_buf,
-                &mut emitted,
-                &bad
-            )))
-            .is_err()
-        );
-        assert_eq!(emitted, 1);
-        assert_eq!(frame_buf.len(), 0);
-        assert!(frame_buf.capacity() <= FRAME_SLAB_MAX_RETAIN);
-
-        let after = next_event_into(&mut frame_buf, &mut emitted, &ok);
-        assert_eq!(emitted, 2);
-        assert_eq!(&after[..], b"event: next\ndata: {\"data\":{\"a\":1}}\n\n");
-
-        // Oversized event does not retain oversized slab or unbounded hint.
-        let big = GraphQLResponseBody::new(
-            Some(Value::object([(
-                "blob",
-                Value::from("x".repeat(FRAME_SLAB_MAX_RETAIN + 8192)),
-            )])),
-            vec![],
-        );
-        let big_frame = next_event_into(&mut frame_buf, &mut emitted, &big);
-        assert!(big_frame.len() > FRAME_SLAB_MAX_RETAIN);
-        assert!((frame_buf.hint() as usize) <= FRAME_SLAB_MAX_RETAIN);
-        assert!(frame_buf.capacity() <= FRAME_SLAB_MAX_RETAIN);
+        *events_emitted = events_emitted.saturating_add(1);
+        frame
     }
 
     #[test]

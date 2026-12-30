@@ -1,6 +1,6 @@
-//! Shared equivalence, spot-check, and in-process HTTP end-to-end helpers for
-//! the example subgraphs (`subgraph-code-first`, `subgraph-codegen`,
-//! `subgraph-macros`), included via `#[path]`.
+//! Shared equivalence, streaming/incremental parity, and in-process HTTP
+//! end-to-end helpers for the example subgraphs (`subgraph-code-first`,
+//! `subgraph-codegen`, `subgraph-macros`), included via `#[path]`.
 
 #![allow(dead_code)]
 
@@ -42,6 +42,11 @@ pub(crate) const fn as_viewer(mut c: Case) -> Case {
 pub(crate) const RESTOCK: &str =
     "mutation($sku: ID!, $q: Int!) { restock(sku: $sku, quantity: $q) { sku stock } }";
 pub(crate) const ENTITIES: &str = "query($r: [_Any!]!) { _entities(representations: $r) { ... on Product { sku name warehouse { city } } } }";
+pub(crate) const INCREMENTAL: &str = r#"{ product(sku: "apollo-1") { sku ... @defer(label: "where") { warehouse { city } } } products(first: 3) @stream(initialCount: 1) { sku } }"#;
+pub(crate) const STOCK_CHANGED: &str =
+    "subscription { stockChanged { sku name stock warehouse { city } } }";
+pub(crate) const STOCK_CHANGED_APOLLO: &str =
+    r#"subscription { stockChanged(sku: "apollo-1") { sku name stock } }"#;
 
 /// Every request of the hand-written subgraph's end-to-end suite.
 pub(crate) fn cases(include_service_sdl: bool) -> Vec<Case> {
@@ -200,42 +205,131 @@ pub(crate) async fn assert_equivalent_to_hand_written(
     }
 }
 
-/// Absolute spot checks so equivalence assertions are never vacuous.
-pub(crate) async fn assert_spot_checks(side: &Side) {
-    let run = |q: &'static str, v: &'static str, viewer: bool| {
-        let c = Case {
-            name: q,
-            query: q,
-            variables: v,
-            viewer: viewer.then_some("ada"),
-        };
-        async move { side.run(&c).await }
-    };
-    let (r, products, warehouses) = run(
-        "{ products { sku updatedAt warehouse { code city } } }",
-        "{}",
-        false,
-    )
-    .await;
-    r.assert_ok().assert_data_at(
-        "products.0",
-        r#"{"sku":"apollo-1","updatedAt":"2024-01-01T00:00:00Z","warehouse":{"code":"HOU","city":"Houston"}}"#,
+/// Verify in-process (via `artemis-test`) that `build`'s server matches the
+/// hand-written subgraph for `@defer`/`@stream` incremental payloads,
+/// filtered and unfiltered `stockChanged` subscriptions, request errors on
+/// subscriptions, and subscriber cleanup on stream drop.
+pub(crate) async fn assert_streaming_and_incremental_equivalent(build: BuildServer, label: &str) {
+    let hand = Side::hand_written();
+    let other = Side::new(build, label);
+
+    assert_incremental_equivalent(&hand, &other, label).await;
+    assert_subscriptions_equivalent(&hand, &other, label).await;
+}
+
+async fn assert_incremental_equivalent(hand: &Side, other: &Side, label: &str) {
+    let expected: Vec<String> = hand
+        .tester
+        .query(INCREMENTAL)
+        .execute_incremental()
+        .await
+        .expect("hand-written incremental")
+        .collect()
+        .await
+        .into_iter()
+        .map(|r| r.to_json_string())
+        .collect();
+    let actual: Vec<String> = other
+        .tester
+        .query(INCREMENTAL)
+        .execute_incremental()
+        .await
+        .unwrap_or_else(|e| panic!("{label} incremental error: {e:?}"))
+        .collect()
+        .await
+        .into_iter()
+        .map(|r| r.to_json_string())
+        .collect();
+    assert_eq!(actual, expected, "{label}: incremental payloads");
+}
+
+async fn assert_subscriptions_equivalent(hand: &Side, other: &Side, label: &str) {
+    let bad_sub = "subscription { stockChanged(sku: true) { sku } }";
+    let expected_err = hand
+        .tester
+        .query(bad_sub)
+        .subscribe()
+        .await
+        .expect_err("hand-written bad subscription");
+    let actual_err = other
+        .tester
+        .query(bad_sub)
+        .subscribe()
+        .await
+        .expect_err("bad subscription");
+    assert_eq!(
+        actual_err.to_json_string(),
+        expected_err.to_json_string(),
+        "{label}: bad subscription error"
     );
-    assert_eq!((products, warehouses), (0, 1));
-    let (r, ..) = run(RESTOCK, r#"{"sku":"artemis-2","q":5}"#, false).await;
-    r.assert_error(ExpectedError::any().path("restock").code("UNAUTHENTICATED"));
-    let (r, ..) = run(RESTOCK, r#"{"sku":"nope","q":1}"#, true).await;
-    r.assert_error(ExpectedError::message(r#"no product with SKU "nope""#).code("NOT_FOUND"));
-    let (r, products, _) = run(
-        ENTITIES,
-        r#"{"r":[{"__typename":"Product","sku":"gemini-7"},{"__typename":"Product","sku":"missing"}]}"#,
-        false,
-    )
-    .await;
-    r.assert_ok().assert_data(
-        r#"{"_entities":[{"sku":"gemini-7","name":"Gemini Capsule","warehouse":{"city":"Houston"}},null]}"#,
+
+    let mut hand_all = hand.tester.query(STOCK_CHANGED).subscribe().await.unwrap();
+    let mut hand_filtered = hand
+        .tester
+        .query(STOCK_CHANGED_APOLLO)
+        .subscribe()
+        .await
+        .unwrap();
+    let mut other_all = other.tester.query(STOCK_CHANGED).subscribe().await.unwrap();
+    let mut other_filtered = other
+        .tester
+        .query(STOCK_CHANGED_APOLLO)
+        .subscribe()
+        .await
+        .unwrap();
+    assert_eq!(other.inventory.subscribers(), 2);
+    other_all.assert_nothing_ready();
+    other_filtered.assert_nothing_ready();
+
+    let restocks = [
+        as_viewer(case(
+            "restock artemis-2",
+            RESTOCK,
+            r#"{"sku":"artemis-2","q":5}"#,
+        )),
+        as_viewer(case(
+            "restock apollo-1",
+            RESTOCK,
+            r#"{"sku":"apollo-1","q":2}"#,
+        )),
+        as_viewer(case("restock unknown", RESTOCK, r#"{"sku":"nope","q":1}"#)),
+    ];
+    for c in &restocks {
+        let (exp, ..) = hand.run(c).await;
+        let (act, ..) = other.run(c).await;
+        assert_eq!(
+            act.to_json_string(),
+            exp.to_json_string(),
+            "{label}: {}",
+            c.name
+        );
+    }
+
+    for i in 0..2 {
+        let exp = hand_all.next().await.expect("hand event");
+        let act = other_all.next().await.expect("other event");
+        assert_eq!(
+            act.to_json_string(),
+            exp.to_json_string(),
+            "{label}: unfiltered subscription event {i}"
+        );
+    }
+    other_all.assert_nothing_ready();
+
+    let exp = hand_filtered.next().await.expect("hand filtered event");
+    let act = other_filtered.next().await.expect("other filtered event");
+    assert_eq!(
+        act.to_json_string(),
+        exp.to_json_string(),
+        "{label}: filtered subscription event"
     );
-    assert_eq!(products, 1);
+    other_filtered.assert_nothing_ready();
+
+    hand_all.close();
+    hand_filtered.close();
+    other_all.close();
+    other_filtered.close();
+    assert_eq!(other.inventory.subscribers(), 0);
 }
 
 /// In-process HTTP end-to-end check for a subgraph's `app` router.

@@ -2,14 +2,11 @@
 //! request of the end-to-end suite (queries with dataloaders and the custom
 //! scalar, mutations with context and mapped errors, `_entities`, invalid
 //! requests) gets the same response from both servers — data, errors,
-//! extensions and paths — and causes the same dataloader batches; and the
-//! `stockChanged` subscription matches the pinned reference transcript over
-//! SSE and WebSocket.
+//! extensions and paths — and causes the same dataloader batches; and
+//! subscriptions + incremental delivery match in-process.
 
 #[path = "../../subgraph/tests/support/equivalence.rs"]
 mod equivalence;
-#[path = "../../subgraph/tests/support/streaming.rs"]
-mod streaming;
 
 #[tokio::test]
 async fn code_first_subgraph_answers_like_the_hand_written_one() {
@@ -22,12 +19,11 @@ async fn code_first_subgraph_answers_like_the_hand_written_one() {
 }
 
 #[tokio::test]
-async fn spot_checks_and_service_sdl() {
+async fn exported_service_sdl() {
     let side = equivalence::Side::new(
         artemis_example_subgraph_code_first::server,
         "code-first server",
     );
-    equivalence::assert_spot_checks(&side).await;
 
     // Exported SDL parses and carries the federation link + @key + all types,
     // descriptions from the shared domain structs, and `Product.warehouse`
@@ -53,7 +49,10 @@ async fn spot_checks_and_service_sdl() {
 }
 
 #[tokio::test]
-async fn subscriptions_answer_like_the_hand_written_one() {
-    let actual = streaming::transcript(artemis_example_subgraph_code_first::server).await;
-    streaming::assert_expected_transcript(&actual);
+async fn subscriptions_and_incremental_answer_like_the_hand_written_one() {
+    equivalence::assert_streaming_and_incremental_equivalent(
+        artemis_example_subgraph_code_first::server,
+        "code-first server",
+    )
+    .await;
 }

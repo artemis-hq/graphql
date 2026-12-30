@@ -609,30 +609,12 @@ mod lifecycle {
     /// `Internal server error` `next` event, and finish with `complete`.
     #[tokio::test]
     async fn a_serialization_panic_ends_the_event_stream_cleanly() {
-        use std::any::Any;
         use std::sync::Arc;
 
-        use artemis_core::{ObjectField, OrderedMap, TypedObject, Value};
+        use artemis_core::{TypedObject, Value};
         use artemis_server::Server;
 
-        struct PanickingTyped;
-        impl TypedObject for PanickingTyped {
-            fn type_name(&self) -> &'static str {
-                "PanickingTyped"
-            }
-            fn field(&self, _name: &str) -> Option<ObjectField<'_>> {
-                None
-            }
-            fn to_value_object(&self) -> OrderedMap<String, Value> {
-                panic!("boom during SSE serialization");
-            }
-            fn as_any(&self) -> &(dyn Any + Send + Sync) {
-                self
-            }
-            fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
-                self
-            }
-        }
+        use crate::streaming_support::PanickingTyped;
 
         let server = Server::builder()
             .sdl("scalar Json type Query { ok: Int } type Subscription { boom: Json! }")
@@ -643,7 +625,8 @@ mod lifecycle {
                     ("pad", Value::from("a".repeat(3000))),
                     (
                         "boom",
-                        Value::Typed(Arc::new(PanickingTyped) as Arc<dyn TypedObject>),
+                        Value::Typed(Arc::new(PanickingTyped("boom during SSE serialization"))
+                            as Arc<dyn TypedObject>),
                     ),
                 ]);
                 let after = Value::object([("step", Value::from(3))]);
@@ -716,13 +699,9 @@ mod loopback {
         // Disconnect.
         drop(body);
         drop(client);
-        for _ in 0..500 {
-            if probe.live() == 0 {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("the source was not released after the client disconnected");
+        // Dropping the client body tears down the connection and drops the
+        // server's response body -> source dropped without waiting for sleep loops.
+        probe.wait_live(0).await;
     }
 
     /// Regression (`spec/SseResponse.tla`, `ShutdownEnds`), over
@@ -806,12 +785,7 @@ mod loopback {
             } else {
                 drop(tcp);
             }
-            for _ in 0..500 {
-                if probe.live() == 0 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            probe.wait_live(0).await;
             assert_eq!(probe.live(), 0, "half_close: {half_close}");
         }
     }

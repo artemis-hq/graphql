@@ -293,39 +293,16 @@ mod extractor_response {
 }
 
 mod response_buf {
-    use std::any::Any;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Arc;
 
     use artemis_axum::{GraphQLResponse, ResponseFormat};
-    use artemis_core::{ObjectField, OrderedMap, TypedObject, Value};
+    use artemis_core::{TypedObject, Value};
     use artemis_server::Response as GqlResponse;
     use axum::response::IntoResponse;
     use http_body_util::BodyExt;
 
-    struct PanickingTypedObject;
-
-    impl TypedObject for PanickingTypedObject {
-        fn type_name(&self) -> &'static str {
-            "Panicking"
-        }
-
-        fn field(&self, _name: &str) -> Option<ObjectField<'_>> {
-            None
-        }
-
-        fn to_value_object(&self) -> OrderedMap<String, Value> {
-            panic!("intentional TypedObject serialization panic");
-        }
-
-        fn as_any(&self) -> &(dyn Any + Send + Sync) {
-            self
-        }
-
-        fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
-            self
-        }
-    }
+    use crate::common::PanickingTyped;
 
     /// B-1 (`spec/ResponseBuf.tla`, `NoCorruptedOutput` / `IdleSlabIsEmpty`):
     /// a caught panic inside `write_json_bytes` (after `JsonSink` flushes at
@@ -335,13 +312,15 @@ mod response_buf {
     #[tokio::test]
     async fn b1_caught_serialization_panic_does_not_corrupt_next_response() {
         // Leading > 2 KiB string forces `JsonSink` to flush chunk 0 into
-        // `RESPONSE_BUF` before visiting `Value::Typed(PanickingTypedObject)`.
+        // `RESPONSE_BUF` before visiting `Value::Typed(PanickingTyped)`.
         let pad = "a".repeat(3000);
         let panicking_data = Value::object([
             ("pad", Value::from(pad)),
             (
                 "boom",
-                Value::Typed(Arc::new(PanickingTypedObject) as Arc<dyn TypedObject>),
+                Value::Typed(Arc::new(PanickingTyped(
+                    "intentional TypedObject serialization panic",
+                )) as Arc<dyn TypedObject>),
             ),
         ]);
         let panicking_resp = GqlResponse::new(Some(panicking_data), Vec::new());

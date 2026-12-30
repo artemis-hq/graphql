@@ -199,3 +199,28 @@ pub(crate) async fn post_reply(body: &str, accept: Option<&str>) -> Reply {
 pub(crate) async fn get_reply(query_string: &str, accept: Option<&str>) -> Reply {
     send(service(), get(query_string, accept)).await
 }
+
+/// Shared `TypedObject` test double that panics during serialization.
+pub(crate) struct PanickingTyped(pub(crate) &'static str);
+
+impl artemis_core::TypedObject for PanickingTyped {
+    fn type_name(&self) -> &'static str {
+        "PanickingTyped"
+    }
+
+    fn field(&self, _name: &str) -> Option<artemis_core::ObjectField<'_>> {
+        None
+    }
+
+    fn to_value_object(&self) -> artemis_core::OrderedMap<String, Value> {
+        panic!("{}", self.0);
+    }
+
+    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: std::sync::Arc<Self>) -> std::sync::Arc<dyn std::any::Any + Send + Sync> {
+        self
+    }
+}

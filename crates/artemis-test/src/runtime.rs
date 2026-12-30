@@ -74,21 +74,41 @@ pub(crate) enum BlockEvent {
 /// `block_on` on the same thread may consume: B-1); an unwoken frame
 /// parks only while someone holds its waker (else it would park for ever:
 /// B-2).
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) fn transition(state: BlockState, event: BlockEvent) -> BlockState {
-    match (state, event) {
-        (BlockState::Polling, BlockEvent::Ready) => BlockState::Done,
-        (BlockState::Polling | BlockState::Parked, BlockEvent::Checked { woken, held }) => {
-            if woken {
-                BlockState::Polling
-            } else if held {
-                BlockState::Parked
-            } else {
-                BlockState::Stalled
-            }
-        }
-        // Only a poll completes the future; finished frames stay finished.
-        (BlockState::Parked, BlockEvent::Ready) => BlockState::Parked,
-        (BlockState::Done | BlockState::Stalled, _) => state,
+    match state {
+        BlockState::Polling => match event {
+            BlockEvent::Ready => BlockState::Done,
+            BlockEvent::Checked { woken: true, .. } => BlockState::Polling,
+            BlockEvent::Checked {
+                woken: false,
+                held: true,
+            } => BlockState::Parked,
+            BlockEvent::Checked {
+                woken: false,
+                held: false,
+            } => BlockState::Stalled,
+        },
+        BlockState::Parked => match event {
+            BlockEvent::Checked { woken: true, .. } => BlockState::Polling,
+            // Only a poll completes the future; stay parked while a waker is held.
+            BlockEvent::Ready
+            | BlockEvent::Checked {
+                woken: false,
+                held: true,
+            } => BlockState::Parked,
+            BlockEvent::Checked {
+                woken: false,
+                held: false,
+            } => BlockState::Stalled,
+        },
+        // Finished frames stay finished.
+        BlockState::Done => match event {
+            BlockEvent::Ready | BlockEvent::Checked { .. } => BlockState::Done,
+        },
+        BlockState::Stalled => match event {
+            BlockEvent::Ready | BlockEvent::Checked { .. } => BlockState::Stalled,
+        },
     }
 }
 
@@ -234,5 +254,48 @@ pub fn poll_once<F: Future>(future: F) -> Option<F::Output> {
     match future.poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(output) => Some(output),
         Poll::Pending => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use artemis_server::Server;
+
+    use crate::{Tester, block_on, test_panic};
+
+    #[test]
+    fn sync_track_caller_smoke() {
+        let before = line!();
+        let (msg, file, line) = test_panic::capture(|| {
+            block_on(std::future::pending::<()>());
+        });
+        let after = line!();
+        assert!(msg.contains("can never complete"), "{msg}");
+        assert_eq!(file, file!());
+        assert!(
+            (before..=after).contains(&line),
+            "line {line} not in {before}..={after}"
+        );
+
+        let server = Server::builder()
+            .sdl("type Query { stall: String }")
+            .query("stall", |_| async {
+                std::future::pending::<()>().await;
+                Ok::<_, artemis_server::Error>(Some("never"))
+            })
+            .build()
+            .unwrap();
+        let tester = Tester::new(server);
+        let before = line!();
+        let (msg, file, line) = test_panic::capture(|| {
+            let _ = tester.execute_blocking("{ stall }");
+        });
+        let after = line!();
+        assert!(msg.contains("can never complete"), "{msg}");
+        assert_eq!(file, file!());
+        assert!(
+            (before..=after).contains(&line),
+            "line {line} not in {before}..={after}"
+        );
     }
 }

@@ -77,26 +77,16 @@ async fn send(client: &mut Client, text: &str) {
 }
 
 async fn settle(probe: &Probe) {
-    for _ in 0..500 {
-        if probe.live() == 0 {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("{} source(s) still alive", probe.live());
+    probe.wait_live(0).await;
 }
 
 async fn wait_for_feeds(probe: &Probe, expected: usize) {
-    for _ in 0..500 {
-        if probe.feeds() >= expected {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    panic!(
-        "timed out waiting for {expected} active feed(s); only {} started",
-        probe.feeds()
-    );
+    probe.wait_feeds(expected).await;
+}
+
+fn poll_once<F: std::future::Future + Unpin>(fut: &mut F) -> std::task::Poll<F::Output> {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    std::pin::Pin::new(fut).poll(&mut cx)
 }
 
 #[tokio::test]
@@ -192,7 +182,7 @@ async fn a_plain_http_request_is_not_upgraded() {
 #[tokio::test]
 async fn timeouts_and_protocol_errors_close_the_socket() {
     let (server, _) = server();
-    let ws = GraphQLWs::new(server).connection_init_timeout(Duration::from_millis(25));
+    let ws = GraphQLWs::new(server).connection_init_timeout(Duration::from_millis(5));
     let addr = serve(ws).await;
     let (mut client, _) = open(addr, Some(SUBPROTOCOL)).await;
     expect_close(
@@ -251,12 +241,7 @@ async fn client_complete_and_disconnects_release_sources() {
         );
     }
     send(&mut client, r#"{"id":"0","type":"complete"}"#).await;
-    for _ in 0..500 {
-        if probe.feeds() == 19 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_for_feeds(&probe, 19).await;
     assert_eq!(probe.feeds(), 19);
     // Drop the TCP connection without a close frame.
     drop(client);
@@ -398,11 +383,10 @@ async fn shutdown_during_ws_upgrade_gap_does_not_drain_prematurely() {
     );
     assert_eq!(shutdown.active_streams(), 1);
 
-    // Poll `wait_drained()` once: it MUST remain Pending.
+    // Poll `wait_drained()` directly: it MUST remain Pending.
+    tokio::task::yield_now().await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(20), &mut drain_fut)
-            .await
-            .is_err(),
+        poll_once(&mut drain_fut).is_pending(),
         "wait_drained must stay pending during WS upgrade gap"
     );
 
@@ -683,19 +667,17 @@ async fn a_client_that_stops_reading_stops_the_source() {
         r#"{"id":"f","type":"subscribe","payload":{"query":"subscription { forever }"}}"#,
     )
     .await;
-    // Let the server fill the TCP buffers, then check it stops: 100ms without
-    // a pull. The kernel may still take a little more after a shorter pause
-    // (its buffers grow), so a late pull restarts the window; a source that
-    // ignores backpressure never leaves one.
+    // Let the server fill the TCP buffers, then check it stops pulling once
+    // backpressured.
     let mut last = 0;
     let mut stable_ticks = 0;
     let mut settled = false;
-    for _ in 0..100 {
-        tokio::time::sleep(Duration::from_millis(25)).await;
+    for _ in 0..200 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
         let pulled = probe.pulled();
         if pulled > 0 && pulled == last {
             stable_ticks += 1;
-            if stable_ticks >= 4 {
+            if stable_ticks >= 3 {
                 settled = true;
                 break;
             }
