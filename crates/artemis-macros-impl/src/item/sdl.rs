@@ -92,6 +92,26 @@ fn resolve_root_field<'a>(
             );
             None
         }
+        ResolvedRoot::Duplicate { first, duplicate } => {
+            let first_name = first.name();
+            let message = if first_name == duplicate {
+                format!(
+                    "the schema declares the {} root type `{duplicate}` more than once; must \
+                     provide only one {} type in schema",
+                    root.keyword(),
+                    root.keyword(),
+                )
+            } else {
+                format!(
+                    "the schema declares more than one {} root type (`{first_name}` and \
+                     `{duplicate}`); must provide only one {} type in schema",
+                    root.keyword(),
+                    root.keyword(),
+                )
+            };
+            errors.at(span, message);
+            None
+        }
         ResolvedRoot::Valid(root_name, info) => {
             let found = info.field(field);
             if found.is_none() {
@@ -993,6 +1013,24 @@ mod tests {
                 "schema { query: Q } union Q = A type A { a: Int }",
                 Root::Query,
                 "the schema's query root type `Q` is a union, not an object type",
+            ),
+            (
+                "schema { query: A } extend schema { query: B } type A { helo: Int } type B { helo: Int }",
+                Root::Query,
+                "the schema declares more than one query root type (`A` and `B`); must provide \
+                 only one query type in schema",
+            ),
+            (
+                "extend schema { query: B } schema { query: A } type A { helo: Int } type B { helo: Int }",
+                Root::Query,
+                "the schema declares more than one query root type (`A` and `B`); must provide \
+                 only one query type in schema",
+            ),
+            (
+                "schema { query: A, query: A } type A { helo: Int }",
+                Root::Query,
+                "the schema declares the query root type `A` more than once; must provide only \
+                 one query type in schema",
             ),
             (
                 "type Query { hello: Int }",

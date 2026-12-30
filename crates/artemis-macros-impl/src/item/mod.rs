@@ -191,6 +191,7 @@ fn root_type(root: Root, schema: Option<&Schema>) -> &str {
         ResolvedRoot::Valid(name, _)
         | ResolvedRoot::Missing(name)
         | ResolvedRoot::NotObject { name, .. } => name,
+        ResolvedRoot::Duplicate { first, .. } => first.name(),
         ResolvedRoot::Unset => root.default_name(),
     }
 }

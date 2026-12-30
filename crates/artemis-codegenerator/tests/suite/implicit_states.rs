@@ -349,6 +349,63 @@ fn shared_root_type_referenced_as_field_emits_struct() {
     );
 }
 
+/// `DuplicateRootReportedAndFirstWins`: duplicate root operation bindings
+/// (`schema { query: A } extend schema { query: B }` in either order, inside
+/// one block, or across `extend schema` blocks) must emit
+/// `"Must provide only one {} type in schema."` instead of silently applying
+/// last-write-wins.
+#[test]
+fn duplicate_root_operation_bindings_are_rejected_with_diagnostics() {
+    for (label, sdl, expected) in [
+        (
+            "schema then extend schema",
+            r"
+            schema { query: A }
+            extend schema { query: B }
+            type A { a: Int }
+            type B { b: Int }
+            ",
+            "Must provide only one query type in schema.",
+        ),
+        (
+            "extend schema then schema",
+            r"
+            extend schema { query: B }
+            schema { query: A }
+            type A { a: Int }
+            type B { b: Int }
+            ",
+            "Must provide only one query type in schema.",
+        ),
+        (
+            "duplicate inside one schema block",
+            r"
+            schema { query: A, query: B }
+            type A { a: Int }
+            type B { b: Int }
+            ",
+            "Must provide only one query type in schema.",
+        ),
+        (
+            "duplicate across two extend schema blocks",
+            r"
+            type Query { q: Int }
+            type M1 { a: Int }
+            type M2 { b: Int }
+            extend schema { mutation: M1 }
+            extend schema { mutation: M2 }
+            ",
+            "Must provide only one mutation type in schema.",
+        ),
+    ] {
+        let err = Generator::new()
+            .schema_str("s.graphql", sdl)
+            .render()
+            .expect_err(label);
+        assert_eq!(messages(&err), [expected], "{label}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Plan (typed_default + union dedup)
 // ---------------------------------------------------------------------------

@@ -310,3 +310,167 @@ fn duplicate_registrations_on_a_root_in_an_unparsed_source_are_still_reported() 
     let codes: Vec<_> = problems(&err).into_iter().map(|(code, _)| code).collect();
     assert_eq!(codes, [C::SdlSyntax, C::DuplicateResolver], "{err}");
 }
+
+/// Duplicate root operation bindings (`schema { query: A } extend schema { query: B }`
+/// in either order, inside one `schema` block, or across `extend schema` blocks)
+/// keep first-wins (matching `artemis-core`, with `schema` taking precedence
+/// over `extend schema`) so verification checks resolvers against the winning
+/// root rather than emitting bogus errors for the losing duplicate root.
+#[test]
+fn duplicate_root_bindings_keep_first_wins_in_verification() {
+    for (label, sources) in [
+        (
+            "schema then extend schema",
+            vec![
+                "schema { query: A } type A { ok: String! } type B { other: String! }",
+                "extend schema { query: B }",
+            ],
+        ),
+        (
+            "extend schema then schema",
+            vec![
+                "extend schema { query: B }",
+                "schema { query: A } type A { ok: String! } type B { other: String! }",
+            ],
+        ),
+        (
+            "duplicate inside one schema block",
+            vec!["schema { query: A, query: B } type A { ok: String! } type B { other: String! }"],
+        ),
+    ] {
+        let mut builder = Server::builder();
+        for sdl in sources {
+            builder = builder.sdl(sdl);
+        }
+        let err = build_err(builder.query("ok", |_| Ok("hi")));
+        assert_eq!(
+            problems(&err),
+            [(C::InvalidSchema, None)],
+            "{label}: expected only InvalidSchema (no bogus UnknownField/MissingResolver on B): {err}"
+        );
+        assert!(
+            err.diagnostics[0]
+                .message
+                .contains("Must provide only one query type in schema."),
+            "{label}: {err}"
+        );
+    }
+
+    // Duplicate across two `extend schema` blocks preserves implicit `Query`
+    // and keeps the first `extend schema` mutation root (`M1`).
+    let err = build_err(
+        Server::builder()
+            .sdl(
+                r"
+                type Query { ok: String! }
+                type M1 { set: String! }
+                type M2 { other: String! }
+                extend schema { mutation: M1 }
+                extend schema { mutation: M2 }
+                ",
+            )
+            .query("ok", |_| Ok("hi"))
+            .mutation("set", |_| Ok("done")),
+    );
+    assert_eq!(
+        problems(&err),
+        [(C::InvalidSchema, None)],
+        "expected only InvalidSchema for duplicate extend schema mutation: {err}"
+    );
+    assert!(
+        err.diagnostics[0]
+            .message
+            .contains("Must provide only one mutation type in schema."),
+        "{err}"
+    );
+}
+
+/// When the first-wins root in a duplicate binding is missing or non-Object and
+/// the losing duplicate is a valid Object, verification reports the root
+/// problem on the first-wins binding and does not treat the losing duplicate as
+/// a valid root.
+#[test]
+fn duplicate_root_with_unusable_first_does_not_promote_second() {
+    let missing_first = build_err(
+        Server::builder()
+            .sdl(
+                r"
+                schema { query: MissingA }
+                extend schema { query: ValidB }
+                type ValidB { ok: String! }
+                ",
+            )
+            .query("ok", |_| Ok("hi")),
+    );
+    assert!(
+        missing_first.diagnostics.iter().any(|d| {
+            d.code == C::UnknownType
+                && d.coordinate.as_deref() == Some("MissingA.ok")
+                && d.message
+                    .contains("query root type \"MissingA\" is not defined")
+        }),
+        "expected UnknownType on MissingA.ok: {missing_first}"
+    );
+    assert!(
+        missing_first
+            .diagnostics
+            .iter()
+            .all(|d| d.coordinate.as_deref() != Some("ValidB.ok")),
+        "losing duplicate ValidB must not be verified as the query root: {missing_first}"
+    );
+
+    let non_object_first = build_err(
+        Server::builder()
+            .sdl(
+                r"
+                schema { query: BadScalar }
+                extend schema { query: ValidB }
+                scalar BadScalar
+                type ValidB { ok: String! }
+                ",
+            )
+            .query("ok", |_| Ok("hi")),
+    );
+    assert!(
+        non_object_first.diagnostics.iter().any(|d| {
+            d.code == C::NotAnObjectType
+                && d.coordinate.as_deref() == Some("BadScalar.ok")
+                && d.message.contains("\"BadScalar\" is a scalar")
+        }),
+        "expected NotAnObjectType on BadScalar.ok: {non_object_first}"
+    );
+}
+
+/// Duplicate subscription roots keep the first-wins subscription root for
+/// `ResolverOnSubscriptionField` and ordinary field verification.
+#[test]
+fn duplicate_subscription_root_keeps_first_wins() {
+    let err = build_err(
+        Server::builder()
+            .sdl(
+                r"
+                type Query { ok: String! }
+                type SubA { tick: Int! }
+                type SubB { tock: Int! }
+                extend schema { subscription: SubA }
+                extend schema { subscription: SubB }
+                ",
+            )
+            .query("ok", |_| Ok("hi"))
+            .resolver("SubA", "tick", |_| Ok(1))
+            .resolver("SubB", "tock", |_| Ok(2)),
+    );
+    assert!(
+        err.diagnostics.iter().any(|d| {
+            d.code == C::ResolverOnSubscriptionField && d.coordinate.as_deref() == Some("SubA.tick")
+        }),
+        "expected ResolverOnSubscriptionField on first-wins SubA.tick: {err}"
+    );
+    assert!(
+        err.diagnostics.iter().all(|d| {
+            !(d.code == C::ResolverOnSubscriptionField
+                && d.coordinate.as_deref() == Some("SubB.tock"))
+        }),
+        "losing duplicate SubB must not be treated as the subscription root: {err}"
+    );
+}

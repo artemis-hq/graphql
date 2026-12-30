@@ -211,30 +211,38 @@ TLA+ specifications for the state machines in `artemis-server`.
   `tests/core_features/composite_dispatcher.rs`.
 - [`SdlIndex.tla`](SdlIndex.tla) models `SchemaIndex` root-operation
   resolution and type/extension kind handling (`src/sdl.rs`: `RootState`,
-  `RootEvent`, `RootSlot`, `ResolvedRoot`, `RootLookup`, `SchemaIndexBuilder`,
+  `RootEvent`, `ExtRoot`, `ExplicitRoot`, `PrimaryRootSlot`, `RootSlot`,
+  `PrimaryRoot`, `ResolvedRoot`, `RootLookup`, `SchemaIndexBuilder`,
   `entry_if_kind`) and its callers in `src/builder/verify.rs`. Root resolution
   used to be `explicit_roots: bool` + `roots: [Option<StrSpan>; 3]`, where
   `extend schema { mutation: CustomM }` flipped `explicit_roots = true` and
   suppressed the implicit `Query` default, explicit roots naming missing or
-  non-Object types were exposed as valid roots, and `add_extension` / `add_type`
-  could leak fields or `implements` across kind mismatches. `RootState` is now
-  a 2-state machine (`Implicit`, `Explicit`) driven by `RootState::transition`
-  and consumed by `RootState::finish` to produce `[RootSlot; 3]` (`Unset`,
-  `Valid(usize)`, `Missing(StrSpan)`, `NotObject { name, kind }`), while
+  non-Object types were exposed as valid roots, duplicate root bindings
+  silently applied last-write-wins, and `add_extension` / `add_type` could
+  leak fields or `implements` across kind mismatches. `RootState` is now a
+  2-state machine (`Implicit { declared: [ExtRoot; 3] }`,
+  `Explicit { declared: [ExplicitRoot; 3] }`) driven by `RootState::transition`
+  (`schema { ... }` takes precedence over `extend schema { ... }` in every
+  document order, matching `artemis-core`, and first-wins holds within each
+  source) and consumed by `RootState::finish` to produce `[RootSlot; 3]`
+  (`Unset`, `Valid(usize)`, `Missing(StrSpan)`, `NotObject { name, kind }`,
+  `Duplicate { first: PrimaryRootSlot, duplicate: StrSpan }`), while
   `SchemaIndexBuilder` pre-scans `TypeDefinition` kinds into `def_kinds`
   before indexing definitions and extensions in document order via
   `entry_if_kind` (preserving document field order for matching extensions
   while rejecting mismatched extensions even when they precede the
-  definition). It checks `NoMissingRoot`,
+  definition). It checks `ImplicitHasNoSchemaBinding`, `NoMissingRoot`,
   `ResolvedRootIsObject`, `MissingDeclaredRootClassified`,
   `NonObjectDeclaredRootClassified`, `NonObjectDefaultIsUnset`,
   `ExplicitSchemaIgnoresDefaults`, `ImplicitQueryPreserved`,
   `SchemaExtensionRootPreserved`, `SharedRootRecognizedForBothOps`,
-  `DefinitionDecidesKind`, `NoMismatchedExtensionLeak`, and
-  `ExtensionOnlyTypeIsIndexed`. 14,454 distinct states (depth 9), all 13
+  `DefinitionDecidesKind`, `NoMismatchedExtensionLeak`,
+  `ExtensionOnlyTypeIsIndexed`, `DuplicateSchemaQueryFirstWins`, and
+  `DuplicateExtMutClassified`. 14,621 distinct states (depth 9), all 18
   probes reached; no property violated. Pinned by
   `sdl::tests::root_state_transition_table_agrees_with_model`,
   `sdl::tests::root_state_classifies_every_non_object_kind`,
+  `sdl::tests::sdl_index_duplicate_roots_keep_first_wins_and_record_duplicate`,
   `sdl::tests::sdl_index_order_independence_agrees_with_model`,
   `sdl::tests::sdl_index_definition_wins_over_earlier_mismatched_extension`,
   and `tests/core_features/sdl_index_states.rs`.
@@ -283,7 +291,7 @@ listed: each proves the model reaches that situation (all 13 probes in
 `Build.cfg`, all 11 in `BuildSubscriptions.cfg`, all 8 in
 `BuildWireSchema.cfg`, all 12 in `RequestScope.cfg`,
 all 12 in `JoinAllFutures.cfg`, all 3 in `CompositeDispatcher.cfg`, all 16 in
-`Pipeline.cfg`, all 8 in `SubscriptionScope.cfg` and all 13 in `SdlIndex.cfg`
+`Pipeline.cfg`, all 8 in `SubscriptionScope.cfg` and all 18 in `SdlIndex.cfg`
 must appear). Any other name in
 the list is a bug in the code or in the model; drop the `grep` to see its
 shortest counterexample trace. A temporal violation prints `Temporal property
@@ -298,7 +306,7 @@ does not finish in 30 minutes. `BuildWireSchema.cfg` varies the
 states, under a minute). `RequestScope.tla` takes ~1 second (4,224
 distinct states), `JoinAllFutures.tla` takes <1 second (332 distinct states),
 `Pipeline.tla` seconds (5,366), `SubscriptionScope.tla` explores 106,508 in
-about a minute and `SdlIndex.tla` explores 14,454 in ~35 seconds.
+about a minute and `SdlIndex.tla` explores 14,621 in ~60 seconds.
 
 ## Rerun when
 
@@ -417,12 +425,15 @@ about a minute and `SdlIndex.tla` explores 14,454 in ~35 seconds.
   of `artemis-core`'s `DispatchDriver`, as with a single dispatcher.
 - `SdlIndex.tla` abstracts type kinds to `{"None", "Object", "NonObject"}`,
   models one `schema` definition (binding `Query`), one `extend schema`
-  (binding `Mutation`), and one type extension (`extend ... Mutation`).
+  (binding `Mutation`), optional duplicate root extensions (`extend schema {
+  query: DupQ }` alongside `schema { query: ... }`, or a second `extend schema
+  { mutation: DupM }`), and one type extension (`extend ... Mutation`).
   Per-kind classification of all five non-Object `Kind` variants, built-in
-  scalars (`String`, etc.), duplicate `SchemaDef` / `Bind` events, duplicate
-  mismatched `TypeDefinition`s, and the open-addressed hash table path
-  (`> INDEX_THRESHOLD` types) are covered by unit tests in `src/sdl.rs` and
-  integration tests in `tests/core_features/sdl_index_states.rs`.
+  scalars (`String`, etc.), same-block duplicate roots, triple-binding
+  sequences, duplicate `SchemaDef` events, duplicate mismatched
+  `TypeDefinition`s, and the open-addressed hash table path (`> INDEX_THRESHOLD`
+  types) are covered by unit tests in `src/sdl.rs` and integration tests in
+  `tests/core_features/sdl_index_states.rs`.
 - Not modelled because they hold no state: the error-mapping pipeline
   (`ErrorPolicy::map` is a pure fold over the cause chain: `FieldError` /
   `GraphQLError`, then mappers in registration order, per error from the
