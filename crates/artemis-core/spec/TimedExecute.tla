@@ -1,12 +1,15 @@
 ---------------------------- MODULE TimedExecute ----------------------------
 \* Model of the explicit single-response execution and request/execute hook
 \* settlement lifecycle (`TimedExecutePhase`, `TimedExecuteEvent`,
-\* `TimedExecuteAction`, `timed_execute_transition`, `ExecuteCommit`,
-\* `TimedExecuteTracker`) in `crates/artemis-core/src/executor/timed.rs`,
-\* wired across all four single-response entry points for owned timeouts
-\* (`TimeoutFuture` + `CancelGuard`), inherited `Cancellation` (nested calls
-\* carrying an outer request's `Cancellation` in `request.data`), and untimed
-\* requests without `Cancellation`:
+\* `TimedExecuteAction`, `timed_execute_transition`, `TimedEntryBudget`,
+\* `InheritedCancelKind`, `TimedEntryAction`, `timed_entry_decision`,
+\* `resolve_timed_entry`, `ExecuteCommit`, `TimedExecuteTracker`) in
+\* `crates/artemis-core/src/executor/timed.rs`, wired across all four
+\* single-response entry points for owned timeouts (`TimeoutFuture` +
+\* `CancelGuard`, including nested timed calls inheriting an active, disarmed,
+\* or already-cancelled outer `Cancellation`), inherited `Cancellation` (nested
+\* untimed calls carrying an outer request's `Cancellation` in `request.data`),
+\* and untimed requests without `Cancellation`:
 \*   1. `execute` / `execute_timed` / `start_execute_instrumented` /
 \*      `execute_instrumented` (`src/executor/mod.rs`)
 \*   2. `execute_document` / `execute_document_timed` / `execute_document_inner` /
@@ -23,14 +26,51 @@
 \* `ExecuteHooksRange`, `CancelGuard`, and `TimeoutFuture` (`src/timeout.rs`).
 \*
 \* `TimedExecuteTransition(p, ev)` mirrors `timed_execute_transition` (35 pairs)
-\* row for row.
+\* and `TimedEntryDecision(b, inh)` mirrors `timed_entry_decision` (10 pairs)
+\* row for row, pinned by `executor::timed::tests`.
 EXTENDS Naturals
 
 Entries == {"Execute", "ExecuteDoc", "IncrementalSingle", "SubscribeSingle"}
-\* "Owned": the request has its own timeout; "OwnedOverCancelled": it also
-\* inherited a token that is already cancelled, which the owned one replaces.
-CancelModes == {"Owned", "OwnedOverCancelled", "InheritedActive", "InheritedCancelled", "Absent"}
-OwnedModes == {"Owned", "OwnedOverCancelled"}
+\* Owned timeout modes:
+\* - "Owned": own timeout, no inherited token in `request.data`.
+\* - "OwnedOverCancelled": own timeout, inherited token already cancelled.
+\* - "OwnedOverInheritedEarlier": own timeout, active inherited token with an
+\*   earlier (stricter) deadline -> clamps nested budget to outer deadline.
+\* - "OwnedOverInheritedLater": own timeout, active inherited token with a
+\*   later-or-equal (or untimed) deadline -> keeps own tighter budget.
+\* - "OwnedOverDisarmed": own timeout, inherited token already disarmed by a
+\*   completed outer request -> ignores stale outer deadline, keeps own budget.
+CancelModes == {
+    "Owned",
+    "OwnedOverCancelled",
+    "OwnedOverInheritedEarlier",
+    "OwnedOverInheritedLater",
+    "OwnedOverDisarmed",
+    "InheritedActive",
+    "InheritedCancelled",
+    "Absent"
+}
+OwnedModes == {
+    "Owned",
+    "OwnedOverCancelled",
+    "OwnedOverInheritedEarlier",
+    "OwnedOverInheritedLater",
+    "OwnedOverDisarmed"
+}
+
+\* ---------------------------------------------------------------------------
+\* Pure timed-entry decision table (10 pairs).
+
+TimedEntryDecision(b, inh) ==
+    CASE b = "Expired" /\ inh \in {"Absent", "Disarmed", "ActiveNotEarlier", "ActiveEarlier", "Cancelled"}
+            -> "AbortTimeout"
+      [] b = "Live" /\ inh \in {"Absent", "Disarmed", "ActiveNotEarlier"}
+            -> "UseOwnBudget"
+      [] b = "Live" /\ inh = "ActiveEarlier"
+            -> "ClampToInherited"
+      [] b = "Live" /\ inh = "Cancelled"
+            -> "AbortTimeout"
+      [] OTHER -> "Invalid"
 
 \* ---------------------------------------------------------------------------
 \* Pure transition table (35 pairs).
@@ -84,18 +124,21 @@ VARIABLES
     hasExecHook,                 \* ExecuteHooksRange active
     phase,                       \* TimedExecutePhase: "Parsing" | "Preparing" | "Executing" | "ExecuteCommitted" | "Done"
     subStep,                     \* Within-phase progress: "TimedEntry" | "PreStart" | "Entry" | "InExec" | "NestedDone" | "Settling" | "Done"
-    cancelPhase,                 \* CancelInner.phase of the token in `request.data`: "None" | "Active" | "Disarmed" | "Cancelled"
-    expired,                     \* Wall-clock Instant::now() >= deadline
+    outerCancelPhase,            \* Outer request's CancelInner.phase (for nested modes): "None" | "Active" | "Disarmed" | "Cancelled"
+    effectiveBudget,             \* Effective owned budget after `resolve_timed_entry`: "None" | "Own" | "ClampedToOuter"
+    cancelPhase,                 \* CancelInner.phase of the active token in `request.data`: "None" | "Active" | "Disarmed" | "Cancelled"
+    expired,                     \* Wall-clock Instant::now() >= effective deadline
     reqHook,                     \* "None" | "Open" | "Ended" | "Cancelled" | "Disarmed"
     execHook,                    \* "None" | "Open" | "Ended" | "Cancelled"
     nestedExecHook,              \* "None" | "Ended" | "Cancelled" (inner `NextExecute::run` layer)
     stepKind,                    \* "None" | "ReqSkip" | "ReqRespond" | "ParseErr" | "PrepareErr" | "ExecRespond" | "ExecNested" | "ExecBody" | "Stream"
     outcome,                     \* "Pending" | "OkData" | "ShortCircuit" | "ReqError" | "Timeout" | "Stream" | "Panicked"
-    sawInvalid,                  \* TRUE if any `TimedExecuteTransition` returned "Invalid"
+    sawInvalid,                  \* TRUE if any `TimedExecuteTransition` or `TimedEntryDecision` returned "Invalid"
     violationFlags               \* Record of checked guard invariants (all must stay FALSE)
 
 vars == <<
-    entry, cancelMode, hasReqHook, hasExecHook, phase, subStep, cancelPhase, expired,
+    entry, cancelMode, hasReqHook, hasExecHook, phase, subStep,
+    outerCancelPhase, effectiveBudget, cancelPhase, expired,
     reqHook, execHook, nestedExecHook, stepKind, outcome, sawInvalid, violationFlags
 >>
 
@@ -128,6 +171,8 @@ TypeOK ==
     /\ hasExecHook \in BOOLEAN
     /\ phase \in {"Parsing", "Preparing", "Executing", "ExecuteCommitted", "Done"}
     /\ subStep \in {"TimedEntry", "PreStart", "Entry", "InExec", "NestedDone", "Settling", "Done"}
+    /\ outerCancelPhase \in {"None", "Active", "Disarmed", "Cancelled"}
+    /\ effectiveBudget \in {"None", "Own", "ClampedToOuter"}
     /\ cancelPhase \in {"None", "Active", "Disarmed", "Cancelled"}
     /\ expired \in BOOLEAN
     /\ reqHook \in {"None", "Open", "Ended", "Cancelled", "Disarmed"}
@@ -146,9 +191,15 @@ Init ==
     /\ phase = IF entry = "ExecuteDoc" THEN "Preparing" ELSE "Parsing"
     /\ subStep = IF cancelMode \in OwnedModes THEN "TimedEntry"
                  ELSE IF hasReqHook THEN "PreStart" ELSE "Entry"
+    /\ outerCancelPhase = CASE cancelMode \in {"Absent", "Owned"} -> "None"
+                            [] cancelMode \in {"InheritedCancelled", "OwnedOverCancelled"} -> "Cancelled"
+                            [] cancelMode = "OwnedOverDisarmed" -> "Disarmed"
+                            [] cancelMode \in {"InheritedActive", "OwnedOverInheritedEarlier", "OwnedOverInheritedLater"} -> "Active"
+    /\ effectiveBudget = "None"
     /\ cancelPhase = CASE cancelMode \in {"Absent", "Owned"} -> "None"
                        [] cancelMode \in {"InheritedCancelled", "OwnedOverCancelled"} -> "Cancelled"
-                       [] cancelMode = "InheritedActive" -> "Active"
+                       [] cancelMode = "OwnedOverDisarmed" -> "Disarmed"
+                       [] cancelMode \in {"InheritedActive", "OwnedOverInheritedEarlier", "OwnedOverInheritedLater"} -> "Active"
     /\ expired = (cancelMode = "InheritedCancelled")
     /\ reqHook = "None"
     /\ execHook = "None"
@@ -158,36 +209,59 @@ Init ==
     /\ sawInvalid = FALSE
     /\ violationFlags = NoViolations
 
-\* Wall clock may cross deadline at any point before `Done` when a live deadline exists.
+\* Wall clock may cross effective deadline at any point before `Done` when a live deadline exists.
 ClockExpires ==
     /\ HasLiveDeadline
     /\ phase /= "Done"
     /\ ~expired
     /\ expired' = TRUE
-    /\ UNCHANGED <<entry, cancelMode, hasReqHook, hasExecHook, phase, subStep, cancelPhase,
+    /\ UNCHANGED <<entry, cancelMode, hasReqHook, hasExecHook, phase, subStep,
+                   outerCancelPhase, effectiveBudget, cancelPhase,
                    reqHook, execHook, nestedExecHook, stepKind, outcome, sawInvalid, violationFlags>>
 
 \* ---------------------------------------------------------------------------
-\* Timed entry gate (`timed_entry_aborts` in `execute_timed`,
-\* `execute_document_timed`, `run_timed_stream_setup`): an expired budget or an
-\* already-cancelled inherited token times out before anything runs; otherwise
-\* a fresh token replaces the inherited one in `request.data`.
+\* Timed entry gate (`resolve_timed_entry` / `timed_entry_decision` in
+\* `execute_timed`, `execute_document_timed`, `run_timed_stream_setup`):
+\* - Expired own budget or already-cancelled inherited token -> `AbortTimeout`.
+\* - Active inherited token with earlier deadline -> `ClampToInherited`
+\*   (effective deadline clamped to outer deadline, fresh nested `CancelGuard`).
+\* - Absent, `Disarmed`, or active non-earlier inherited token -> `UseOwnBudget`
+\*   (fresh nested `CancelGuard` with own deadline).
+\* In all `UseOwnBudget` / `ClampToInherited` cases, the outer token's
+\* `outerCancelPhase` is untouched when the nested `CancelGuard` later disarms
+\* or cancels.
 \* ---------------------------------------------------------------------------
 
 TimedEntryStep ==
     /\ subStep = "TimedEntry"
-    /\ IF expired \/ IsCancelledNow
-       THEN LET r == TimedExecuteTransition(phase, "Cancelled")
-            IN /\ phase' = r.ph
-               /\ sawInvalid' = (sawInvalid \/ r.act = "Invalid")
-               /\ subStep' = "Done"
-               /\ outcome' = "Timeout"
-               /\ UNCHANGED <<cancelPhase, violationFlags>>
-       ELSE /\ cancelPhase' = "Active"
-            /\ subStep' = IF hasReqHook THEN "PreStart" ELSE "Entry"
-            /\ violationFlags' = [violationFlags EXCEPT
-                   !.timedEntryAfterCancel = @ \/ expired \/ cancelPhase = "Cancelled"]
-            /\ UNCHANGED <<phase, sawInvalid, outcome>>
+    /\ LET bKind == IF expired /\ cancelMode /= "OwnedOverInheritedEarlier"
+                    THEN "Expired" ELSE "Live"
+           inhKind == CASE cancelMode = "Owned" -> "Absent"
+                        [] cancelMode = "OwnedOverCancelled" -> "Cancelled"
+                        [] cancelMode = "OwnedOverDisarmed" -> "Disarmed"
+                        [] cancelMode = "OwnedOverInheritedLater" -> "ActiveNotEarlier"
+                        [] cancelMode = "OwnedOverInheritedEarlier" ->
+                               IF expired THEN "Cancelled" ELSE "ActiveEarlier"
+                        [] OTHER -> "Absent"
+           act == TimedEntryDecision(bKind, inhKind)
+       IN IF act = "AbortTimeout"
+          THEN LET r == TimedExecuteTransition(phase, "Cancelled")
+               IN /\ phase' = r.ph
+                  /\ sawInvalid' = (sawInvalid \/ r.act = "Invalid" \/ act = "Invalid")
+                  /\ subStep' = "Done"
+                  /\ outcome' = "Timeout"
+                  /\ outerCancelPhase' = IF cancelMode = "OwnedOverInheritedEarlier" /\ expired
+                                         THEN "Cancelled" ELSE outerCancelPhase
+                  /\ cancelPhase' = IF cancelMode = "OwnedOverInheritedEarlier" /\ expired
+                                    THEN "Cancelled" ELSE cancelPhase
+                  /\ UNCHANGED <<effectiveBudget, violationFlags>>
+          ELSE /\ effectiveBudget' = IF act = "ClampToInherited" THEN "ClampedToOuter" ELSE "Own"
+               /\ cancelPhase' = "Active"
+               /\ subStep' = IF hasReqHook THEN "PreStart" ELSE "Entry"
+               /\ sawInvalid' = (sawInvalid \/ act = "Invalid")
+               /\ violationFlags' = [violationFlags EXCEPT
+                      !.timedEntryAfterCancel = @ \/ expired \/ cancelPhase = "Cancelled"]
+               /\ UNCHANGED <<phase, outerCancelPhase, outcome>>
     /\ UNCHANGED <<entry, cancelMode, hasReqHook, hasExecHook, expired, reqHook, execHook,
                    nestedExecHook, stepKind>>
 
@@ -200,8 +274,7 @@ RequestStartStep ==
     /\ subStep = "PreStart"
     /\ hasReqHook
     /\ IF IsCancelledNow
-       THEN \* Pre-start cancellation gate aborts before `on_request_start` runs.
-            LET r == TimedExecuteTransition(phase, "Cancelled")
+       THEN LET r == TimedExecuteTransition(phase, "Cancelled")
             IN /\ phase' = r.ph
                /\ sawInvalid' = (sawInvalid \/ r.act = "Invalid")
                /\ subStep' = "Done"
@@ -219,11 +292,8 @@ RequestStartStep ==
                   /\ stepKind' = IF didSkip THEN "ReqSkip" ELSE "None"
                   /\ violationFlags' = [violationFlags EXCEPT !.reqStartAfterCancel = @ \/ IsCancelledNow]
                   /\ UNCHANGED <<phase, cancelPhase, outcome, sawInvalid>>
-    /\ UNCHANGED <<entry, cancelMode, hasExecHook, execHook, nestedExecHook>>
+    /\ UNCHANGED <<entry, cancelMode, hasExecHook, outerCancelPhase, effectiveBudget, execHook, nestedExecHook>>
 
-\* A later request hook returns `RequestAction::Respond` while an earlier one is
-\* open (`run_request_start`). The response commits (`on_request_end`) only if
-\* the token is not cancelled by then; otherwise the open hooks are cancelled.
 RequestRespondStep ==
     /\ subStep = "PreStart"
     /\ hasReqHook
@@ -241,20 +311,18 @@ RequestRespondStep ==
                    /\ reqHook' = "Cancelled"
                    /\ outcome' = "Timeout"
                    /\ UNCHANGED violationFlags
-           ELSE \* `Err(resp)` leaves the pipeline before any later phase.
-                /\ phase' = "Done"
+           ELSE /\ phase' = "Done"
                 /\ cancelPhase' = FinishTimeoutFuture(cancelMode, cancelPhase)
                 /\ reqHook' = "Ended"
                 /\ outcome' = "ShortCircuit"
                 /\ violationFlags' = [violationFlags EXCEPT !.reqRespondAfterCancel = @ \/ (HasLiveDeadline /\ expired')]
                 /\ UNCHANGED sawInvalid
-    /\ UNCHANGED <<entry, cancelMode, hasReqHook, hasExecHook, execHook, nestedExecHook>>
+    /\ UNCHANGED <<entry, cancelMode, hasReqHook, hasExecHook, outerCancelPhase, effectiveBudget, execHook, nestedExecHook>>
 
 \* ---------------------------------------------------------------------------
 \* Stage 1: Parsing (`execute`, `execute_incremental`, `subscribe`).
 \* ---------------------------------------------------------------------------
 
-\* Pre-parse cancellation check (`tracker.abort_if_cancelled`) or post-parse cancellation.
 ParseStep ==
     /\ phase = "Parsing"
     /\ subStep = "Entry"
@@ -270,8 +338,7 @@ ParseStep ==
        ELSE \E res \in {"Ok", "Err", "OkThenExpired", "ErrThenExpired"} :
             /\ (res \in {"OkThenExpired", "ErrThenExpired"} => HasLiveDeadline /\ ~expired)
             /\ IF res \in {"OkThenExpired", "ErrThenExpired"}
-               THEN \* `parse_request` crossed deadline during parse -> `on_parse_result` aborts!
-                    LET r == TimedExecuteTransition(phase, "Cancelled")
+               THEN LET r == TimedExecuteTransition(phase, "Cancelled")
                     IN /\ expired' = TRUE
                        /\ phase' = r.ph
                        /\ sawInvalid' = (sawInvalid \/ r.act = "Invalid")
@@ -299,7 +366,7 @@ ParseStep ==
                                    !.parseAfterCancel = @ \/ IsCancelledNow,
                                    !.reqErrAfterCancel = @ \/ IsCancelledNow]
                             /\ UNCHANGED expired
-    /\ UNCHANGED <<entry, cancelMode, hasReqHook, hasExecHook, execHook, nestedExecHook>>
+    /\ UNCHANGED <<entry, cancelMode, hasReqHook, hasExecHook, outerCancelPhase, effectiveBudget, execHook, nestedExecHook>>
 
 \* ---------------------------------------------------------------------------
 \* Stage 2: Preparing (all 4 entries; `execute_document` starts here).
@@ -309,8 +376,7 @@ PrepareStep ==
     /\ phase = "Preparing"
     /\ subStep = "Entry"
     /\ IF IsCancelledNow
-       THEN \* Pre-prepare cancel check (`tracker.abort_if_cancelled`)!
-            LET r == TimedExecuteTransition(phase, "Cancelled")
+       THEN LET r == TimedExecuteTransition(phase, "Cancelled")
             IN /\ phase' = r.ph
                /\ sawInvalid' = (sawInvalid \/ r.act = "Invalid")
                /\ subStep' = "Done"
@@ -322,8 +388,7 @@ PrepareStep ==
             /\ (res = "OkStream" => entry \in {"IncrementalSingle", "SubscribeSingle"})
             /\ (res \in {"OkThenExpired", "ErrThenExpired"} => HasLiveDeadline /\ ~expired)
             /\ IF res \in {"OkThenExpired", "ErrThenExpired"}
-               THEN \* `prepare_operation` crossed deadline -> `on_prepare_result` / `finish_request_error` aborts!
-                    LET r == TimedExecuteTransition(phase, "Cancelled")
+               THEN LET r == TimedExecuteTransition(phase, "Cancelled")
                     IN /\ expired' = TRUE
                        /\ phase' = r.ph
                        /\ sawInvalid' = (sawInvalid \/ r.act = "Invalid")
@@ -361,14 +426,12 @@ PrepareStep ==
                                         !.prepAfterCancel = @ \/ IsCancelledNow,
                                         !.reqErrAfterCancel = @ \/ IsCancelledNow]
                                  /\ UNCHANGED expired
-    /\ UNCHANGED <<entry, cancelMode, hasReqHook, hasExecHook, execHook, nestedExecHook>>
+    /\ UNCHANGED <<entry, cancelMode, hasReqHook, hasExecHook, outerCancelPhase, effectiveBudget, execHook, nestedExecHook>>
 
 \* ---------------------------------------------------------------------------
 \* Stage 3: Executing (`execute_operation_with_phases_outcome` & `NextExecute::run`).
 \* ---------------------------------------------------------------------------
 
-\* Enter `execute_operation_with_phases_outcome` with execute hooks:
-\* checks `cancel.is_cancelled()` BEFORE opening `ExecuteHooksRange` (`on_execute_start`).
 EnterExecuteWithHooks ==
     /\ phase = "Executing"
     /\ subStep = "Entry"
@@ -386,9 +449,9 @@ EnterExecuteWithHooks ==
             /\ subStep' = "InExec"
             /\ violationFlags' = [violationFlags EXCEPT !.execStartAfterCancel = @ \/ IsCancelledNow]
             /\ UNCHANGED <<phase, cancelPhase, reqHook, outcome, sawInvalid>>
-    /\ UNCHANGED <<entry, cancelMode, hasReqHook, hasExecHook, expired, nestedExecHook, stepKind>>
+    /\ UNCHANGED <<entry, cancelMode, hasReqHook, hasExecHook, outerCancelPhase, effectiveBudget,
+                   expired, nestedExecHook, stepKind>>
 
-\* Direct body execution (`!hasExecHook`): checks cancellation before & after selection set.
 RunExecuteBodyNoHooks ==
     /\ phase = "Executing"
     /\ subStep = "Entry"
@@ -409,9 +472,9 @@ RunExecuteBodyNoHooks ==
                /\ stepKind' = "ExecBody"
                /\ violationFlags' = [violationFlags EXCEPT !.bodyCommitAfterCancel = @ \/ IsCancelledNow]
                /\ UNCHANGED <<cancelPhase, reqHook, outcome>>
-    /\ UNCHANGED <<entry, cancelMode, hasReqHook, hasExecHook, expired, execHook, nestedExecHook>>
+    /\ UNCHANGED <<entry, cancelMode, hasReqHook, hasExecHook, outerCancelPhase, effectiveBudget,
+                   expired, execHook, nestedExecHook>>
 
-\* Inner nested `NextExecute::run` layer settles via `ExecuteCommit::settle_nested_guard`.
 ExecNestedSettle ==
     /\ phase = "Executing"
     /\ subStep = "InExec"
@@ -438,11 +501,8 @@ ExecNestedSettle ==
                   /\ subStep' = "NestedDone"
                   /\ violationFlags' = [violationFlags EXCEPT !.execEndAfterCancel = @ \/ IsCancelledNow]
                   /\ UNCHANGED <<cancelPhase, reqHook, execHook, outcome>>
-    /\ UNCHANGED <<entry, cancelMode, hasReqHook, hasExecHook>>
+    /\ UNCHANGED <<entry, cancelMode, hasReqHook, hasExecHook, outerCancelPhase, effectiveBudget>>
 
-\* Outer `ExecuteHooksRange` settles after nested inner layer already committed:
-\* `ExecuteCommit` is `ExecuteCommitted`, so `TimedExecuteTransition("ExecuteCommitted", "Cancelled")`
-\* is `IgnoreCancel` — outer `on_execute_end` runs even if `expired = TRUE`!
 ExecOuterAfterNestedCommit ==
     /\ phase = "ExecuteCommitted"
     /\ subStep = "NestedDone"
@@ -453,11 +513,9 @@ ExecOuterAfterNestedCommit ==
           /\ sawInvalid' = (sawInvalid \/ rIgnore.act /= "IgnoreCancel")
           /\ execHook' = "Ended"
           /\ subStep' = "Settling"
-    /\ UNCHANGED <<entry, cancelMode, hasReqHook, hasExecHook, cancelPhase, expired, reqHook,
-                   nestedExecHook, stepKind, outcome, violationFlags>>
+    /\ UNCHANGED <<entry, cancelMode, hasReqHook, hasExecHook, outerCancelPhase, effectiveBudget,
+                   cancelPhase, expired, reqHook, nestedExecHook, stepKind, outcome, violationFlags>>
 
-\* Single-layer `ExecuteAction::Respond`, `ExecuteAction::Future`, or body completes:
-\* settles via `ExecuteCommit::settle_outer_guard` (checking cancellation FIRST for ALL three!).
 ExecOuterSettle ==
     /\ phase = "Executing"
     /\ subStep = "InExec"
@@ -484,11 +542,8 @@ ExecOuterSettle ==
                    /\ subStep' = "Settling"
                    /\ violationFlags' = [violationFlags EXCEPT !.execEndAfterCancel = @ \/ IsCancelledNow]
                    /\ UNCHANGED <<cancelPhase, reqHook, outcome>>
-    /\ UNCHANGED <<entry, cancelMode, hasReqHook, hasExecHook, nestedExecHook>>
+    /\ UNCHANGED <<entry, cancelMode, hasReqHook, hasExecHook, outerCancelPhase, effectiveBudget, nestedExecHook>>
 
-\* Panic during `on_execute_end` (after `ExecuteCommitted`, before `TimeoutFuture` returns):
-\* unwinds through `RequestHooks::drop` (`on_request_cancelled`), and for an owned
-\* `TimeoutFuture` transitions `CancelInner -> Cancelled`.
 ExecEndPanics ==
     /\ phase = "ExecuteCommitted"
     /\ subStep = "Settling"
@@ -498,18 +553,13 @@ ExecEndPanics ==
     /\ cancelPhase' = IF cancelMode \in OwnedModes THEN "Cancelled" ELSE cancelPhase
     /\ reqHook' = IF hasReqHook THEN "Cancelled" ELSE "None"
     /\ outcome' = "Panicked"
-    /\ UNCHANGED <<entry, cancelMode, hasReqHook, hasExecHook, expired, execHook, nestedExecHook,
-                   stepKind, sawInvalid, violationFlags>>
+    /\ UNCHANGED <<entry, cancelMode, hasReqHook, hasExecHook, outerCancelPhase, effectiveBudget,
+                   expired, execHook, nestedExecHook, stepKind, sawInvalid, violationFlags>>
 
 \* ---------------------------------------------------------------------------
 \* Stage 4: Outer caller request settlement (`tracker.settle_execute`).
 \* ---------------------------------------------------------------------------
 
-\* Outer caller receives `ExecuteOutcome::Committed(resp)` in `ExecuteCommitted`:
-\* does NOT re-check cancellation (even if `expired = TRUE`!), runs `on_request_end`
-\* via `TimedExecuteTransition("ExecuteCommitted", "RequestEnd") -> ("Done", "FinishRequest")`,
-\* and for owned timeouts `TimeoutFuture` disarms `CancelGuard` (`Active -> Disarmed`);
-\* for inherited `Cancellation` it preserves `cancelPhase = "Active"`.
 OuterCallerFinishRequest ==
     /\ phase = "ExecuteCommitted"
     /\ subStep = "Settling"
@@ -523,8 +573,8 @@ OuterCallerFinishRequest ==
           /\ cancelPhase' = FinishTimeoutFuture(cancelMode, cancelPhase)
           /\ reqHook' = IF hasReqHook THEN "Ended" ELSE "None"
           /\ outcome' = "OkData"
-    /\ UNCHANGED <<entry, cancelMode, hasReqHook, hasExecHook, expired, execHook, nestedExecHook,
-                   stepKind, violationFlags>>
+    /\ UNCHANGED <<entry, cancelMode, hasReqHook, hasExecHook, outerCancelPhase, effectiveBudget,
+                   expired, execHook, nestedExecHook, stepKind, violationFlags>>
 
 Terminated ==
     /\ phase = "Done"
@@ -609,8 +659,10 @@ TimeoutPairsWithCancelHooks ==
         /\ (hasExecHook => execHook \in {"None", "Cancelled"})
         /\ (nestedExecHook \in {"None", "Cancelled"})
         /\ \/ cancelPhase = "Cancelled"
-           \* The budget had expired at entry: no token was ever created.
-           \/ cancelMode = "Owned" /\ cancelPhase = "None" /\ expired /\ reqHook = "None"
+           \* Own budget had expired at entry: no nested token was ever created
+           \* (outer token, if any, was left untouched).
+           \/ (cancelMode \in {"Owned", "OwnedOverDisarmed", "OwnedOverInheritedLater"}
+               /\ effectiveBudget = "None" /\ expired /\ reqHook = "None")
 
 NonTimeoutPairsWithEndHooks ==
     (phase = "Done" /\ outcome \in {"OkData", "ShortCircuit", "ReqError"}) =>
@@ -624,6 +676,16 @@ NonTimeoutPairsWithEndHooks ==
 OwnedOverCancelledTimesOut ==
     (cancelMode = "OwnedOverCancelled" /\ phase = "Done") =>
         (outcome = "Timeout" /\ reqHook = "None" /\ execHook = "None")
+
+OwnedEntryBudgetPolicyExact ==
+    /\ (cancelMode = "OwnedOverInheritedEarlier" /\ effectiveBudget /= "None")
+            => effectiveBudget = "ClampedToOuter"
+    /\ (cancelMode \in {"Owned", "OwnedOverInheritedLater", "OwnedOverDisarmed"} /\ effectiveBudget /= "None")
+            => effectiveBudget = "Own"
+    /\ (cancelMode = "OwnedOverInheritedLater") => outerCancelPhase = "Active"
+    /\ (cancelMode = "OwnedOverDisarmed") => outerCancelPhase = "Disarmed"
+    /\ (cancelMode = "OwnedOverInheritedEarlier" /\ effectiveBudget = "ClampedToOuter")
+            => outerCancelPhase = "Active"
 
 PanicEndsCancelled ==
     outcome = "Panicked" =>
@@ -709,6 +771,18 @@ ProbeTimedEntryBudgetExpired ==
 
 ProbeTimedEntryInheritedCancelled ==
     ~(phase = "Done" /\ cancelMode = "OwnedOverCancelled" /\ hasReqHook /\ ~expired /\ outcome = "Timeout")
+
+ProbeOwnedOverEarlierClampedTimeout ==
+    ~(phase = "Done" /\ cancelMode = "OwnedOverInheritedEarlier" /\ effectiveBudget = "ClampedToOuter" /\ outcome = "Timeout" /\ cancelPhase = "Cancelled")
+
+ProbeOwnedOverEarlierClampedOk ==
+    ~(phase = "Done" /\ cancelMode = "OwnedOverInheritedEarlier" /\ effectiveBudget = "ClampedToOuter" /\ outcome = "OkData" /\ cancelPhase = "Disarmed" /\ outerCancelPhase = "Active")
+
+ProbeOwnedOverLaterOwnTimeoutPreservesOuter ==
+    ~(phase = "Done" /\ cancelMode = "OwnedOverInheritedLater" /\ effectiveBudget = "Own" /\ outcome = "Timeout" /\ cancelPhase = "Cancelled" /\ outerCancelPhase = "Active")
+
+ProbeOwnedOverDisarmedOk ==
+    ~(phase = "Done" /\ cancelMode = "OwnedOverDisarmed" /\ effectiveBudget = "Own" /\ outcome = "OkData" /\ cancelPhase = "Disarmed" /\ outerCancelPhase = "Disarmed")
 
 ProbeRequestRespondOk ==
     ~(phase = "Done" /\ outcome = "ShortCircuit" /\ stepKind = "ReqRespond" /\ reqHook = "Ended")

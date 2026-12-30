@@ -766,6 +766,26 @@ impl CancelInner {
     }
 
     #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn snapshot(&self) -> CancellationSnapshot {
+        match self.phase() {
+            CancelPhase::Cancelled => CancellationSnapshot::Cancelled,
+            CancelPhase::Disarmed => CancellationSnapshot::Disarmed,
+            CancelPhase::Active => {
+                if self.deadline.is_some_and(|d| Instant::now() >= d) {
+                    if self.cancel() == CancelPhase::Cancelled {
+                        CancellationSnapshot::Cancelled
+                    } else {
+                        CancellationSnapshot::Disarmed
+                    }
+                } else {
+                    CancellationSnapshot::Active(self.deadline)
+                }
+            }
+        }
+    }
+
+    #[inline]
     fn remaining(&self) -> Option<Duration> {
         let deadline = self.deadline?;
         if self.phase() == CancelPhase::Cancelled {
@@ -890,6 +910,22 @@ impl Cancellation {
     pub(crate) fn trigger(&self) {
         self.inner.cancel();
     }
+
+    /// Atomically inspect the cancellation lifecycle phase and active deadline,
+    /// latching `Active -> Cancelled` if an active deadline has already elapsed.
+    #[inline]
+    pub(crate) fn snapshot(&self) -> CancellationSnapshot {
+        self.inner.snapshot()
+    }
+}
+
+/// Point-in-time view of a [`Cancellation`] token's lifecycle phase and active
+/// deadline (ignoring any stale deadline once disarmed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CancellationSnapshot {
+    Active(Option<Instant>),
+    Disarmed,
+    Cancelled,
 }
 
 enum CancelledWaitState {

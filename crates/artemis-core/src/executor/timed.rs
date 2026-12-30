@@ -19,11 +19,12 @@
 //!   boundaries obey identical cancellation rules across all four entry points.
 
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Instant;
 
 use crate::executor::{ExecutionResponse, PrepareError};
 use crate::instrumentation::{ExecuteHooksRange, RequestHookHandoff, RequestHooks, RequestOutcome};
 use crate::resolver::RequestData;
-use crate::timeout::{Cancellation, TimeoutBudget, request_timeout_response};
+use crate::timeout::{Cancellation, CancellationSnapshot, TimeoutBudget, request_timeout_response};
 
 /// Explicit lifecycle phase of a single-response timed execution pipeline.
 ///
@@ -381,16 +382,153 @@ impl ExecuteCommit {
     }
 }
 
-/// Entry gate of a request with its own timeout: returns `true` when it must
-/// return [`request_timeout_response`] without running anything.
+/// Whether a request's own resolved [`TimeoutBudget`] is live or already
+/// expired at entry (`spec/TimedExecute.tla`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum TimedEntryBudget {
+    Live,
+    Expired,
+}
+
+/// Lifecycle classification of any inherited [`Cancellation`] present in
+/// `request.data` at timed entry (`spec/TimedExecute.tla`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum InheritedCancelKind {
+    /// No `Cancellation` in `request.data`.
+    Absent,
+    /// Outer request completed normally and disarmed its token.
+    Disarmed,
+    /// Active outer token with no deadline, or with a deadline no earlier than
+    /// this request's own budget.
+    ActiveNotEarlier,
+    /// Active outer token with an earlier (stricter) deadline than this
+    /// request's own budget.
+    ActiveEarlier,
+    /// Outer token is already cancelled (or its active deadline already elapsed).
+    Cancelled,
+}
+
+/// Entry decision prescribed by [`timed_entry_decision`] (`spec/TimedExecute.tla`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum TimedEntryAction {
+    /// Abort immediately with [`request_timeout_response`] without running
+    /// hooks, parsing, or execution.
+    AbortTimeout,
+    /// Run with the request's own [`TimeoutBudget`] unchanged.
+    UseOwnBudget,
+    /// Clamp [`TimeoutBudget`] to the active inherited deadline (stricter wins).
+    ClampToInherited,
+}
+
+/// Pure 10-pair entry decision table for requests with their own timeout or
+/// deadline (`TimedEntryDecision(budget, inherited)` in `spec/TimedExecute.tla`).
+#[deny(clippy::wildcard_enum_match_arm)]
+pub(crate) const fn timed_entry_decision(
+    budget: TimedEntryBudget,
+    inherited: InheritedCancelKind,
+) -> TimedEntryAction {
+    use InheritedCancelKind as I;
+    use TimedEntryAction as A;
+    use TimedEntryBudget as B;
+    match budget {
+        B::Expired => match inherited {
+            I::Absent | I::Disarmed | I::ActiveNotEarlier | I::ActiveEarlier | I::Cancelled => {
+                A::AbortTimeout
+            }
+        },
+        B::Live => match inherited {
+            I::Absent | I::Disarmed | I::ActiveNotEarlier => A::UseOwnBudget,
+            I::ActiveEarlier => A::ClampToInherited,
+            I::Cancelled => A::AbortTimeout,
+        },
+    }
+}
+
+enum ResolvedInherited {
+    Absent,
+    Disarmed,
+    ActiveNotEarlier,
+    ActiveEarlier(Instant),
+    Cancelled,
+}
+
+impl ResolvedInherited {
+    #[deny(clippy::wildcard_enum_match_arm)]
+    const fn kind(&self) -> InheritedCancelKind {
+        match self {
+            Self::Absent => InheritedCancelKind::Absent,
+            Self::Disarmed => InheritedCancelKind::Disarmed,
+            Self::ActiveNotEarlier => InheritedCancelKind::ActiveNotEarlier,
+            Self::ActiveEarlier(_) => InheritedCancelKind::ActiveEarlier,
+            Self::Cancelled => InheritedCancelKind::Cancelled,
+        }
+    }
+}
+
+/// Entry gate of a request with its own timeout: resolves the effective
+/// [`TimeoutBudget`] against any inherited [`Cancellation`] in `data`, or
+/// returns `None` when the request must immediately return
+/// [`request_timeout_response`] without running anything.
 ///
 /// The owned timeout puts a fresh [`Cancellation`] into `data`, replacing any
-/// inherited one, so an outer request that is already cancelled has to be
-/// observed here, before the replacement.
-pub(crate) fn timed_entry_aborts(budget: TimeoutBudget, data: &RequestData) -> bool {
-    budget.is_expired()
-        || TimedExecuteTracker::new_parsing(data.get::<Cancellation>())
-            .abort_if_cancelled(&mut None)
+/// inherited one:
+/// - An already-cancelled (or elapsed) inherited token aborts immediately.
+/// - An active inherited token with an earlier (stricter) deadline clamps the
+///   nested budget to that outer deadline so nested work and downstream
+///   `ctx.deadline()` / `ctx.remaining()` never outlive the enclosing deadline.
+/// - A disarmed inherited token (from a completed outer request) or an active
+///   token with no earlier deadline leaves the request's own budget unchanged.
+/// - Callers that intentionally want detached nested work unbound by an active
+///   outer deadline can remove [`Cancellation`] from `request.data`
+///   (`request.data.remove::<Cancellation>()`).
+#[deny(clippy::wildcard_enum_match_arm)]
+pub(crate) fn resolve_timed_entry(
+    budget: TimeoutBudget,
+    data: &RequestData,
+) -> Option<TimeoutBudget> {
+    let budget_state = if budget.is_expired() {
+        TimedEntryBudget::Expired
+    } else {
+        TimedEntryBudget::Live
+    };
+    let inherited = data.get::<Cancellation>();
+    let resolved = match inherited {
+        None => ResolvedInherited::Absent,
+        Some(cancel) => match cancel.snapshot() {
+            CancellationSnapshot::Cancelled => ResolvedInherited::Cancelled,
+            CancellationSnapshot::Disarmed => ResolvedInherited::Disarmed,
+            CancellationSnapshot::Active(Some(outer_d)) if outer_d < budget.deadline => {
+                ResolvedInherited::ActiveEarlier(outer_d)
+            }
+            CancellationSnapshot::Active(_) => ResolvedInherited::ActiveNotEarlier,
+        },
+    };
+    match timed_entry_decision(budget_state, resolved.kind()) {
+        TimedEntryAction::AbortTimeout => None,
+        TimedEntryAction::UseOwnBudget => Some(budget),
+        TimedEntryAction::ClampToInherited => match resolved {
+            ResolvedInherited::ActiveEarlier(outer_d) => {
+                let remaining = outer_d.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    // Re-check in case the outer token raced to `Disarmed` as
+                    // `outer_d` elapsed; if still `Active`, latches `Cancelled`.
+                    return inherited
+                        .is_some_and(|c| !c.is_cancelled())
+                        .then_some(budget);
+                }
+                Some(TimeoutBudget {
+                    deadline: outer_d,
+                    duration: remaining.min(budget.duration),
+                })
+            }
+            ResolvedInherited::Absent
+            | ResolvedInherited::Disarmed
+            | ResolvedInherited::ActiveNotEarlier
+            | ResolvedInherited::Cancelled => {
+                unreachable!("ClampToInherited is only produced for ActiveEarlier")
+            }
+        },
+    }
 }
 
 /// Drives the [`timed_execute_transition`] table for one single-response
@@ -632,5 +770,212 @@ impl<'a> TimedExecuteTracker<'a> {
                 Err(request_timeout_response())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::timeout::{CancelGuard, resolve_timeout};
+    use std::time::Duration;
+
+    /// Exhaustively pins all 10 `(TimedEntryBudget, InheritedCancelKind)` rows
+    /// of [`timed_entry_decision`] to `TimedEntryDecision` in
+    /// `spec/TimedExecute.tla`.
+    #[test]
+    fn timed_entry_decision_agrees_with_spec_on_every_pair() {
+        use InheritedCancelKind as I;
+        use TimedEntryAction as A;
+        use TimedEntryBudget as B;
+
+        let table: [(B, I, A); 10] = [
+            (B::Expired, I::Absent, A::AbortTimeout),
+            (B::Expired, I::Disarmed, A::AbortTimeout),
+            (B::Expired, I::ActiveNotEarlier, A::AbortTimeout),
+            (B::Expired, I::ActiveEarlier, A::AbortTimeout),
+            (B::Expired, I::Cancelled, A::AbortTimeout),
+            (B::Live, I::Absent, A::UseOwnBudget),
+            (B::Live, I::Disarmed, A::UseOwnBudget),
+            (B::Live, I::ActiveNotEarlier, A::UseOwnBudget),
+            (B::Live, I::ActiveEarlier, A::ClampToInherited),
+            (B::Live, I::Cancelled, A::AbortTimeout),
+        ];
+
+        for (budget, inherited, expected) in table {
+            assert_eq!(
+                timed_entry_decision(budget, inherited),
+                expected,
+                "mismatch for ({budget:?}, {inherited:?})"
+            );
+        }
+    }
+
+    /// Exhaustively pins all 35 `(TimedExecutePhase, TimedExecuteEvent)` rows
+    /// of [`timed_execute_transition`] to `TimedExecuteTransition` in
+    /// `spec/TimedExecute.tla`.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn timed_execute_transition_agrees_with_spec_on_every_pair() {
+        use TimedExecuteAction as A;
+        use TimedExecuteEvent as E;
+        use TimedExecutePhase as P;
+
+        let table: [(P, E, P, A); 35] = [
+            // Parsing (7)
+            (P::Parsing, E::ParseOk, P::Preparing, A::ContinueToPrepare),
+            (P::Parsing, E::RequestError, P::Done, A::CommitRequestError),
+            (P::Parsing, E::Cancelled, P::Done, A::AbortTimeout),
+            (P::Parsing, E::PrepareOk, P::Parsing, A::Invalid),
+            (P::Parsing, E::ExecuteReady, P::Parsing, A::Invalid),
+            (P::Parsing, E::RequestEnd, P::Parsing, A::Invalid),
+            (P::Parsing, E::StreamHandoff, P::Parsing, A::Invalid),
+            // Preparing (7)
+            (
+                P::Preparing,
+                E::PrepareOk,
+                P::Executing,
+                A::ContinueToExecute,
+            ),
+            (
+                P::Preparing,
+                E::RequestError,
+                P::Done,
+                A::CommitRequestError,
+            ),
+            (P::Preparing, E::StreamHandoff, P::Done, A::HandoffStream),
+            (P::Preparing, E::Cancelled, P::Done, A::AbortTimeout),
+            (P::Preparing, E::ParseOk, P::Preparing, A::Invalid),
+            (P::Preparing, E::ExecuteReady, P::Preparing, A::Invalid),
+            (P::Preparing, E::RequestEnd, P::Preparing, A::Invalid),
+            // Executing (7)
+            (
+                P::Executing,
+                E::ExecuteReady,
+                P::ExecuteCommitted,
+                A::CommitExecute,
+            ),
+            (P::Executing, E::Cancelled, P::Done, A::AbortTimeout),
+            (P::Executing, E::ParseOk, P::Executing, A::Invalid),
+            (P::Executing, E::PrepareOk, P::Executing, A::Invalid),
+            (P::Executing, E::RequestError, P::Executing, A::Invalid),
+            (P::Executing, E::RequestEnd, P::Executing, A::Invalid),
+            (P::Executing, E::StreamHandoff, P::Executing, A::Invalid),
+            // ExecuteCommitted (7)
+            (
+                P::ExecuteCommitted,
+                E::RequestEnd,
+                P::Done,
+                A::FinishRequest,
+            ),
+            (
+                P::ExecuteCommitted,
+                E::Cancelled,
+                P::ExecuteCommitted,
+                A::IgnoreCancel,
+            ),
+            (
+                P::ExecuteCommitted,
+                E::ParseOk,
+                P::ExecuteCommitted,
+                A::Invalid,
+            ),
+            (
+                P::ExecuteCommitted,
+                E::PrepareOk,
+                P::ExecuteCommitted,
+                A::Invalid,
+            ),
+            (
+                P::ExecuteCommitted,
+                E::RequestError,
+                P::ExecuteCommitted,
+                A::Invalid,
+            ),
+            (
+                P::ExecuteCommitted,
+                E::ExecuteReady,
+                P::ExecuteCommitted,
+                A::Invalid,
+            ),
+            (
+                P::ExecuteCommitted,
+                E::StreamHandoff,
+                P::ExecuteCommitted,
+                A::Invalid,
+            ),
+            // Done (7)
+            (P::Done, E::Cancelled, P::Done, A::IgnoreCancel),
+            (P::Done, E::ParseOk, P::Done, A::Invalid),
+            (P::Done, E::PrepareOk, P::Done, A::Invalid),
+            (P::Done, E::RequestError, P::Done, A::Invalid),
+            (P::Done, E::ExecuteReady, P::Done, A::Invalid),
+            (P::Done, E::RequestEnd, P::Done, A::Invalid),
+            (P::Done, E::StreamHandoff, P::Done, A::Invalid),
+        ];
+
+        for (phase, event, expected_phase, expected_action) in table {
+            assert_eq!(
+                timed_execute_transition(phase, event),
+                (expected_phase, expected_action),
+                "mismatch for ({phase:?}, {event:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_timed_entry_clamps_and_honors_inherited_phases() {
+        let own = resolve_timeout(None, Some(Duration::from_secs(30))).unwrap();
+
+        // 1. Absent -> own budget unchanged.
+        let empty = RequestData::new();
+        let resolved = resolve_timed_entry(own, &empty).expect("live");
+        assert_eq!(resolved.deadline, own.deadline);
+        assert_eq!(resolved.duration, own.duration);
+
+        // 2. Active earlier outer deadline -> clamped to outer deadline.
+        let outer_d = Instant::now() + Duration::from_secs(2);
+        let (_guard, outer_cancel) = CancelGuard::new(Some(outer_d));
+        let mut data = RequestData::new();
+        data.insert(outer_cancel.clone());
+        let clamped = resolve_timed_entry(own, &data).expect("clamped");
+        assert_eq!(clamped.deadline, outer_d);
+        assert!(clamped.duration <= Duration::from_secs(2));
+        assert!(!outer_cancel.is_cancelled());
+
+        // 3. Active later outer deadline -> own tighter budget kept.
+        let tight = resolve_timeout(None, Some(Duration::from_millis(500))).unwrap();
+        let kept = resolve_timed_entry(tight, &data).expect("kept");
+        assert_eq!(kept.deadline, tight.deadline);
+        assert_eq!(kept.duration, tight.duration);
+
+        // 4. Active untimed outer -> own budget kept.
+        let (_untimed_guard, untimed_cancel) = CancelGuard::new(None);
+        let mut untimed_data = RequestData::new();
+        untimed_data.insert(untimed_cancel);
+        let kept_untimed = resolve_timed_entry(own, &untimed_data).expect("kept untimed");
+        assert_eq!(kept_untimed.deadline, own.deadline);
+
+        // 5. Disarmed outer (even with past deadline!) -> own budget kept.
+        let past_d = Instant::now()
+            .checked_sub(Duration::from_secs(5))
+            .unwrap_or_else(Instant::now);
+        let (mut disarmed_guard, disarmed_cancel) = CancelGuard::new(Some(past_d));
+        disarmed_guard.disarm();
+        let mut disarmed_data = RequestData::new();
+        disarmed_data.insert(disarmed_cancel);
+        let kept_disarmed = resolve_timed_entry(own, &disarmed_data).expect("disarmed ignored");
+        assert_eq!(kept_disarmed.deadline, own.deadline);
+
+        // 6. Cancelled outer -> aborts immediately.
+        let (mut cancelled_guard, cancelled_cancel) = CancelGuard::new(Some(outer_d));
+        cancelled_guard.cancel();
+        let mut cancelled_data = RequestData::new();
+        cancelled_data.insert(cancelled_cancel);
+        assert!(resolve_timed_entry(own, &cancelled_data).is_none());
+
+        // 7. Own expired budget -> aborts without cancelling active outer token.
+        let expired_own = resolve_timeout(None, Some(Duration::ZERO)).unwrap();
+        assert!(resolve_timed_entry(expired_own, &data).is_none());
+        assert!(!outer_cancel.is_cancelled());
     }
 }

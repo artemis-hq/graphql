@@ -599,4 +599,137 @@ mod tests {
             );
         }
     }
+
+    /// Exhaustively pins all 24 `(StreamPhase, StreamEvent)` rows of
+    /// [`stream_transition`] to `StreamTransition` in `spec/StreamTimeout.tla`.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn stream_transition_agrees_with_spec_on_every_pair() {
+        use StreamAction as A;
+        use StreamEvent as E;
+        use StreamPhase as P;
+
+        let table: [(P, E, P, A); 24] = [
+            // BeforeInitial (8)
+            (
+                P::BeforeInitial,
+                E::PreTimeout,
+                P::Done,
+                A::AbortRequestTimeout,
+            ),
+            (
+                P::BeforeInitial,
+                E::PublisherPendingPayload,
+                P::Streaming,
+                A::YieldPayload,
+            ),
+            (
+                P::BeforeInitial,
+                E::PublisherPendingNoPayload,
+                P::BeforeInitial,
+                A::ArmSleepAndPend,
+            ),
+            (
+                P::BeforeInitial,
+                E::PublisherPendingTimeout,
+                P::Done,
+                A::AbortRequestTimeout,
+            ),
+            (
+                P::BeforeInitial,
+                E::PublisherFinishedWithPayload,
+                P::Done,
+                A::DisarmAndYieldFinal,
+            ),
+            (
+                P::BeforeInitial,
+                E::PublisherFinishedCancelled,
+                P::Done,
+                A::AbortRequestTimeout,
+            ),
+            (
+                P::BeforeInitial,
+                E::PublisherPanic,
+                P::Done,
+                A::RecordPanicAndDrop,
+            ),
+            (P::BeforeInitial, E::Drop, P::Done, A::CancelOnDrop),
+            // Streaming (8)
+            (
+                P::Streaming,
+                E::PreTimeout,
+                P::Done,
+                A::AbortIncrementalTimeout,
+            ),
+            (
+                P::Streaming,
+                E::PublisherPendingPayload,
+                P::Streaming,
+                A::YieldPayload,
+            ),
+            (
+                P::Streaming,
+                E::PublisherPendingNoPayload,
+                P::Streaming,
+                A::ArmSleepAndPend,
+            ),
+            (
+                P::Streaming,
+                E::PublisherPendingTimeout,
+                P::Done,
+                A::AbortIncrementalTimeout,
+            ),
+            (
+                P::Streaming,
+                E::PublisherFinishedWithPayload,
+                P::Done,
+                A::DisarmAndYieldFinal,
+            ),
+            (
+                P::Streaming,
+                E::PublisherFinishedCancelled,
+                P::Done,
+                A::AbortIncrementalTimeout,
+            ),
+            (
+                P::Streaming,
+                E::PublisherPanic,
+                P::Done,
+                A::RecordPanicAndDrop,
+            ),
+            (P::Streaming, E::Drop, P::Done, A::CancelOnDrop),
+            // Done (8)
+            (P::Done, E::PreTimeout, P::Done, A::ReturnNone),
+            (P::Done, E::PublisherPendingPayload, P::Done, A::ReturnNone),
+            (
+                P::Done,
+                E::PublisherPendingNoPayload,
+                P::Done,
+                A::ReturnNone,
+            ),
+            (P::Done, E::PublisherPendingTimeout, P::Done, A::ReturnNone),
+            (
+                P::Done,
+                E::PublisherFinishedWithPayload,
+                P::Done,
+                A::ReturnNone,
+            ),
+            (
+                P::Done,
+                E::PublisherFinishedCancelled,
+                P::Done,
+                A::ReturnNone,
+            ),
+            (P::Done, E::PublisherPanic, P::Done, A::ReturnNone),
+            (P::Done, E::Drop, P::Done, A::Noop),
+        ];
+
+        for (phase, event, expected_phase, expected_action) in table {
+            assert_eq!(
+                stream_transition(phase, event),
+                (expected_phase, expected_action),
+                "mismatch for ({phase:?}, {event:?})"
+            );
+        }
+    }
 }

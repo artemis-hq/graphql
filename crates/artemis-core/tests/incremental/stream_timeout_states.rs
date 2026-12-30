@@ -1443,3 +1443,663 @@ async fn timed_execute_slow_continue_does_not_start_later_layers() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Inherited `Cancellation` on untimed incremental `@defer` / `@stream`
+// (`spec/StreamTimeout.tla`)
+// ---------------------------------------------------------------------------
+
+/// Nested untimed `execute_incremental` / `subscribe` carrying an active outer
+/// `Cancellation` that expires mid-stream must transition the publisher to
+/// `Cancelled`, cancel hooks cleanly, and emit `incremental_timeout_response()`
+/// (`hasNext: false`) instead of silently terminating with `None`.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn inherited_cancellation_mid_stream_expiry_emits_incremental_timeout_on_defer_and_stream() {
+    for use_subscribe in [false, true] {
+        // 1. `@defer` mid-stream expiry
+        {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let events_for_outer = Arc::clone(&events);
+            let nested_payloads: Arc<Mutex<Vec<ExecutionResponse>>> =
+                Arc::new(Mutex::new(Vec::new()));
+            let nested_payloads_ref = Arc::clone(&nested_payloads);
+
+            let outer_schema = SchemaBuilder::new()
+                .add_sdl("type Query { run: String! }")
+                .async_resolver("Query", "run", move |ctx| {
+                    let events_ref = Arc::clone(&events_for_outer);
+                    let payloads_ref = Arc::clone(&nested_payloads_ref);
+                    let data = ctx.data.clone();
+                    let deadline = data
+                        .get::<Cancellation>()
+                        .and_then(Cancellation::deadline)
+                        .expect("outer deadline");
+                    async move {
+                        let inner_schema = SchemaBuilder::new()
+                            .add_sdl("type Query { fast: String! deferred: String! }")
+                            .incremental_delivery(true)
+                            .sync_resolver("Query", "fast", |_| Ok(Value::from("first")))
+                            .async_resolver("Query", "deferred", move |_| async move {
+                                tokio::task::yield_now().await;
+                                sleep_past_deadline(Some(deadline));
+                                Ok(Value::from("late"))
+                            })
+                            .build()
+                            .expect("valid schema");
+
+                        let hook = TrackExecAndRequestHooks::new(events_ref, deadline);
+                        let mut req = ExecutionRequest::new("{ fast ... @defer { deferred } }")
+                            .instrumentation(Arc::new(hook));
+                        req.data = data;
+
+                        let mut stream = if use_subscribe {
+                            artemis_core::subscribe(&inner_schema, req)
+                                .await
+                                .expect("stream starts")
+                        } else {
+                            execute_incremental(&inner_schema, req)
+                                .await
+                                .expect("stream starts")
+                        };
+
+                        let mut collected = Vec::new();
+                        while let Some(payload) = stream.next().await {
+                            collected.push(payload);
+                        }
+                        *payloads_ref.lock().unwrap() = collected;
+                        Ok(Value::from("outer"))
+                    }
+                })
+                .build()
+                .expect("valid schema");
+
+            let _ = artemis_core::execute(
+                &outer_schema,
+                ExecutionRequest::new("{ run }").timeout(Some(Duration::from_millis(80))),
+            )
+            .await;
+
+            let payloads = std::mem::take(&mut *nested_payloads.lock().unwrap());
+            assert_eq!(
+                payloads.len(),
+                2,
+                "use_subscribe={use_subscribe} (@defer): must yield initial + incremental timeout, got {payloads:?}"
+            );
+            assert!(!payloads[0].is_last());
+            assert!(
+                is_timeout_response(&payloads[1]),
+                "use_subscribe={use_subscribe} (@defer): second payload must be timeout: {:?}",
+                payloads[1]
+            );
+            assert!(
+                payloads[1].is_last(),
+                "use_subscribe={use_subscribe} (@defer): incremental timeout must set hasNext:false"
+            );
+            assert!(
+                payloads[1].incremental.is_some(),
+                "use_subscribe={use_subscribe} (@defer): mid-stream timeout must be incremental_timeout_response"
+            );
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec![
+                    "req_start",
+                    "exec_start",
+                    "exec_end",
+                    "exec_start",
+                    "exec_cancel",
+                    "req_cancel",
+                ],
+                "use_subscribe={use_subscribe} (@defer)"
+            );
+        }
+
+        // 2. `@stream` mid-stream expiry
+        {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let events_for_outer = Arc::clone(&events);
+            let nested_payloads: Arc<Mutex<Vec<ExecutionResponse>>> =
+                Arc::new(Mutex::new(Vec::new()));
+            let nested_payloads_ref = Arc::clone(&nested_payloads);
+
+            let outer_schema = SchemaBuilder::new()
+                .add_sdl("type Query { run: String! }")
+                .async_resolver("Query", "run", move |ctx| {
+                    let events_ref = Arc::clone(&events_for_outer);
+                    let payloads_ref = Arc::clone(&nested_payloads_ref);
+                    let data = ctx.data.clone();
+                    let deadline = data
+                        .get::<Cancellation>()
+                        .and_then(Cancellation::deadline)
+                        .expect("outer deadline");
+                    async move {
+                        let inner_schema = SchemaBuilder::new()
+                            .add_sdl("type Query { items: [String!]! }")
+                            .incremental_delivery(true)
+                            .async_list_stream("Query", "items", move |_| async move {
+                                let mut idx = 0usize;
+                                Ok(item_stream(PollFnStream(move || {
+                                    if idx == 0 {
+                                        idx = 1;
+                                        Poll::Ready(Some(Ok(Value::from("a"))))
+                                    } else if idx == 1 {
+                                        idx = 2;
+                                        sleep_past_deadline(Some(deadline));
+                                        Poll::Ready(Some(Ok(Value::from("late"))))
+                                    } else {
+                                        Poll::Ready(None)
+                                    }
+                                })))
+                            })
+                            .build()
+                            .expect("valid schema");
+
+                        let hook = TrackExecAndRequestHooks::new(events_ref, deadline);
+                        let mut req = ExecutionRequest::new("{ items @stream(initialCount: 1) }")
+                            .instrumentation(Arc::new(hook));
+                        req.data = data;
+
+                        let mut stream = if use_subscribe {
+                            artemis_core::subscribe(&inner_schema, req)
+                                .await
+                                .expect("stream starts")
+                        } else {
+                            execute_incremental(&inner_schema, req)
+                                .await
+                                .expect("stream starts")
+                        };
+
+                        let mut collected = Vec::new();
+                        while let Some(payload) = stream.next().await {
+                            collected.push(payload);
+                        }
+                        *payloads_ref.lock().unwrap() = collected;
+                        Ok(Value::from("outer"))
+                    }
+                })
+                .build()
+                .expect("valid schema");
+
+            let _ = artemis_core::execute(
+                &outer_schema,
+                ExecutionRequest::new("{ run }").timeout(Some(Duration::from_millis(80))),
+            )
+            .await;
+
+            let payloads = std::mem::take(&mut *nested_payloads.lock().unwrap());
+            assert_eq!(
+                payloads.len(),
+                2,
+                "use_subscribe={use_subscribe} (@stream): must yield initial + incremental timeout, got {payloads:?}"
+            );
+            assert!(!payloads[0].is_last());
+            assert!(is_timeout_response(&payloads[1]));
+            assert!(payloads[1].is_last());
+            assert!(payloads[1].incremental.is_some());
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec![
+                    "req_start",
+                    "exec_start",
+                    "exec_end",
+                    "exec_start",
+                    "exec_cancel",
+                    "req_cancel",
+                ],
+                "use_subscribe={use_subscribe} (@stream)"
+            );
+        }
+    }
+}
+
+/// Nested untimed `execute_incremental` carrying an active outer `Cancellation`
+/// that expires during `run_initial` (before initial payload) must emit
+/// `request_timeout_response()` (`data: None, incremental: None`) instead of
+/// ending silently with `None`.
+#[tokio::test]
+async fn inherited_cancellation_pre_initial_expiry_emits_request_timeout() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let events_for_outer = Arc::clone(&events);
+    let nested_payloads: Arc<Mutex<Vec<ExecutionResponse>>> = Arc::new(Mutex::new(Vec::new()));
+    let nested_payloads_ref = Arc::clone(&nested_payloads);
+
+    let outer_schema = SchemaBuilder::new()
+        .add_sdl("type Query { run: String! }")
+        .async_resolver("Query", "run", move |ctx| {
+            let events_ref = Arc::clone(&events_for_outer);
+            let payloads_ref = Arc::clone(&nested_payloads_ref);
+            let data = ctx.data.clone();
+            let deadline = data
+                .get::<Cancellation>()
+                .and_then(Cancellation::deadline)
+                .expect("outer deadline");
+            async move {
+                let inner_schema = SchemaBuilder::new()
+                    .add_sdl("type Query { slow: String! deferred: String! }")
+                    .incremental_delivery(true)
+                    .sync_resolver("Query", "slow", move |_| {
+                        sleep_past_deadline(Some(deadline));
+                        Ok(Value::from("late"))
+                    })
+                    .sync_resolver("Query", "deferred", |_| Ok(Value::from("never")))
+                    .build()
+                    .expect("valid schema");
+
+                let hook = TrackExecAndRequestHooks::new(events_ref, deadline);
+                let mut req = ExecutionRequest::new("{ slow ... @defer { deferred } }")
+                    .instrumentation(Arc::new(hook));
+                req.data = data;
+
+                let mut stream = execute_incremental(&inner_schema, req)
+                    .await
+                    .expect("stream starts");
+                let mut collected = Vec::new();
+                while let Some(payload) = stream.next().await {
+                    collected.push(payload);
+                }
+                *payloads_ref.lock().unwrap() = collected;
+                Ok(Value::from("outer"))
+            }
+        })
+        .build()
+        .expect("valid schema");
+
+    let _ = artemis_core::execute(
+        &outer_schema,
+        ExecutionRequest::new("{ run }").timeout(Some(Duration::from_millis(80))),
+    )
+    .await;
+
+    let payloads = std::mem::take(&mut *nested_payloads.lock().unwrap());
+    assert_eq!(
+        payloads.len(),
+        1,
+        "pre-initial inherited timeout must yield request_timeout_response: {payloads:?}"
+    );
+    assert!(is_timeout_response(&payloads[0]));
+    assert!(payloads[0].data.is_none());
+    assert!(payloads[0].incremental.is_none());
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["req_start", "exec_start", "exec_cancel", "req_cancel"]
+    );
+}
+
+/// Nested untimed `execute_incremental` parked in `Poll::Pending` awaiting a
+/// slow deferred resolver must wake promptly when its inherited `Cancellation`
+/// is cancelled (outer dropped) or expires, dropping the resolver and emitting
+/// `incremental_timeout_response()` (`hasNext: false`).
+#[tokio::test(start_paused = true)]
+async fn inherited_cancellation_mid_stream_wakes_parked_async_defer_on_outer_cancel() {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let tx = Arc::new(Mutex::new(Some(tx)));
+    let outer_schema = SchemaBuilder::new()
+        .add_sdl("type Query { hold: String! }")
+        .async_resolver("Query", "hold", move |ctx| {
+            let tx = Arc::clone(&tx);
+            let data = ctx.data.clone();
+            async move {
+                if let Some(sender) = tx.lock().unwrap().take() {
+                    let _ = sender.send(data);
+                }
+                std::future::pending::<()>().await;
+                Ok(Value::from("never"))
+            }
+        })
+        .build()
+        .expect("valid schema");
+
+    let mut outer_fut = Box::pin(artemis_core::execute(
+        &outer_schema,
+        ExecutionRequest::new("{ hold }")
+            .timeout(Some(Duration::from_secs(10)))
+            .timer(TokioTimer),
+    ));
+    // Poll outer once so its resolver runs and sends `ctx.data`.
+    let waker = std::task::Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    assert!(outer_fut.as_mut().poll(&mut cx).is_pending());
+    let inherited_data = rx.await.expect("captured outer data");
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let resolver_saw_cancelled = Arc::new(AtomicBool::new(false));
+    let rsc = Arc::clone(&resolver_saw_cancelled);
+
+    let inner_schema = Arc::new(
+        SchemaBuilder::new()
+            .add_sdl("type Query { fast: String! hung: String! }")
+            .incremental_delivery(true)
+            .sync_resolver("Query", "fast", |_| Ok(Value::from("first")))
+            .async_resolver("Query", "hung", move |ctx| {
+                let cancel = ctx.cancellation().expect("inherited cancellation").clone();
+                let obs = DropCancelObserver {
+                    cancel,
+                    saw_cancelled: Arc::clone(&rsc),
+                };
+                async move {
+                    let _obs = obs;
+                    std::future::pending::<()>().await;
+                    Ok(Value::from("never"))
+                }
+            })
+            .build()
+            .expect("valid schema"),
+    );
+
+    let hook = TrackExecAndRequestHooks::new(
+        Arc::clone(&events),
+        Instant::now() + Duration::from_secs(60),
+    );
+    let mut req =
+        ExecutionRequest::new("{ fast ... @defer { hung } }").instrumentation(Arc::new(hook));
+    req.data = inherited_data;
+
+    let mut stream = execute_incremental(Arc::clone(&inner_schema), req)
+        .await
+        .expect("stream starts");
+    let first = stream.next().await.expect("initial payload");
+    assert!(!first.is_last());
+
+    // Start polling for the deferred payload while the outer future is still live,
+    // then drop the outer future (simulating client disconnect / outer timeout).
+    let next_task = tokio::spawn(async move {
+        let second = stream.next().await;
+        let end = stream.next().await;
+        (second, end)
+    });
+    tokio::task::yield_now().await;
+    drop(outer_fut);
+
+    let (second, end) = tokio::time::timeout(Duration::from_secs(2), next_task)
+        .await
+        .expect("parked nested stream must wake on outer Cancellation")
+        .expect("task joined");
+    let second = second.expect("incremental timeout payload");
+    assert!(end.is_none(), "stream must end after incremental timeout");
+    assert!(is_timeout_response(&second));
+    assert!(second.is_last());
+    assert!(second.incremental.is_some());
+    assert!(
+        resolver_saw_cancelled.load(Ordering::SeqCst),
+        "deferred resolver Drop must observe cancel.is_cancelled() == true"
+    );
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "req_start",
+            "exec_start",
+            "exec_end",
+            "exec_start",
+            "exec_cancel",
+            "req_cancel",
+        ]
+    );
+}
+
+/// Normal completion and early drop of a nested untimed `@defer` stream must
+/// never disarm or cancel the outer request's `Cancellation`, and a disarmed
+/// outer `Cancellation` whose old deadline has elapsed must not abort a nested
+/// stream.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn inherited_cancellation_normal_completion_early_drop_and_disarmed_outer() {
+    let inner_schema = Arc::new(
+        SchemaBuilder::new()
+            .add_sdl("type Query { fast: String! deferred: String! }")
+            .incremental_delivery(true)
+            .sync_resolver("Query", "fast", |_| Ok(Value::from("first")))
+            .async_resolver("Query", "deferred", |_| async {
+                tokio::task::yield_now().await;
+                Ok(Value::from("second"))
+            })
+            .build()
+            .expect("valid schema"),
+    );
+
+    // 1. Normal completion preserves active outer Cancellation (never disarms it).
+    // 2. Early drop mid-stream cancels nested hooks without cancelling outer Cancellation.
+    let outer_still_active_after_complete = Arc::new(AtomicBool::new(false));
+    let outer_still_active_after_drop = Arc::new(AtomicBool::new(false));
+    let outer_expires_normally = Arc::new(AtomicBool::new(false));
+    let c1 = Arc::clone(&outer_still_active_after_complete);
+    let c2 = Arc::clone(&outer_still_active_after_drop);
+    let c3 = Arc::clone(&outer_expires_normally);
+    let inner1 = Arc::clone(&inner_schema);
+
+    let outer_schema = SchemaBuilder::new()
+        .add_sdl("type Query { run: String! }")
+        .async_resolver("Query", "run", move |ctx| {
+            let inner = Arc::clone(&inner1);
+            let c1 = Arc::clone(&c1);
+            let c2 = Arc::clone(&c2);
+            let c3 = Arc::clone(&c3);
+            let data = ctx.data.clone();
+            let cancel = data.get::<Cancellation>().cloned().expect("outer cancel");
+            let deadline = cancel.deadline().expect("outer deadline");
+            async move {
+                // Complete one nested stream normally.
+                let mut req1 = ExecutionRequest::new("{ fast ... @defer { deferred } }");
+                req1.data = data.clone();
+                let mut s1 = execute_incremental(Arc::clone(&inner), req1)
+                    .await
+                    .expect("s1");
+                let p1 = s1.next().await.expect("p1");
+                assert!(!p1.is_last());
+                let p2 = s1.next().await.expect("p2");
+                assert!(p2.is_last() && !is_timeout_response(&p2));
+                assert!(s1.next().await.is_none());
+                c1.store(!cancel.is_cancelled(), Ordering::SeqCst);
+
+                // Drop a second nested stream mid-stream (after initial payload).
+                let mut req2 = ExecutionRequest::new("{ fast ... @defer { deferred } }");
+                req2.data = data;
+                let mut s2 = execute_incremental(Arc::clone(&inner), req2)
+                    .await
+                    .expect("s2");
+                let p1 = s2.next().await.expect("p1");
+                assert!(!p1.is_last());
+                drop(s2);
+                c2.store(!cancel.is_cancelled(), Ordering::SeqCst);
+
+                // Verify outer token was NOT disarmed: passing its deadline cancels it.
+                sleep_past_deadline(Some(deadline));
+                c3.store(cancel.is_cancelled(), Ordering::SeqCst);
+                Ok(Value::from("outer"))
+            }
+        })
+        .build()
+        .expect("valid schema");
+
+    let _ = artemis_core::execute(
+        &outer_schema,
+        ExecutionRequest::new("{ run }").timeout(Some(Duration::from_millis(80))),
+    )
+    .await;
+    assert!(outer_still_active_after_complete.load(Ordering::SeqCst));
+    assert!(outer_still_active_after_drop.load(Ordering::SeqCst));
+    assert!(outer_expires_normally.load(Ordering::SeqCst));
+
+    // 3. Disarmed outer Cancellation (outer completed cleanly, old deadline elapsed)
+    //    must NOT abort a nested untimed incremental stream.
+    let captured_disarmed = Arc::new(Mutex::new(None));
+    let cap_ref = Arc::clone(&captured_disarmed);
+    let fast_outer = SchemaBuilder::new()
+        .add_sdl("type Query { cap: String! }")
+        .sync_resolver("Query", "cap", move |ctx| {
+            *cap_ref.lock().unwrap() = Some(ctx.data.clone());
+            Ok(Value::from("done"))
+        })
+        .build()
+        .expect("valid schema");
+    let resp = artemis_core::execute(
+        &fast_outer,
+        ExecutionRequest::new("{ cap }").timeout(Some(Duration::from_millis(30))),
+    )
+    .await;
+    assert!(!is_timeout_response(&resp));
+    let disarmed_data = captured_disarmed.lock().unwrap().take().expect("captured");
+    let old_deadline = disarmed_data
+        .get::<Cancellation>()
+        .and_then(Cancellation::deadline);
+    sleep_past_deadline(old_deadline);
+    assert!(
+        !disarmed_data.get::<Cancellation>().unwrap().is_cancelled(),
+        "disarmed token stays non-cancelled past its old deadline"
+    );
+
+    let mut req3 = ExecutionRequest::new("{ fast ... @defer { deferred } }");
+    req3.data = disarmed_data;
+    let mut s3 = execute_incremental(Arc::clone(&inner_schema), req3)
+        .await
+        .expect("stream starts");
+    let first = s3.next().await.expect("initial");
+    assert!(!first.is_last());
+    let last = s3.next().await.expect("last");
+    assert!(s3.next().await.is_none());
+    assert!(
+        !is_timeout_response(&last) && last.is_last(),
+        "disarmed outer Cancellation must not abort nested stream: {last:?}"
+    );
+}
+
+/// Nested untimed `@defer` parked on `std::future::pending()` wakes on the
+/// inherited `Cancellation`'s wall-clock deadline (without dropping the outer
+/// future) and emits `incremental_timeout_response()`.
+#[tokio::test]
+async fn inherited_cancellation_mid_stream_wakes_parked_async_defer_on_wall_clock_deadline() {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let tx = Arc::new(Mutex::new(Some(tx)));
+    let outer_schema = SchemaBuilder::new()
+        .add_sdl("type Query { hold: String! }")
+        .async_resolver("Query", "hold", move |ctx| {
+            let tx = Arc::clone(&tx);
+            let data = ctx.data.clone();
+            async move {
+                if let Some(sender) = tx.lock().unwrap().take() {
+                    let _ = sender.send(data);
+                }
+                std::future::pending::<()>().await;
+                Ok(Value::from("never"))
+            }
+        })
+        .build()
+        .expect("valid schema");
+
+    let mut outer_fut = Box::pin(artemis_core::execute(
+        &outer_schema,
+        ExecutionRequest::new("{ hold }").timeout(Some(Duration::from_millis(80))),
+    ));
+    let waker = std::task::Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    assert!(outer_fut.as_mut().poll(&mut cx).is_pending());
+    let inherited_data = rx.await.expect("captured outer data");
+
+    let inner_schema = SchemaBuilder::new()
+        .add_sdl("type Query { fast: String! hung: String! }")
+        .incremental_delivery(true)
+        .sync_resolver("Query", "fast", |_| Ok(Value::from("first")))
+        .async_resolver("Query", "hung", |_| async {
+            std::future::pending::<()>().await;
+            Ok(Value::from("never"))
+        })
+        .build()
+        .expect("valid schema");
+
+    let mut req = ExecutionRequest::new("{ fast ... @defer { hung } }");
+    req.data = inherited_data;
+    let mut stream = execute_incremental(&inner_schema, req)
+        .await
+        .expect("stream starts");
+    let first = stream.next().await.expect("initial payload");
+    assert!(!first.is_last());
+
+    // Do NOT drop `outer_fut`; let the wall-clock deadline wake `CancelledFuture`.
+    let second = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .expect("wall-clock deadline must wake parked nested stream")
+        .expect("incremental timeout payload");
+    assert!(stream.next().await.is_none());
+    assert!(is_timeout_response(&second));
+    assert!(second.is_last());
+    assert!(second.incremental.is_some());
+    drop(outer_fut);
+}
+
+/// ST-1 with inherited `Cancellation`: deadline expiring during `on_execute_end`
+/// of the last deferred unit of a nested untimed `@defer` preserves
+/// `LastPayload` and runs `on_request_end` without split-brain.
+#[tokio::test]
+async fn inherited_cancellation_deadline_during_last_unit_on_execute_end_preserves_payload() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let events_for_outer = Arc::clone(&events);
+    let nested_payloads: Arc<Mutex<Vec<ExecutionResponse>>> = Arc::new(Mutex::new(Vec::new()));
+    let nested_payloads_ref = Arc::clone(&nested_payloads);
+
+    let outer_schema = SchemaBuilder::new()
+        .add_sdl("type Query { run: String! }")
+        .async_resolver("Query", "run", move |ctx| {
+            let events_ref = Arc::clone(&events_for_outer);
+            let payloads_ref = Arc::clone(&nested_payloads_ref);
+            let data = ctx.data.clone();
+            let deadline = data
+                .get::<Cancellation>()
+                .and_then(Cancellation::deadline)
+                .expect("outer deadline");
+            async move {
+                let inner_schema = SchemaBuilder::new()
+                    .add_sdl("type Query { fast: String! deferred: String! }")
+                    .incremental_delivery(true)
+                    .sync_resolver("Query", "fast", |_| Ok(Value::from("first")))
+                    .async_resolver("Query", "deferred", |_| async {
+                        tokio::task::yield_now().await;
+                        Ok(Value::from("second"))
+                    })
+                    .build()
+                    .expect("valid schema");
+
+                let mut hook = TrackExecAndRequestHooks::new(events_ref, deadline);
+                hook.sleep_on_exec_end_call = Some(2);
+                let mut req = ExecutionRequest::new("{ fast ... @defer { deferred } }")
+                    .instrumentation(Arc::new(hook));
+                req.data = data;
+
+                let mut stream = execute_incremental(&inner_schema, req)
+                    .await
+                    .expect("stream starts");
+                let mut collected = Vec::new();
+                while let Some(payload) = stream.next().await {
+                    collected.push(payload);
+                }
+                *payloads_ref.lock().unwrap() = collected;
+                Ok(Value::from("outer"))
+            }
+        })
+        .build()
+        .expect("valid schema");
+
+    let _ = artemis_core::execute(
+        &outer_schema,
+        ExecutionRequest::new("{ run }").timeout(Some(Duration::from_millis(80))),
+    )
+    .await;
+
+    let payloads = std::mem::take(&mut *nested_payloads.lock().unwrap());
+    assert_eq!(payloads.len(), 2);
+    assert!(!payloads[0].is_last());
+    assert!(
+        !is_timeout_response(&payloads[1]) && payloads[1].is_last(),
+        "committed LastPayload must be preserved: {:?}",
+        payloads[1]
+    );
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "req_start",
+            "exec_start",
+            "exec_end",
+            "exec_start",
+            "exec_end",
+            "req_end",
+        ]
+    );
+}

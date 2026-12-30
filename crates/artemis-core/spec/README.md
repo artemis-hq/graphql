@@ -620,24 +620,35 @@ This directory holds TLA+ specifications for the explicit state machines in
   is discarded). Run them with
   `npx --yes tla@0.0.11 -deadlock -config <cfg> TimerWorker.tla`.
 - [`StreamTimeout.tla`](StreamTimeout.tla) models `IncrementalStream` +
-  `StreamTimeout` + `response_stream` (`src/incremental/lifecycle.rs`,
+  `StreamCancellation` (`Owned(StreamTimeout)`, `Inherited { cancel, waiter }`,
+  and `None`) + `response_stream` (`src/incremental/lifecycle.rs`,
   `src/incremental/publisher.rs`, `src/incremental/mod.rs`) and the
   `CancelSlot` / `CancelHandoff` setup lifecycle (`execute_incremental_timed`
   and `subscribe_timed` in `src/incremental/mod.rs` and
   `src/subscription.rs`). `StreamTransition(p, ev)` mirrors `stream_transition`
-  across all 24 `(StreamPhase, StreamEvent)` pairs. It checks valid
-  transitions (`NoInvalidTransition`), that `on_request_end` never pairs with
-  a timeout error (`NoTimeoutAfterHookEnded`), that `PublisherPhase::Completed`
-  always yields the real final payload with `CancelPhase::Disarmed`
-  (`CompletedMatchesPayloadAndHook`), that timeout responses pair with
+  across all 24 `(StreamPhase, StreamEvent)` pairs, pinned by
+  `incremental::lifecycle::tests::stream_transition_agrees_with_spec_on_every_pair`.
+  It checks valid transitions (`NoInvalidTransition`), that `on_request_end`
+  never pairs with a timeout error (`NoTimeoutAfterHookEnded`), that
+  `PublisherPhase::Completed` always yields the real final payload (disarming
+  owned `CancelGuard` while preserving inherited outer tokens,
+  `CompletedMatchesPayloadAndHook`), that timeout responses pair with
   `on_request_cancelled` and `PublisherPhase::Cancelled`
-  (`TimeoutPairsWithCancelHook`), that panics end `Failed` + `Cancelled`
+  (`TimeoutPairsWithCancelHook`), that reaching `StreamPhase::Done` always
+  leaves `Shared.phase` terminal (`StreamDoneMeansPublisherTerminal`), that
+  `on_request_cancelled` pairs with a timeout, drop, or panic
+  (`CancelHookMatchesTerminalReason`), that inherited streams never disarm or
+  cancel an active outer token on normal completion, drop, or panic
+  (`InheritedNeverDisarmsOuter`, `InheritedNormalOrDropNeverCancelsOuter`),
+  that disarmed or absent tokens never emit spurious timeouts
+  (`NoTimeoutWhenDisarmedOrAbsent`), that panics end `Failed`
   (`PanicEndsFailedAndCancelled`), the accepted ST-2 wire contract
   (`TimeoutWireMatchesPhase`: `request_timeout_response()` before initial
   payload vs `incremental_timeout_response()` with `hasNext: false` and empty
   `completed` mid-stream), and setup cancel-before-drop / handoff ordering
-  (`SetupTeardownSeesCancelled`, `SetupOkNeverCancels`). 83 distinct states
-  (depth 6), all 10 probes reached. Regression tests live in
+  (`SetupTeardownSeesCancelled`, `SetupOkNeverCancels`). 261 distinct states
+  (depth 6), all 18 probes reached. Regression tests live in
+  `incremental::publisher::tests`, `incremental::lifecycle::tests`, and
   `tests/incremental/stream_timeout_states.rs`.
 - [`TimedIncrementalCommit.tla`](TimedIncrementalCommit.tla) models the
   explicit timed incremental execution commit & cancellation lifecycles
@@ -673,13 +684,15 @@ This directory holds TLA+ specifications for the explicit state machines in
 - [`TimedExecute.tla`](TimedExecute.tla) models the explicit single-response
   execution and request/execute hook settlement lifecycle
   (`TimedExecutePhase`, `TimedExecuteEvent`, `TimedExecuteAction`,
-  `timed_execute_transition`, `ExecuteCommit`, `ExecuteOutcome`, and
-  `TimedExecuteTracker` in `src/executor/timed.rs`) across all four
-  single-response entry points for owned timeouts (`TimeoutFuture` +
-  `CancelGuard`, entered through `timed_entry_aborts`, also when
-  `request.data` carries an inherited token that is already cancelled),
-  inherited `Cancellation` (nested calls carrying an outer `Cancellation` in
-  `request.data`, active or already cancelled), and untimed
+  `timed_execute_transition`, `TimedEntryBudget`, `InheritedCancelKind`,
+  `TimedEntryAction`, `timed_entry_decision`, `resolve_timed_entry`,
+  `ExecuteCommit`, `ExecuteOutcome`, and `TimedExecuteTracker` in
+  `src/executor/timed.rs`) across all four single-response entry points for
+  owned timeouts (`TimeoutFuture` + `CancelGuard`, entered through
+  `resolve_timed_entry`, clamping to any earlier active inherited deadline,
+  aborting on already-cancelled inherited tokens, and ignoring disarmed outer
+  tokens), inherited `Cancellation` (nested untimed calls carrying an outer
+  `Cancellation` in `request.data`, active or already cancelled), and untimed
   requests without `Cancellation` (`execute` / `execute_timed` /
   `start_execute_instrumented` / `execute_instrumented` and `execute_document`
   / `execute_document_timed` / `execute_document_inner` /
@@ -693,27 +706,30 @@ This directory holds TLA+ specifications for the explicit state machines in
   `execute_operation_with_phases_outcome` (`src/executor/mod.rs`), and nested
   `NextExecute::run` (`src/instrumentation/`). `TimedExecuteTransition(p, ev)`
   mirrors `timed_execute_transition` across all 35 `(TimedExecutePhase,
-  TimedExecuteEvent)` pairs.
+  TimedExecuteEvent)` pairs and `TimedEntryDecision(b, inh)` mirrors
+  `timed_entry_decision` across all 10 `(TimedEntryBudget,
+  InheritedCancelKind)` pairs, both pinned by `executor::timed::tests`.
   It checks valid transitions (`NoInvalidTransition`), hook closing
   (`HooksClosedWhenDone`), absence of execute/request and nested-execute
   split-brain (`NoSplitBrainHooks`, `NoNestedExecSplitBrain`,
   `NoTimeoutAfterExecEnded`, `NoTimeoutAfterNestedExecEnded`), cancellation
   enforcement at timed entry, pre-start, pre-parse, pre-prepare, pre-execute,
   body commit, and pre-`on_execute_end` (`NoTimedEntryWhenAlreadyCancelled`,
-  `OwnedOverCancelledTimesOut`, `NoReqStartWhenAlreadyCancelled`,
-  `NoParseWhenAlreadyCancelled`, `NoPrepareWhenAlreadyCancelled`,
-  `NoExecStartWhenAlreadyCancelled`, `NoBodyCommitWhenCancelled`,
-  `NoExecEndStartedWhileCancelled`), no `RequestAction::Respond` committed
-  after cancellation (`NoReqRespondWhenCancelled`), consistent parse/prepare/subscription
-  error timeout handling (`NoRequestErrorWhenCancelled`), no spurious timeouts
-  when `Cancellation` is absent (`NoTimeoutWhenCancelAbsent`), exact
+  `OwnedOverCancelledTimesOut`, `OwnedEntryBudgetPolicyExact`,
+  `NoReqStartWhenAlreadyCancelled`, `NoParseWhenAlreadyCancelled`,
+  `NoPrepareWhenAlreadyCancelled`, `NoExecStartWhenAlreadyCancelled`,
+  `NoBodyCommitWhenCancelled`, `NoExecEndStartedWhileCancelled`), no
+  `RequestAction::Respond` committed after cancellation
+  (`NoReqRespondWhenCancelled`), consistent parse/prepare/subscription error
+  timeout handling (`NoRequestErrorWhenCancelled`), no spurious timeouts when
+  `Cancellation` is absent (`NoTimeoutWhenCancelAbsent`), exact
   timeout/non-timeout hook pairing and preservation of active inherited tokens
   on normal completion (`TimeoutPairsWithCancelHooks`,
   `NonTimeoutPairsWithEndHooks`), unwind cancellation on panic during
   `on_execute_end` (`PanicEndsCancelled`), and temporal liveness/monotonicity
   (`EventuallyDone`, `CommittedLeadsToOkOrPanic`, `CommittedNeverReverts`).
-  1,370 distinct states (depth 9), all 24 probes reached. Regression tests live
-  in `tests/hooks/timed_execute_states.rs`.
+  3,014 distinct states (depth 9), all 28 probes reached. Regression tests live
+  in `executor::timed::tests` and `tests/hooks/timed_execute_states.rs`.
 - [`DetachedListWork.tla`](DetachedListWork.tla) models two-stage detached and
   mixed detached + boxed concurrent list / stream-item completion
   (`DetachedWorkShape`, `DetachedDispatchStrategy`,
@@ -1011,11 +1027,13 @@ code or in the model.
   thread runs any new user code (rerun `TimerWorker.tla` and
   `timeout::tests`).
 - `StreamPhase`, `StreamEvent`, `StreamAction`, `stream_transition` in
-  `src/incremental/lifecycle.rs`, `StreamTimeout` or `IncrementalStream` in
-  `src/incremental/publisher.rs`, `execute_incremental_timed` /
-  `response_stream` in `src/incremental/mod.rs`, or `subscribe_timed` in
-  `src/subscription.rs` change (rerun `StreamTimeout.tla`, `Publisher.tla`,
-  and `tests/incremental/stream_timeout_states.rs`).
+  `src/incremental/lifecycle.rs`, `StreamTimeout`, `StreamCancellation`, or
+  `IncrementalStream` in `src/incremental/publisher.rs`,
+  `execute_incremental_timed` / `response_stream` in `src/incremental/mod.rs`,
+  or `subscribe_timed` in `src/subscription.rs` change (rerun
+  `StreamTimeout.tla`, `Publisher.tla`, `incremental::lifecycle::tests`,
+  `incremental::publisher::tests`, and
+  `tests/incremental/stream_timeout_states.rs`).
 - `PublishCommitPhase`, `PublishCommitEvent`, `PublishCommitAction`,
   `publish_commit_transition` in `src/incremental/lifecycle.rs`,
   `run_execute_chain` in `src/instrumentation/runners.rs`, `NextExecute::run`
@@ -1027,9 +1045,11 @@ code or in the model.
   `incremental::lifecycle::tests`, and
   `tests/incremental/stream_timeout_states.rs`).
 - `TimedExecutePhase`, `TimedExecuteEvent`, `TimedExecuteAction`,
-  `timed_execute_transition`, `ExecuteCommit`, `ExecuteOutcome`,
-  `timed_entry_aborts`, or `TimedExecuteTracker` in
-  `src/executor/timed.rs`, `execute` /
+  `timed_execute_transition`, `TimedEntryBudget`, `InheritedCancelKind`,
+  `TimedEntryAction`, `timed_entry_decision`, `resolve_timed_entry`,
+  `ExecuteCommit`, `ExecuteOutcome`, or `TimedExecuteTracker` in
+  `src/executor/timed.rs`, `CancellationSnapshot` / `Cancellation::snapshot` in
+  `src/timeout.rs`, `execute` /
   `execute_timed` / `start_execute_instrumented` / `execute_instrumented` /
   `execute_document_inner` / `start_execute_document_instrumented` /
   `execute_document_instrumented` / `execute_document_parts` /
@@ -1038,8 +1058,8 @@ code or in the model.
   `NextExecute::run` / `run_request_start` in `src/instrumentation/`,
   `execute_incremental_inner` / `execute_incremental_instrumented` in
   `src/incremental/mod.rs`, or `subscribe_inner` / `subscribe_instrumented` in
-  `src/subscription.rs` change (rerun `TimedExecute.tla` and
-  `tests/hooks/timed_execute_states.rs`).
+  `src/subscription.rs` change (rerun `TimedExecute.tla`,
+  `executor::timed::tests`, and `tests/hooks/timed_execute_states.rs`).
 - `DetachedWorkShape`, `DetachedDispatchStrategy`,
   `detached_dispatch_strategy`, `DetachedStagePhase`, `DetachedStageEvent`,
   `DetachedStageAction`, `detached_stage_transition`,
@@ -1272,9 +1292,11 @@ code or in the model.
   streaming handoff after `StreamHandoff` by `StreamTimeout.tla`. It does not
   model request hooks that insert, replace, or remove `Cancellation` in
   `request.data` (later checks use whatever the hook left there; covered by
-  `TE-13`), nor an outer request cancelled after a nested request with its own
-  timeout has started (that nested request runs until its own deadline or until
-  its future is dropped).
+  `TE-13`), nor an early client-disconnect cancellation of an outer request
+  *before* its clamped deadline when a nested timed request was spawned on a
+  separate task (a nested timed request awaited inside the outer resolver is
+  dropped immediately with the outer future, and a spawned one still times out
+  no later than the clamped outer deadline).
 - `DetachedListWork.tla` bounds the list to 2 items (`0, 1`) and abstracts
   per-item Stage 1 / Stage 2 outcomes to `OkSync`, `OkChildWave`, `ErrStage1`,
   and `PreBubbled` (`ObjectResult::Bubbled` / `ResultSlot::Discarded`), relying on

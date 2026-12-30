@@ -9,7 +9,7 @@ use crate::dispatch::BatchDispatcher;
 use crate::executor::{
     ExecuteOutcome, ExecutionRequest, ExecutionResponse, OperationEnv, ParsedDoc,
     PreparedOperation, TimedExecuteTracker, ValueInput, execute_operation_body_outcome,
-    execute_operation_with_phases_outcome, parse_request, prepare_operation, timed_entry_aborts,
+    execute_operation_with_phases_outcome, parse_request, prepare_operation, resolve_timed_entry,
 };
 use crate::incremental::{Analysis, StreamTimeout, response_stream};
 use crate::instrumentation::{
@@ -59,9 +59,9 @@ where
     F: FnOnce(ExecutionRequest, StreamTimeoutHandoff) -> Fut,
     Fut: Future<Output = BoxedStreamResult<'s>>,
 {
-    if timed_entry_aborts(budget, &request.data) {
+    let Some(budget) = resolve_timed_entry(budget, &request.data) else {
         return Err(Box::new(request_timeout_response()));
-    }
+    };
     let timer = request.timer.clone();
     let (cancel_guard, cancellation) = CancelGuard::new(Some(budget.deadline));
     request.data.insert(cancellation);

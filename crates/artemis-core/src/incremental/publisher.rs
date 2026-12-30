@@ -53,7 +53,7 @@ use crate::incremental::wire::PayloadBuilder;
 use crate::map::OrderedMap;
 use crate::resolver::BoxFuture;
 use crate::timeout::{
-    CancelGuard, Cancellation, TimeoutBudget, Timer, incremental_timeout_response,
+    CancelGuard, Cancellation, CancelledFuture, TimeoutBudget, Timer, incremental_timeout_response,
     request_timeout_response, sleep,
 };
 use crate::value::Value;
@@ -1452,12 +1452,126 @@ impl StreamTimeout {
     }
 }
 
+/// Cancellation / timeout control owned by [`IncrementalStream`] across all
+/// payloads of an incremental `@defer` / `@stream` response.
+pub(crate) enum StreamCancellation {
+    /// Owned timeout (`request.timeout` / `request.deadline`): owns the
+    /// [`CancelGuard`], disarming it on normal terminal completion and
+    /// cancelling it on timeout, drop, or panic.
+    Owned(StreamTimeout),
+    /// Inherited [`Cancellation`] from an enclosing request (`request.data`):
+    /// observes expiry/cancellation and lazily arms a [`CancelledFuture`] while
+    /// pending, but never disarms or cancels the outer token on normal
+    /// completion, consumer drop, or panic.
+    Inherited {
+        cancel: Cancellation,
+        waiter: Option<CancelledFuture>,
+    },
+}
+
+impl StreamCancellation {
+    pub(crate) fn inherited(cancel: Cancellation) -> Self {
+        Self::Inherited {
+            cancel,
+            waiter: None,
+        }
+    }
+
+    /// Pre-poll expiry / armed-sleep / inherited-cancellation check.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn is_timed_out_pre_poll(&mut self, cx: &mut Context<'_>) -> bool {
+        match self {
+            Self::Owned(t) => {
+                t.budget.is_expired()
+                    || t.sleep
+                        .as_mut()
+                        .is_some_and(|s| s.as_mut().poll(cx).is_ready())
+            }
+            Self::Inherited { cancel, waiter } => {
+                cancel.is_cancelled()
+                    || waiter
+                        .as_mut()
+                        .is_some_and(|w| Pin::new(w).poll(cx).is_ready())
+            }
+        }
+    }
+
+    /// Check expiry/cancellation and lazily arm the wakeup future (`sleep` for
+    /// owned timeouts, [`CancelledFuture`] for inherited tokens) when
+    /// `publisher` returns `Poll::Pending` with no payload.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn check_or_arm(&mut self, cx: &mut Context<'_>) -> bool {
+        match self {
+            Self::Owned(t) => {
+                if t.budget.is_expired() {
+                    return true;
+                }
+                if t.sleep.is_none() {
+                    let rem = if t.timer.is_some() {
+                        t.budget.remaining().min(t.budget.duration)
+                    } else {
+                        t.budget.remaining()
+                    };
+                    let mut sleep_fut = sleep(t.timer.as_ref(), rem);
+                    if sleep_fut.as_mut().poll(cx).is_ready() {
+                        return true;
+                    }
+                    t.sleep = Some(sleep_fut);
+                }
+                false
+            }
+            Self::Inherited { cancel, waiter } => {
+                if cancel.is_cancelled() {
+                    return true;
+                }
+                if waiter.is_none() {
+                    let mut fut = cancel.cancelled();
+                    if Pin::new(&mut fut).poll(cx).is_ready() {
+                        return true;
+                    }
+                    *waiter = Some(fut);
+                }
+                false
+            }
+        }
+    }
+
+    /// Settle cancellation state on normal terminal completion
+    /// (`StreamAction::DisarmAndYieldFinal`).
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn finish_committed(self) {
+        match self {
+            Self::Owned(mut t) => t.cancel.disarm(),
+            Self::Inherited { cancel, waiter } => {
+                // Never disarm an inherited outer `Cancellation`; only drop
+                // our waiter registration and handle clone.
+                drop(waiter);
+                drop(cancel);
+            }
+        }
+    }
+
+    /// Trigger/latch cancellation before dropping `publisher` on timeout abort.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn abort_timeout(self) {
+        match self {
+            Self::Owned(mut t) => t.cancel.cancel(),
+            Self::Inherited { cancel, waiter } => {
+                // Idempotently latch the expired/cancelled outer token before
+                // `publisher` drops so `Drop` impls observe `is_cancelled()`.
+                cancel.trigger();
+                drop(waiter);
+            }
+        }
+    }
+}
+
 enum IncrementalStreamState<'s> {
     Active {
         phase: StreamPhase,
-        // NOTE: `timeout` is declared BEFORE `publisher` so structural `Drop`
-        // triggers cancellation before `publisher` is dropped.
-        timeout: Option<Box<StreamTimeout>>,
+        // NOTE: `cancellation` is declared BEFORE `publisher` so structural
+        // `Drop` settles/triggers owned cancellation before `publisher` drops.
+        cancellation: Option<Box<StreamCancellation>>,
         publisher: BoxFuture<'s, ()>,
     },
     Done,
@@ -1512,28 +1626,29 @@ impl<'s> IncrementalStream<'s> {
     pub(crate) fn new(
         publisher: BoxFuture<'s, ()>,
         emitter: Emitter,
-        timeout: Option<StreamTimeout>,
+        cancellation: Option<StreamCancellation>,
     ) -> Self {
         Self {
             state: IncrementalStreamState::Active {
                 phase: StreamPhase::BeforeInitial,
-                timeout: timeout.map(Box::new),
+                cancellation: cancellation.map(Box::new),
                 publisher,
             },
             emitter,
         }
     }
 
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn abort_timed_out(
         emitter: &Emitter,
-        timeout: Option<Box<StreamTimeout>>,
+        cancellation: Option<Box<StreamCancellation>>,
         publisher: BoxFuture<'s, ()>,
         action: StreamAction,
     ) -> Poll<Option<ExecutionResponse>> {
-        // Trigger cancellation FIRST so `Drop` impls inside `publisher`
+        // Trigger/latch cancellation FIRST so `Drop` impls inside `publisher`
         // (resolvers, `OwnedRequestHooks::drop`) observe `is_cancelled() == true`.
-        if let Some(mut t) = timeout {
-            t.cancel.cancel();
+        if let Some(c) = cancellation {
+            c.abort_timeout();
         }
         {
             let mut shared = emitter.lock();
@@ -1546,36 +1661,17 @@ impl<'s> IncrementalStream<'s> {
         let resp = match action {
             StreamAction::AbortIncrementalTimeout => incremental_timeout_response(),
             StreamAction::AbortRequestTimeout => request_timeout_response(),
-            other => unreachable!("non-abort action passed to abort_timed_out: {other:?}"),
+            StreamAction::YieldPayload
+            | StreamAction::ArmSleepAndPend
+            | StreamAction::DisarmAndYieldFinal
+            | StreamAction::RecordPanicAndDrop
+            | StreamAction::CancelOnDrop
+            | StreamAction::ReturnNone
+            | StreamAction::Noop => {
+                unreachable!("non-abort action passed to abort_timed_out: {action:?}")
+            }
         };
         Poll::Ready(Some(resp))
-    }
-
-    /// Check budget expiry and lazily arm `timeout.sleep` when `publisher`
-    /// returns `Poll::Pending` with no payload. Returns `true` if timed out.
-    fn check_or_arm_timeout(
-        timeout: &mut Option<Box<StreamTimeout>>,
-        cx: &mut Context<'_>,
-    ) -> bool {
-        let Some(t) = timeout.as_mut() else {
-            return false;
-        };
-        if t.budget.is_expired() {
-            return true;
-        }
-        if t.sleep.is_none() {
-            let rem = if t.timer.is_some() {
-                t.budget.remaining().min(t.budget.duration)
-            } else {
-                t.budget.remaining()
-            };
-            let mut sleep_fut = sleep(t.timer.as_ref(), rem);
-            if sleep_fut.as_mut().poll(cx).is_ready() {
-                return true;
-            }
-            t.sleep = Some(sleep_fut);
-        }
-        false
     }
 }
 
@@ -1597,29 +1693,29 @@ impl Stream for IncrementalStream<'_> {
             }
             IncrementalStreamState::Active {
                 phase,
-                timeout: raw_timeout,
+                cancellation: raw_cancellation,
                 publisher: raw_publisher,
             } => {
-                // Reverse local drop order on unwind: `timeout` drops FIRST
-                // (triggering cancellation), `panic_guard` transitions
-                // `shared.phase` to `Failed` SECOND, and `publisher` drops LAST.
+                // Reverse local drop order on unwind: `cancellation` drops FIRST
+                // (triggering owned cancellation, or releasing an inherited
+                // waiter without cancelling the outer token), `panic_guard`
+                // transitions `shared.phase` to `Failed` SECOND, and `publisher`
+                // drops LAST.
                 let mut publisher = raw_publisher;
                 let mut panic_guard = StreamPanicGuard::Armed {
                     emitter: &this.emitter,
                     phase,
                 };
-                let mut timeout = raw_timeout;
+                let mut cancellation = raw_cancellation;
 
-                if timeout.as_mut().is_some_and(|t| {
-                    t.budget.is_expired()
-                        || t.sleep
-                            .as_mut()
-                            .is_some_and(|s| s.as_mut().poll(cx).is_ready())
-                }) {
+                if cancellation
+                    .as_mut()
+                    .is_some_and(|c| c.is_timed_out_pre_poll(cx))
+                {
                     panic_guard.disarm();
                     let (next, action) = stream_transition(phase, StreamEvent::PreTimeout);
                     debug_assert_eq!(next, StreamPhase::Done);
-                    return Self::abort_timed_out(&this.emitter, timeout, publisher, action);
+                    return Self::abort_timed_out(&this.emitter, cancellation, publisher, action);
                 }
 
                 match publisher.as_mut().poll(cx) {
@@ -1628,27 +1724,28 @@ impl Stream for IncrementalStream<'_> {
                         let final_payload = this.emitter.lock().payload.take();
                         if let Some(payload) = final_payload {
                             // `owned_hooks.finish(outcome, None)` and `out.finish_with`
-                            // already completed: disarm cancellation and yield
-                            // the real final payload even if wall-clock passed
-                            // `budget.deadline` during `on_request_end` (ST-1).
+                            // already completed: settle cancellation (disarm owned,
+                            // preserve inherited) and yield the real final payload
+                            // even if wall-clock passed the deadline during
+                            // `on_request_end` (ST-1).
                             let (next, action) =
                                 stream_transition(phase, StreamEvent::PublisherFinishedWithPayload);
                             debug_assert_eq!(
                                 (next, action),
                                 (StreamPhase::Done, StreamAction::DisarmAndYieldFinal)
                             );
-                            if let Some(mut t) = timeout {
-                                t.cancel.disarm();
+                            if let Some(c) = cancellation {
+                                c.finish_committed();
                             }
                             drop(publisher);
                             Poll::Ready(Some(payload))
-                        } else if timeout.is_some() {
-                            // Cooperative cancellation aborted in
-                            // `response_stream` before `on_request_end`.
+                        } else if cancellation.is_some() {
+                            // Cooperative cancellation (owned or inherited) aborted
+                            // in `response_stream` before `on_request_end`.
                             let (next, action) =
                                 stream_transition(phase, StreamEvent::PublisherFinishedCancelled);
                             debug_assert_eq!(next, StreamPhase::Done);
-                            Self::abort_timed_out(&this.emitter, timeout, publisher, action)
+                            Self::abort_timed_out(&this.emitter, cancellation, publisher, action)
                         } else {
                             drop(publisher);
                             Poll::Ready(None)
@@ -1656,10 +1753,10 @@ impl Stream for IncrementalStream<'_> {
                     }
                     Poll::Pending => {
                         let payload = this.emitter.lock().payload.take();
-                        // Arming polls the timer, which can panic (the
-                        // built-in one does if its thread cannot start).
-                        let timed_out =
-                            payload.is_none() && Self::check_or_arm_timeout(&mut timeout, cx);
+                        // Arming polls the timer / `CancelledFuture`, which can
+                        // panic (the built-in timer does if its thread cannot start).
+                        let timed_out = payload.is_none()
+                            && cancellation.as_mut().is_some_and(|c| c.check_or_arm(cx));
                         panic_guard.disarm();
                         if let Some(payload) = payload {
                             let (next, action) =
@@ -1670,7 +1767,7 @@ impl Stream for IncrementalStream<'_> {
                             );
                             this.state = IncrementalStreamState::Active {
                                 phase: next,
-                                timeout,
+                                cancellation,
                                 publisher,
                             };
                             Poll::Ready(Some(payload))
@@ -1678,14 +1775,14 @@ impl Stream for IncrementalStream<'_> {
                             let (next, action) =
                                 stream_transition(phase, StreamEvent::PublisherPendingTimeout);
                             debug_assert_eq!(next, StreamPhase::Done);
-                            Self::abort_timed_out(&this.emitter, timeout, publisher, action)
+                            Self::abort_timed_out(&this.emitter, cancellation, publisher, action)
                         } else {
                             let (next, action) =
                                 stream_transition(phase, StreamEvent::PublisherPendingNoPayload);
                             debug_assert_eq!(action, StreamAction::ArmSleepAndPend);
                             this.state = IncrementalStreamState::Active {
                                 phase: next,
-                                timeout,
+                                cancellation,
                                 publisher,
                             };
                             Poll::Pending
@@ -1707,14 +1804,15 @@ impl Drop for IncrementalStream<'_> {
             }
             IncrementalStreamState::Active {
                 phase,
-                timeout,
+                cancellation,
                 publisher,
             } => {
                 let (_, action) = stream_transition(phase, StreamEvent::Drop);
                 debug_assert_eq!(action, StreamAction::CancelOnDrop);
-                // Trigger cooperative cancellation before dropping the publisher so
-                // any spawned tasks or Drop impls immediately observe cancellation.
-                drop(timeout);
+                // Settle cancellation before dropping the publisher: owned
+                // timeouts trigger cancellation immediately; inherited tokens
+                // drop their waiter without cancelling the outer request.
+                drop(cancellation);
                 // Record the terminal transition before dropping `publisher` so
                 // `shared.phase` is updated even if an `on_request_cancelled` hook
                 // panics, and no mutex guard is held across user hooks.
@@ -1768,7 +1866,7 @@ mod tests {
         let mut stream = IncrementalStream::new(
             Box::pin(std::future::pending()),
             emitter.clone(),
-            Some(timeout),
+            Some(StreamCancellation::Owned(timeout)),
         );
         let mut cx = Context::from_waker(Waker::noop());
         let caught = catch_unwind(AssertUnwindSafe(|| {
@@ -1778,5 +1876,113 @@ mod tests {
         assert_eq!(emitter.lock().phase, PublisherPhase::Failed);
         assert!(cancellation.is_cancelled());
         assert!(Pin::new(&mut stream).poll_next(&mut cx).is_ready());
+    }
+
+    #[test]
+    fn inherited_cancellation_mid_stream_abort_transitions_shared_phase_to_cancelled() {
+        let (mut outer_guard, outer_cancel) = CancelGuard::new(None);
+        let emitter = Emitter::new();
+        let out = emitter.clone();
+        let publisher = Box::pin(async move {
+            out.emit_with(
+                PublisherEvent::InitialWithPending,
+                ExecutionResponse::new(Some(Value::Null), Vec::new()),
+            )
+            .await;
+            // Cooperative abort returns without calling `finish_with`.
+        });
+        let mut stream = IncrementalStream::new(
+            publisher,
+            emitter.clone(),
+            Some(StreamCancellation::inherited(outer_cancel.clone())),
+        );
+        let mut cx = Context::from_waker(Waker::noop());
+
+        // Poll 1: initial hasNext:true payload.
+        assert!(matches!(
+            Pin::new(&mut stream).poll_next(&mut cx),
+            Poll::Ready(Some(_))
+        ));
+        assert_eq!(emitter.lock().phase, PublisherPhase::Outstanding);
+
+        // Poll 2: publisher finishes without final payload (cooperative abort).
+        let Poll::Ready(Some(timeout_resp)) = Pin::new(&mut stream).poll_next(&mut cx) else {
+            panic!("expected incremental timeout payload");
+        };
+        assert!(crate::timeout::is_timeout_response(&timeout_resp));
+        assert!(timeout_resp.incremental.is_some());
+        assert!(timeout_resp.is_last());
+        assert_eq!(emitter.lock().phase, PublisherPhase::Cancelled);
+        assert!(matches!(
+            Pin::new(&mut stream).poll_next(&mut cx),
+            Poll::Ready(None)
+        ));
+        outer_guard.disarm();
+        assert!(outer_cancel.is_cancelled());
+    }
+
+    #[test]
+    fn inherited_cancellation_pre_initial_abort_transitions_shared_phase_to_cancelled() {
+        let (_outer_guard, outer_cancel) = CancelGuard::new(None);
+        let emitter = Emitter::new();
+        // Publisher aborts cooperatively before emitting any payload.
+        let mut stream = IncrementalStream::new(
+            Box::pin(async {}),
+            emitter.clone(),
+            Some(StreamCancellation::inherited(outer_cancel)),
+        );
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let Poll::Ready(Some(timeout_resp)) = Pin::new(&mut stream).poll_next(&mut cx) else {
+            panic!("expected request timeout payload");
+        };
+        assert!(crate::timeout::is_timeout_response(&timeout_resp));
+        assert!(timeout_resp.incremental.is_none());
+        assert_eq!(emitter.lock().phase, PublisherPhase::Cancelled);
+        assert!(matches!(
+            Pin::new(&mut stream).poll_next(&mut cx),
+            Poll::Ready(None)
+        ));
+    }
+
+    #[test]
+    fn inherited_cancellation_drop_and_finish_preserve_outer_token() {
+        // 1. Normal completion leaves outer Cancellation Active (never disarmed).
+        let (outer_guard, outer_cancel) = CancelGuard::new(None);
+        let emitter = Emitter::new();
+        let out = emitter.clone();
+        let publisher = Box::pin(async move {
+            out.finish_with(FinalPayload::InitialComplete(ExecutionResponse::new(
+                Some(Value::Null),
+                Vec::new(),
+            )));
+        });
+        let mut stream = IncrementalStream::new(
+            publisher,
+            emitter.clone(),
+            Some(StreamCancellation::inherited(outer_cancel.clone())),
+        );
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut stream).poll_next(&mut cx),
+            Poll::Ready(Some(_))
+        ));
+        assert_eq!(emitter.lock().phase, PublisherPhase::Completed);
+        assert!(!outer_cancel.is_cancelled());
+
+        // 2. Early drop cancels publisher phase without cancelling outer token.
+        let emitter2 = Emitter::new();
+        let stream2 = IncrementalStream::new(
+            Box::pin(std::future::pending()),
+            emitter2.clone(),
+            Some(StreamCancellation::inherited(outer_cancel.clone())),
+        );
+        drop(stream2);
+        assert_eq!(emitter2.lock().phase, PublisherPhase::Cancelled);
+        assert!(!outer_cancel.is_cancelled());
+
+        // 3. Dropping outer_guard still cancels outer_cancel (proving it was not disarmed).
+        drop(outer_guard);
+        assert!(outer_cancel.is_cancelled());
     }
 }
