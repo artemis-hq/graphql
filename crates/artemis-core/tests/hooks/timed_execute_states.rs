@@ -10,10 +10,10 @@ use artemis_core::{
     GraphQLError, Instrumentation, InstrumentationPhases, NextExecute, NextParse, NextValidate,
     ParseContext, ParseResult, RequestAction, RequestContext, RequestEndContext, SchemaBuilder,
     ValidateContext, ValidateResult, Value, execute, execute_document, execute_incremental,
-    is_timeout_response, subscribe,
+    is_timeout_response,
 };
 
-use crate::common::{poll_once, sleep_past_deadline};
+use crate::common::{ALL_FOUR_ENTRIES, poll_once, run_single_entry, sleep_past_deadline};
 
 struct SlowExecuteEndHook {
     deadline: Instant,
@@ -65,35 +65,6 @@ impl Instrumentation for SlowExecuteEndHook {
     }
 }
 
-async fn run_single_entry(
-    entry: &str,
-    schema: &artemis_core::Schema,
-    doc: &artemis_parser::Document,
-    req: ExecutionRequest,
-) -> ExecutionResponse {
-    match entry {
-        "execute" => execute(schema, req).await,
-        "execute_document" => execute_document(schema, doc, &req).await,
-        "execute_incremental" => match execute_incremental(schema, req).await {
-            Ok(mut stream) => {
-                let resp = stream.next().await.expect("single payload");
-                assert!(stream.next().await.is_none());
-                resp
-            }
-            Err(resp) => resp,
-        },
-        "subscribe" => match subscribe(schema, req).await {
-            Ok(mut stream) => {
-                let resp = stream.next().await.expect("single payload");
-                assert!(stream.next().await.is_none());
-                resp
-            }
-            Err(resp) => resp,
-        },
-        other => unreachable!("unknown entry {other}"),
-    }
-}
-
 /// TE-1: Deadline expiring DURING `on_execute_end` must NOT split-brain
 /// (`exec_end` + `req_cancel` + timeout response) on any of the 4 timed
 /// single-response entry points, for both direct body execution and
@@ -109,12 +80,7 @@ async fn te1_deadline_expiring_during_on_execute_end_preserves_response_on_all_f
     let doc = artemis_parser::parse("{ ok }").into_result().unwrap();
 
     for wrap_future in [false, true] {
-        for entry in [
-            "execute",
-            "execute_document",
-            "execute_incremental",
-            "subscribe",
-        ] {
+        for entry in ALL_FOUR_ENTRIES {
             let events = Arc::new(Mutex::new(Vec::new()));
             let deadline = Instant::now() + Duration::from_millis(60);
             let hook: Arc<dyn Instrumentation> = Arc::new(SlowExecuteEndHook {

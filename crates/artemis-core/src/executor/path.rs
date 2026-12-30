@@ -955,7 +955,6 @@ pub(crate) struct ExecCtx<'a> {
     pub(crate) request_states: &'a RequestStates,
     pub(crate) field_mask: u64,
     pub(crate) field_cb_mask: u64,
-    pub(crate) has_field_hooks: bool,
     pub(crate) has_field_callbacks: bool,
     pub(crate) has_field_wrappers: bool,
     pub(crate) execution_id: ExecutionId,
@@ -966,9 +965,40 @@ pub(crate) struct ExecCtx<'a> {
 
 impl ExecCtx<'_> {
     #[inline]
+    pub(crate) const fn has_field_hooks(&self) -> bool {
+        self.has_field_callbacks || self.has_field_wrappers
+    }
+
+    #[inline]
     pub(crate) fn is_cancelled(&self) -> bool {
         self.cancellation.is_some_and(Cancellation::is_cancelled)
     }
+}
+
+/// Visit every active `FIELD`-phase instrumentation index and reference,
+/// using the precomputed `u64` bitmask when `instrumentations.len() <= 64`
+/// and scanning `states` otherwise. Stops early when `f` returns `true`.
+#[inline]
+fn any_active_field_hook(
+    instrumentations: &[Arc<dyn Instrumentation>],
+    states: &RequestStates,
+    field_mask: u64,
+    mut f: impl FnMut(usize, &Arc<dyn Instrumentation>) -> bool,
+) -> bool {
+    if instrumentations.len() <= 64 {
+        let mut bits = field_mask;
+        while bits != 0 {
+            let i = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if f(i, &instrumentations[i]) {
+                return true;
+            }
+        }
+        return false;
+    }
+    instrumentations.iter().enumerate().any(|(i, inst)| {
+        states.is_active(i) && inst.phases().contains(InstrumentationPhases::FIELD) && f(i, inst)
+    })
 }
 
 /// Return `true` if any active instrumentation implements `on_field_start` /
@@ -982,10 +1012,8 @@ pub(crate) fn has_any_field_callbacks(
     if instrumentations.len() <= 64 {
         return field_cb_mask != 0;
     }
-    instrumentations.iter().enumerate().any(|(i, inst)| {
-        states.is_active(i)
-            && inst.phases().contains(InstrumentationPhases::FIELD)
-            && inst.has_field_callbacks()
+    any_active_field_hook(instrumentations, states, 0, |_, inst| {
+        inst.has_field_callbacks()
     })
 }
 
@@ -996,21 +1024,8 @@ pub(crate) fn has_any_field_wrapper(
     states: &RequestStates,
     field_mask: u64,
 ) -> bool {
-    if instrumentations.len() <= 64 {
-        let mut bits = field_mask;
-        while bits != 0 {
-            let i = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            if instrumentations[i].field_wrapper().is_some() {
-                return true;
-            }
-        }
-        return false;
-    }
-    instrumentations.iter().enumerate().any(|(i, inst)| {
-        states.is_active(i)
-            && inst.phases().contains(InstrumentationPhases::FIELD)
-            && inst.field_wrapper().is_some()
+    any_active_field_hook(instrumentations, states, field_mask, |_, inst| {
+        inst.field_wrapper().is_some()
     })
 }
 
@@ -1038,25 +1053,12 @@ pub(super) fn any_collected_field_wrapped(
             })
         }) && w.wraps_parent(parent_value)
     };
-    if ctx.instrumentations.len() <= 64 {
-        let mut bits = ctx.field_mask;
-        while bits != 0 {
-            let i = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            if ctx.instrumentations[i]
-                .field_wrapper()
-                .is_some_and(matches_wrapper)
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-    ctx.instrumentations.iter().enumerate().any(|(i, inst)| {
-        ctx.request_states.is_active(i)
-            && inst.phases().contains(InstrumentationPhases::FIELD)
-            && inst.field_wrapper().is_some_and(matches_wrapper)
-    })
+    any_active_field_hook(
+        ctx.instrumentations,
+        ctx.request_states,
+        ctx.field_mask,
+        |_, inst| inst.field_wrapper().is_some_and(matches_wrapper),
+    )
 }
 
 /// Return `true` if any active [`crate::FieldWrapper`] opts into wrapping at
@@ -1087,49 +1089,42 @@ pub(super) fn any_collected_field_wrapped_for_list(
     };
     if ctx.instrumentations.len() <= 64 {
         let mut matching_mask = 0u64;
-        let mut bits = ctx.field_mask;
-        while bits != 0 {
-            let i = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            if ctx.instrumentations[i]
-                .field_wrapper()
-                .is_some_and(wrapper_matches_any_field)
-            {
-                matching_mask |= 1u64 << i;
-            }
-        }
+        any_active_field_hook(
+            ctx.instrumentations,
+            ctx.request_states,
+            ctx.field_mask,
+            |i, inst| {
+                if inst.field_wrapper().is_some_and(wrapper_matches_any_field) {
+                    matching_mask |= 1u64 << i;
+                }
+                false
+            },
+        );
         if matching_mask == 0 {
             return false;
         }
         return items.iter().any(|item| {
-            if item.is_null() {
-                return false;
-            }
-            let mut b = matching_mask;
-            while b != 0 {
-                let i = b.trailing_zeros() as usize;
-                b &= b - 1;
-                if ctx.instrumentations[i]
-                    .field_wrapper()
-                    .is_some_and(|w| w.wraps_parent(item))
-                {
-                    return true;
-                }
-            }
-            false
+            !item.is_null()
+                && any_active_field_hook(
+                    ctx.instrumentations,
+                    ctx.request_states,
+                    matching_mask,
+                    |_, inst| inst.field_wrapper().is_some_and(|w| w.wraps_parent(item)),
+                )
         });
     }
-    let matching_indices: Vec<usize> = ctx
-        .instrumentations
-        .iter()
-        .enumerate()
-        .filter_map(|(i, inst)| {
-            (ctx.request_states.is_active(i)
-                && inst.phases().contains(InstrumentationPhases::FIELD)
-                && inst.field_wrapper().is_some_and(wrapper_matches_any_field))
-            .then_some(i)
-        })
-        .collect();
+    let mut matching_indices = Vec::new();
+    any_active_field_hook(
+        ctx.instrumentations,
+        ctx.request_states,
+        ctx.field_mask,
+        |i, inst| {
+            if inst.field_wrapper().is_some_and(wrapper_matches_any_field) {
+                matching_indices.push(i);
+            }
+            false
+        },
+    );
     if matching_indices.is_empty() {
         return false;
     }
@@ -1157,27 +1152,11 @@ pub(crate) fn any_wrapper_wraps_field(
     depth: usize,
     parent_value: &Value,
 ) -> bool {
-    if instrumentations.len() <= 64 {
-        let mut bits = field_mask;
-        while bits != 0 {
-            let i = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            if instrumentations[i].field_wrapper().is_some_and(|w| {
-                w.wraps_field(parent_type, field_def, has_custom_resolver, depth)
-                    && w.wraps_parent(parent_value)
-            }) {
-                return true;
-            }
-        }
-        return false;
-    }
-    instrumentations.iter().enumerate().any(|(i, inst)| {
-        states.is_active(i)
-            && inst.phases().contains(InstrumentationPhases::FIELD)
-            && inst.field_wrapper().is_some_and(|w| {
-                w.wraps_field(parent_type, field_def, has_custom_resolver, depth)
-                    && w.wraps_parent(parent_value)
-            })
+    any_active_field_hook(instrumentations, states, field_mask, |_, inst| {
+        inst.field_wrapper().is_some_and(|w| {
+            w.wraps_field(parent_type, field_def, has_custom_resolver, depth)
+                && w.wraps_parent(parent_value)
+        })
     })
 }
 

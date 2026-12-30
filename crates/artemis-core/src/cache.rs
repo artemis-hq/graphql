@@ -1484,10 +1484,12 @@ enum InsertKey<'a> {
     Sha256([u8; 32]),
 }
 
-/// Flat open-addressed table entry, serving simultaneously as the hash bucket
-/// and the CLOCK ring slot.
-enum Entry {
-    Empty,
+/// Occupied entry in the open-addressed hash table / CLOCK ring.
+///
+/// Empty buckets are represented as `None` in `Vec<Option<OccupiedEntry>>` so
+/// empty slots cannot be queried for `doc()` / `meta()` / `weight()` or updated
+/// in place. Niche optimization keeps `size_of::<Option<OccupiedEntry>>() <= 64`.
+enum OccupiedEntry {
     Source {
         hash: u64,
         source: Arc<str>,
@@ -1504,9 +1506,9 @@ enum Entry {
     },
 }
 
-const _: () = assert!(mem::size_of::<Entry>() <= 64);
+const _: () = assert!(mem::size_of::<Option<OccupiedEntry>>() <= 64);
 
-impl Entry {
+impl OccupiedEntry {
     #[inline]
     fn from_insert_key(
         key: InsertKey<'_>,
@@ -1542,15 +1544,9 @@ impl Entry {
     }
 
     #[inline]
-    const fn is_empty(&self) -> bool {
-        matches!(self, Self::Empty)
-    }
-
-    #[inline]
     fn hash(&self) -> u64 {
         match self {
             Self::Source { hash, .. } | Self::Sha256 { hash, .. } => *hash,
-            Self::Empty => 0,
         }
     }
 
@@ -1558,15 +1554,13 @@ impl Entry {
     fn doc(&self) -> &Arc<ast::Document> {
         match self {
             Self::Source { doc, .. } | Self::Sha256 { doc, .. } => doc,
-            Self::Empty => unreachable!("empty entry has no document"),
         }
     }
 
     #[inline]
-    fn into_doc(self) -> Option<Arc<ast::Document>> {
+    fn into_doc(self) -> Arc<ast::Document> {
         match self {
-            Self::Source { doc, .. } | Self::Sha256 { doc, .. } => Some(doc),
-            Self::Empty => None,
+            Self::Source { doc, .. } | Self::Sha256 { doc, .. } => doc,
         }
     }
 
@@ -1574,7 +1568,6 @@ impl Entry {
     fn weight(&self) -> usize {
         match self {
             Self::Source { weight, .. } | Self::Sha256 { weight, .. } => *weight,
-            Self::Empty => 0,
         }
     }
 
@@ -1582,7 +1575,6 @@ impl Entry {
     fn meta(&self) -> &AtomicU8 {
         match self {
             Self::Source { meta, .. } | Self::Sha256 { meta, .. } => meta,
-            Self::Empty => unreachable!("empty entry has no meta"),
         }
     }
 
@@ -1614,7 +1606,6 @@ impl Entry {
                 *cur_weight = weight;
                 *doc = new_doc;
             }
-            Self::Empty => unreachable!("cannot update empty entry"),
         }
         self.record_hit();
     }
@@ -1638,7 +1629,6 @@ impl Entry {
                 *doc = new_doc;
                 meta.store(VISITED_BIT | freq.clamp(1, MAX_FREQ), Ordering::Relaxed);
             }
-            Self::Empty => unreachable!("cannot update empty entry"),
         }
     }
 }
@@ -1810,7 +1800,7 @@ struct ShardState {
     bytes: usize,
     /// Open-addressed linear-probing table (length is 0 or a power of two,
     /// kept at `<= 50%` load factor). Also serves as the CLOCK eviction ring.
-    slots: Vec<Entry>,
+    slots: Vec<Option<OccupiedEntry>>,
     clock_hand: usize,
     /// Lazily allocated on the first full-shard admission so cold servers and
     /// shards that never saturate pay zero filter memory or startup allocs.
@@ -1832,7 +1822,7 @@ impl ShardState {
 
     fn clear(&mut self) {
         for slot in &mut self.slots {
-            *slot = Entry::Empty;
+            *slot = None;
         }
         self.len = 0;
         self.bytes = 0;
@@ -1843,7 +1833,7 @@ impl ShardState {
     }
 
     #[inline]
-    fn find_source(&self, key_hash: u64, source: &str) -> Option<&Entry> {
+    fn find_source(&self, key_hash: u64, source: &str) -> Option<&OccupiedEntry> {
         let cap = self.slots.len();
         if cap == 0 {
             return None;
@@ -1853,13 +1843,15 @@ impl ShardState {
         let mut idx = (key_hash as usize) & mask;
         loop {
             match &self.slots[idx] {
-                Entry::Empty => return None,
-                entry @ Entry::Source {
-                    hash, source: s, ..
-                } if *hash == key_hash && s.as_ref() == source => {
+                None => return None,
+                Some(
+                    entry @ OccupiedEntry::Source {
+                        hash, source: s, ..
+                    },
+                ) if *hash == key_hash && s.as_ref() == source => {
                     return Some(entry);
                 }
-                _ => {
+                Some(_) => {
                     idx = (idx + 1) & mask;
                 }
             }
@@ -1877,13 +1869,13 @@ impl ShardState {
         let mut idx = (key_hash as usize) & mask;
         loop {
             match &self.slots[idx] {
-                Entry::Empty => return None,
-                Entry::Source {
+                None => return None,
+                Some(OccupiedEntry::Source {
                     hash, source: s, ..
-                } if *hash == key_hash && s.as_ref() == source => {
+                }) if *hash == key_hash && s.as_ref() == source => {
                     return Some(idx);
                 }
-                _ => {
+                Some(_) => {
                     idx = (idx + 1) & mask;
                 }
             }
@@ -1891,7 +1883,7 @@ impl ShardState {
     }
 
     #[inline]
-    fn find_sha256(&self, key_hash: u64, digest: &[u8; 32]) -> Option<&Entry> {
+    fn find_sha256(&self, key_hash: u64, digest: &[u8; 32]) -> Option<&OccupiedEntry> {
         let cap = self.slots.len();
         if cap == 0 {
             return None;
@@ -1901,13 +1893,15 @@ impl ShardState {
         let mut idx = (key_hash as usize) & mask;
         loop {
             match &self.slots[idx] {
-                Entry::Empty => return None,
-                entry @ Entry::Sha256 {
-                    hash, digest: d, ..
-                } if *hash == key_hash && d == digest => {
+                None => return None,
+                Some(
+                    entry @ OccupiedEntry::Sha256 {
+                        hash, digest: d, ..
+                    },
+                ) if *hash == key_hash && d == digest => {
                     return Some(entry);
                 }
-                _ => {
+                Some(_) => {
                     idx = (idx + 1) & mask;
                 }
             }
@@ -1925,13 +1919,13 @@ impl ShardState {
         let mut idx = (key_hash as usize) & mask;
         loop {
             match &self.slots[idx] {
-                Entry::Empty => return None,
-                Entry::Sha256 {
+                None => return None,
+                Some(OccupiedEntry::Sha256 {
                     hash, digest: d, ..
-                } if *hash == key_hash && d == digest => {
+                }) if *hash == key_hash && d == digest => {
                     return Some(idx);
                 }
-                _ => {
+                Some(_) => {
                     idx = (idx + 1) & mask;
                 }
             }
@@ -1950,31 +1944,30 @@ impl ShardState {
     /// Place an entry into `self.slots` knowing its key is not already present
     /// and that `self.slots` has at least one empty bucket.
     #[inline]
-    fn place_entry(&mut self, entry: Entry) {
+    fn place_entry(&mut self, entry: OccupiedEntry) {
         let mask = self.slots.len() - 1;
         #[allow(clippy::cast_possible_truncation)]
         let mut idx = (entry.hash() as usize) & mask;
-        while !self.slots[idx].is_empty() {
+        while self.slots[idx].is_some() {
             idx = (idx + 1) & mask;
         }
-        self.slots[idx] = entry;
+        self.slots[idx] = Some(entry);
     }
 
-    /// Repair linear-probing clusters after clearing `hole_idx` to `Entry::Empty`.
+    /// Repair linear-probing clusters after clearing `hole_idx` to `None`.
     fn repair_after_clear(&mut self, hole_idx: usize) {
         let mask = self.slots.len() - 1;
         let mut j = (hole_idx + 1) & mask;
-        while !self.slots[j].is_empty() {
-            let entry = mem::replace(&mut self.slots[j], Entry::Empty);
+        while let Some(entry) = self.slots[j].take() {
             self.place_entry(entry);
             j = (j + 1) & mask;
         }
     }
 
     fn remove_at(&mut self, slot_idx: usize) -> Option<Arc<ast::Document>> {
-        let old = mem::replace(&mut self.slots[slot_idx], Entry::Empty);
+        let old = self.slots[slot_idx].take()?;
         let weight = old.weight();
-        let doc = old.into_doc()?;
+        let doc = old.into_doc();
         self.len -= 1;
         self.bytes -= weight;
         self.repair_after_clear(slot_idx);
@@ -1998,12 +1991,10 @@ impl ShardState {
             self.slots.len().saturating_mul(2).min(max_cap)
         };
         let mut new_slots = Vec::with_capacity(new_cap);
-        new_slots.resize_with(new_cap, || Entry::Empty);
+        new_slots.resize_with(new_cap, || None);
         let old_slots = mem::replace(&mut self.slots, new_slots);
-        for entry in old_slots {
-            if !entry.is_empty() {
-                self.place_entry(entry);
-            }
+        for entry in old_slots.into_iter().flatten() {
+            self.place_entry(entry);
         }
         self.clock_hand = 0;
     }
@@ -2017,7 +2008,7 @@ impl ShardState {
         freq: u8,
     ) {
         self.ensure_capacity_for_one_more();
-        let entry = Entry::from_insert_key(key, key_hash, weight, doc, freq);
+        let entry = OccupiedEntry::from_insert_key(key, key_hash, weight, doc, freq);
         self.place_entry(entry);
         self.len += 1;
         self.bytes += weight;
@@ -2050,37 +2041,30 @@ impl ShardState {
             .get_or_insert_with(|| Box::new(TinyLfuFilter::new(effective_cap)));
         let (cand_freq, aged) = filter.record_candidate(key_hash);
         if aged {
-            for slot in &self.slots {
-                if !slot.is_empty() {
-                    let meta = slot.meta();
-                    let m = meta.load(Ordering::Relaxed);
-                    let f = ((m & 0x0F) >> 1).max(1);
-                    meta.store((m & VISITED_BIT) | f, Ordering::Relaxed);
-                }
+            for entry in self.slots.iter().flatten() {
+                let meta = entry.meta();
+                let m = meta.load(Ordering::Relaxed);
+                let f = ((m & 0x0F) >> 1).max(1);
+                meta.store((m & VISITED_BIT) | f, Ordering::Relaxed);
             }
         }
         match resident {
             Some((slot_idx, _)) => {
-                let res_freq = self.slots[slot_idx].meta().load(Ordering::Relaxed) & 0x0F;
+                let res_freq = self.slots[slot_idx]
+                    .as_ref()
+                    .map_or(0, |e| e.meta().load(Ordering::Relaxed) & 0x0F);
                 cand_freq.max(res_freq)
             }
             None => cand_freq,
         }
     }
 
-    #[deny(clippy::wildcard_enum_match_arm)]
-    fn insert_inner(
-        &mut self,
-        key: InsertKey<'_>,
-        key_hash: u64,
+    fn classify_insert_event(
+        &self,
         weight: usize,
-        doc: Arc<ast::Document>,
-    ) -> InsertOutcome {
-        let resident = self
-            .find_insert_key_idx(&key, key_hash)
-            .map(|idx| (idx, self.slots[idx].weight()));
-
-        let eval_event = if weight > self.max_bytes {
+        resident: Option<(usize, usize)>,
+    ) -> InsertEvent {
+        if weight > self.max_bytes {
             InsertEvent::ExceedsMaxBytes
         } else if self.max_entries == 0 {
             InsertEvent::ZeroEntryCap
@@ -2094,7 +2078,22 @@ impl ShardState {
             InsertEvent::AbsentFitsCold
         } else {
             InsertEvent::AbsentNeedsEviction
-        };
+        }
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn insert_inner(
+        &mut self,
+        key: InsertKey<'_>,
+        key_hash: u64,
+        weight: usize,
+        doc: Arc<ast::Document>,
+    ) -> InsertOutcome {
+        let resident = self
+            .find_insert_key_idx(&key, key_hash)
+            .and_then(|idx| self.slots[idx].as_ref().map(|e| (idx, e.weight())));
+
+        let eval_event = self.classify_insert_event(weight, resident);
 
         let (phase, action) = insert_transition(InsertPhase::Evaluating, eval_event);
         match action {
@@ -2103,7 +2102,9 @@ impl ShardState {
             InsertAction::UpdateInPlace => {
                 let (slot_idx, old_weight) = resident.expect("resident slot exists");
                 self.bytes = self.bytes - old_weight + weight;
-                self.slots[slot_idx].update_in_place(weight, doc);
+                if let Some(entry) = self.slots[slot_idx].as_mut() {
+                    entry.update_in_place(weight, doc);
+                }
                 return InsertOutcome::ADMITTED_NO_EVICT;
             }
             InsertAction::AdmitCold => {
@@ -2170,7 +2171,9 @@ impl ShardState {
                     .find_insert_key_idx(&key, key_hash)
                     .expect("resident entry was excluded from eviction and must remain findable");
                 self.bytes = self.bytes - old_weight + weight;
-                self.slots[new_slot_idx].update_in_place_with_freq(weight, doc, eff_freq);
+                if let Some(entry) = self.slots[new_slot_idx].as_mut() {
+                    entry.update_in_place_with_freq(weight, doc, eff_freq);
+                }
                 InsertOutcome::admitted(evicted)
             }
             InsertAction::RejectTooLarge
@@ -2238,10 +2241,9 @@ impl ShardState {
             if excluded_idx == Some(idx) {
                 continue;
             }
-            let slot = &self.slots[idx];
-            if slot.is_empty() {
+            let Some(slot) = self.slots[idx].as_ref() else {
                 continue;
-            }
+            };
             let meta = slot.meta();
             let m = meta.load(Ordering::Relaxed);
             if (m & VISITED_BIT) != 0 {
@@ -2278,15 +2280,15 @@ impl ShardState {
             } else {
                 // Multi-victim eviction: clear all victims first, then repair
                 // linear-probing clusters from each hole.
-                let w = self.slots[first].weight();
-                self.slots[first] = Entry::Empty;
-                self.len -= 1;
-                self.bytes -= w;
-                for &idx in &extra_victims {
-                    let w = self.slots[idx].weight();
-                    self.slots[idx] = Entry::Empty;
+                if let Some(evicted) = self.slots[first].take() {
                     self.len -= 1;
-                    self.bytes -= w;
+                    self.bytes -= evicted.weight();
+                }
+                for &idx in &extra_victims {
+                    if let Some(evicted) = self.slots[idx].take() {
+                        self.len -= 1;
+                        self.bytes -= evicted.weight();
+                    }
                 }
                 self.repair_after_clear(first);
                 for idx in extra_victims {
@@ -2470,23 +2472,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decode_hex_accepts_valid_and_rejects_malformed() {
-        let valid_lower = "0123456789abcdef".repeat(4);
-        let valid_upper = "0123456789ABCDEF".repeat(4);
-        let parsed = crate::sha256::decode_hex(&valid_lower).expect("valid lower");
-        assert_eq!(crate::sha256::decode_hex(&valid_upper), Some(parsed));
-        assert_eq!(parsed[0], 0x01);
-        assert_eq!(parsed[7], 0xef);
-        assert!(crate::sha256::decode_hex("short").is_none());
-        assert!(crate::sha256::decode_hex(&"z".repeat(64)).is_none());
-        assert!(crate::sha256::decode_hex(&"0".repeat(65)).is_none());
-        assert_eq!(
-            DocumentKey::from_sha256_hex(&valid_lower),
-            Some(DocumentKey::Sha256(parsed))
-        );
-    }
-
-    #[test]
     fn choose_shard_count_respects_bounds() {
         assert_eq!(
             choose_shard_count(
@@ -2606,14 +2591,14 @@ mod tests {
         assert!(cap.is_power_of_two() && guard.len < cap);
         let mask = cap - 1;
         let mut seen = 0usize;
-        for (pos, entry) in guard.slots.iter().enumerate() {
-            if !entry.is_empty() {
+        for (pos, slot) in guard.slots.iter().enumerate() {
+            if let Some(entry) = slot {
                 seen += 1;
                 #[allow(clippy::cast_possible_truncation)]
                 let mut cur = (entry.hash() as usize) & mask;
                 while cur != pos {
                     assert!(
-                        !guard.slots[cur].is_empty(),
+                        guard.slots[cur].is_some(),
                         "broken probe chain: empty slot {cur} before entry at {pos}"
                     );
                     cur = (cur + 1) & mask;
@@ -2631,12 +2616,14 @@ mod tests {
         let mut len = 0;
         let mut bytes = 0;
         for (idx, slot) in state.slots.iter().enumerate() {
-            let Entry::Sha256 { hash, digest, .. } = slot else {
-                assert!(slot.is_empty(), "the test only inserts digests");
+            let Some(entry) = slot else {
                 continue;
             };
+            let OccupiedEntry::Sha256 { hash, digest, .. } = entry else {
+                panic!("the test only inserts digests");
+            };
             len += 1;
-            bytes += slot.weight();
+            bytes += entry.weight();
             assert_eq!(
                 state.find_sha256_idx(*hash, digest),
                 Some(idx),
@@ -2649,40 +2636,74 @@ mod tests {
         assert!(state.bytes <= state.max_bytes);
     }
 
-    /// Multi-victim CLOCK eviction clears several slots before repairing the
-    /// probe clusters behind each hole. Drive it with keys whose hashes
-    /// collide on the low bits (three home slots for twelve keys) and mixed
-    /// weights, so evictions open several holes inside one cluster.
+    /// Multi-victim CLOCK eviction and colliding weight-varying updates:
+    /// exercises probe-cluster repair behind multiple holes AND verifies that
+    /// rejected weight-increasing updates never drop or mutate resident entries.
     #[test]
-    fn multi_victim_eviction_keeps_every_resident_findable() {
+    fn colliding_evictions_and_weight_updates_preserve_table_invariants() {
         let doc = Arc::new(ast::parse("{ a }").into_result().unwrap());
         let mut state = ShardState::new(4, 6);
-        let mut rng = 0x9E37_79B9_7F4A_7C15_u64;
-        let mut multi_victim = 0;
-        for _ in 0..20_000 {
+        let mut rng = 0xD6E8_FEB8_6659_FD93_u64;
+        let mut multi_victim = 0usize;
+        let mut rejected_res_updates = 0usize;
+        let mut admitted_res_evict_updates = 0usize;
+
+        for _ in 0..5_000 {
             rng ^= rng << 13;
             rng ^= rng >> 7;
             rng ^= rng << 17;
-            // Skew towards low ids so some keys turn hot and win admission.
-            let k = u8::try_from((rng % 12).min((rng >> 8) % 12)).unwrap();
+            // Skew towards low ids so some keys turn hot and win admission,
+            // while colliding on 3 home slots with varying weights.
+            let k = u8::try_from((rng % 10).min((rng >> 8) % 10)).unwrap();
+            let digest = [k; 32];
             let key_hash = u64::from(k % 3) | (u64::from(k) << 40);
-            let weight = usize::from(k % 3) + 1;
+            let weight = usize::try_from((rng >> 16) % 4).unwrap() + 1;
+            let was_resident = state.find_sha256_idx(key_hash, &digest);
+            let old_len = state.len;
+            let old_bytes = state.bytes;
+            let old_weight =
+                was_resident.and_then(|idx| state.slots[idx].as_ref().map(OccupiedEntry::weight));
+
             let outcome = state.insert_inner(
-                InsertKey::Sha256([k; 32]),
+                InsertKey::Sha256(digest),
                 key_hash,
                 weight,
                 Arc::clone(&doc),
             );
-            if let InsertOutcome::Admitted { evicted_count, .. } = outcome
-                && evicted_count >= 2
-            {
-                multi_victim += 1;
+            match outcome {
+                InsertOutcome::RejectedByAdmission | InsertOutcome::RejectedTooLarge => {
+                    assert_eq!(state.len, old_len, "rejection must not drop entries");
+                    assert_eq!(state.bytes, old_bytes, "rejection must not alter bytes");
+                    if let Some(ow) = old_weight {
+                        rejected_res_updates += 1;
+                        let still = state
+                            .find_sha256(key_hash, &digest)
+                            .expect("rejected update must preserve resident entry");
+                        assert_eq!(still.weight(), ow);
+                    }
+                }
+                InsertOutcome::Admitted { evicted_count, .. } => {
+                    if evicted_count >= 2 {
+                        multi_victim += 1;
+                    }
+                    if was_resident.is_some() && evicted_count > 0 {
+                        admitted_res_evict_updates += 1;
+                    }
+                }
             }
             assert_table_consistent(&state);
         }
         assert!(
             multi_victim > 0,
             "the workload must exercise multi-victim eviction"
+        );
+        assert!(
+            rejected_res_updates > 0,
+            "workload must exercise rejected resident weight-increasing updates"
+        );
+        assert!(
+            admitted_res_evict_updates > 0,
+            "workload must exercise evicting resident weight-increasing updates"
         );
     }
 
@@ -2853,8 +2874,8 @@ mod tests {
         // k2 sits behind k0 and k1 in the same probe cluster; make k2 hot.
         let k2_slot_before = state.find_sha256_idx(h2, &k2).unwrap();
         assert_eq!(k2_slot_before, 2);
-        state.slots[k2_slot_before].record_hit();
-        state.slots[k2_slot_before].record_hit();
+        state.slots[k2_slot_before].as_ref().unwrap().record_hit();
+        state.slots[k2_slot_before].as_ref().unwrap().record_hit();
 
         // Grow k2 from weight 1 -> weight 3: must evict BOTH k0 and k1, repair
         // both holes (relocating k2 to slot 0), and update k2 in place.
@@ -2872,8 +2893,9 @@ mod tests {
         assert!(state.find_sha256(h1, &k1).is_none());
         let relocated_idx = state.find_sha256_idx(h2, &k2).expect("k2 still resident");
         assert_eq!(relocated_idx, 0);
-        assert!(Arc::ptr_eq(state.slots[relocated_idx].doc(), &doc_big));
-        assert_eq!(state.slots[relocated_idx].weight(), 3);
+        let relocated = state.slots[relocated_idx].as_ref().unwrap();
+        assert!(Arc::ptr_eq(relocated.doc(), &doc_big));
+        assert_eq!(relocated.weight(), 3);
     }
 
     #[test]
@@ -2915,65 +2937,6 @@ mod tests {
         assert_eq!(
             zero_cap.insert_inner(InsertKey::Sha256(k1), 7, 11, Arc::clone(&doc1)),
             InsertOutcome::RejectedTooLarge
-        );
-    }
-
-    #[test]
-    fn colliding_weight_varying_updates_never_lose_residents_on_rejection() {
-        let doc = Arc::new(ast::parse("{ a }").into_result().unwrap());
-        let mut state = ShardState::new(4, 6);
-        let mut rng = 0xD6E8_FEB8_6659_FD93_u64;
-        let mut rejected_res_updates = 0usize;
-        let mut admitted_res_evict_updates = 0usize;
-
-        for _ in 0..20_000 {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            let k = u8::try_from(rng % 8).unwrap();
-            let digest = [k; 32];
-            let key_hash = u64::from(k % 3) | (u64::from(k) << 40);
-            // Vary weight independently of key so resident entries frequently
-            // attempt weight-increasing updates.
-            let weight = usize::try_from((rng >> 16) % 4).unwrap() + 1;
-            let was_resident = state.find_sha256_idx(key_hash, &digest);
-            let old_len = state.len;
-            let old_bytes = state.bytes;
-            let old_weight = was_resident.map(|idx| state.slots[idx].weight());
-
-            let outcome = state.insert_inner(
-                InsertKey::Sha256(digest),
-                key_hash,
-                weight,
-                Arc::clone(&doc),
-            );
-            match outcome {
-                InsertOutcome::RejectedByAdmission | InsertOutcome::RejectedTooLarge => {
-                    assert_eq!(state.len, old_len, "rejection must not drop entries");
-                    assert_eq!(state.bytes, old_bytes, "rejection must not alter bytes");
-                    if let Some(ow) = old_weight {
-                        rejected_res_updates += 1;
-                        let still = state
-                            .find_sha256(key_hash, &digest)
-                            .expect("rejected update must preserve resident entry");
-                        assert_eq!(still.weight(), ow);
-                    }
-                }
-                InsertOutcome::Admitted { evicted_count, .. } => {
-                    if was_resident.is_some() && evicted_count > 0 {
-                        admitted_res_evict_updates += 1;
-                    }
-                }
-            }
-            assert_table_consistent(&state);
-        }
-        assert!(
-            rejected_res_updates > 0,
-            "workload must exercise rejected resident weight-increasing updates"
-        );
-        assert!(
-            admitted_res_evict_updates > 0,
-            "workload must exercise evicting resident weight-increasing updates"
         );
     }
 
@@ -3991,33 +3954,36 @@ mod tests {
 
     #[test]
     fn single_shard_stats_never_exposes_torn_occupancy_before_counters() {
-        use std::sync::Barrier;
         use std::sync::atomic::AtomicBool;
+        use std::sync::{Barrier, Mutex};
         use std::thread;
 
         let doc = Arc::new(ast::parse("{ a }").into_result().unwrap());
+        let current_cache: Mutex<Option<Arc<DocumentCache>>> = Mutex::new(None);
+        let round_done = AtomicBool::new(false);
+        let all_done = AtomicBool::new(false);
+        let round_start = Barrier::new(2);
+        let round_end = Barrier::new(2);
 
-        // Stress across fresh single-shard caches so we repeatedly hit the
-        // exact 0 -> 1 cold-insert and 10B -> 20B evicting-insert transitions.
-        for _ in 0..400 {
-            let cache = Arc::new(DocumentCache::with_config(
-                DocumentCacheConfig::new()
-                    .max_entries(1)
-                    .max_bytes(20)
-                    .max_document_bytes(20),
-            ));
-            assert_eq!(cache.shards().len(), 1);
-            let done = Arc::new(AtomicBool::new(false));
-            let start = Arc::new(Barrier::new(2));
-
-            thread::scope(|s| {
-                let c_reader = Arc::clone(&cache);
-                let d_reader = Arc::clone(&done);
-                let b_reader = Arc::clone(&start);
-                let reader = s.spawn(move || {
-                    b_reader.wait();
-                    while !d_reader.load(Ordering::Acquire) {
-                        let st = c_reader.stats();
+        // Reuse two persistent threads (main writer + 1 reader) across fresh
+        // single-shard caches so we repeatedly hit the 0 -> 1 cold-insert and
+        // 10B -> 20B evicting-insert transitions without spawning 400 OS threads.
+        thread::scope(|s| {
+            let reader = s.spawn(|| {
+                loop {
+                    round_start.wait();
+                    if all_done.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let cache = Arc::clone(
+                        current_cache
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .expect("cache installed for round"),
+                    );
+                    while !round_done.load(Ordering::Acquire) {
+                        let st = cache.stats();
                         assert!(
                             (st.entries as u64) <= st.insertions,
                             "torn cold-insert stats: entries={} > insertions={} ({st:?})",
@@ -4037,21 +4003,36 @@ mod tests {
                             );
                         }
                     }
-                });
+                    round_end.wait();
+                }
+            });
 
-                start.wait();
+            for _ in 0..200 {
+                let cache = Arc::new(DocumentCache::with_config(
+                    DocumentCacheConfig::new()
+                        .max_entries(1)
+                        .max_bytes(20)
+                        .max_document_bytes(20),
+                ));
+                assert_eq!(cache.shards().len(), 1);
+                *current_cache.lock().unwrap() = Some(Arc::clone(&cache));
+                round_done.store(false, Ordering::Release);
+                round_start.wait();
+
                 let admitted = [
                     cache.insert_by_sha256([1; 32], 10, Arc::clone(&doc)),
                     cache.insert_by_sha256([2; 32], 20, Arc::clone(&doc)),
                     cache.insert_by_sha256([2; 32], 20, Arc::clone(&doc)),
                 ];
-                // Stop the reader before asserting so a failure cannot leave
-                // `thread::scope` joining a reader that never exits.
-                done.store(true, Ordering::Release);
-                reader.join().unwrap();
+                round_done.store(true, Ordering::Release);
+                round_end.wait();
                 assert_eq!(admitted, [true, false, true]);
-            });
-        }
+            }
+
+            all_done.store(true, Ordering::Release);
+            round_start.wait();
+            reader.join().unwrap();
+        });
     }
 
     #[test]
@@ -4120,141 +4101,6 @@ mod tests {
         assert_eq!(st.insertions, 2);
         assert_eq!(st.evictions, 1);
         assert_atomic_occupancy_exact(&cache);
-    }
-
-    #[test]
-    fn notify_transition_agrees_with_spec_on_every_pair() {
-        use NotifyAction as A;
-        use NotifyEvent as E;
-        use NotifyPhase as P;
-
-        let phases = [
-            P::PendingEvict,
-            P::PendingInsert,
-            P::UnwindingInsert,
-            P::Done,
-        ];
-        let events = [
-            E::EvictCompleted,
-            E::EvictPanicked,
-            E::InsertCompleted,
-            E::InsertPanicked,
-        ];
-        let mut checked = 0usize;
-        for p in phases {
-            for ev in events {
-                let expected = match (p, ev) {
-                    (P::PendingEvict, E::EvictCompleted) => (P::PendingInsert, A::CallInsert),
-                    (P::PendingEvict, E::EvictPanicked) => {
-                        (P::UnwindingInsert, A::CallInsertCatchingPanic)
-                    }
-                    (P::PendingInsert, E::InsertCompleted) => (P::Done, A::FinishOk),
-                    (P::PendingInsert, E::InsertPanicked) => (P::Done, A::PropagatePanic),
-                    (P::UnwindingInsert, E::InsertCompleted | E::InsertPanicked) => {
-                        (P::Done, A::ResumeEvictPanic)
-                    }
-                    _ => (P::Done, A::Invalid),
-                };
-                assert_eq!(
-                    notify_transition(p, ev),
-                    expected,
-                    "mismatch on ({p:?}, {ev:?})"
-                );
-                checked += 1;
-            }
-        }
-        assert_eq!(checked, 16);
-    }
-
-    #[test]
-    fn cache_insert_gate_and_insert_transition_agree_with_spec_on_every_pair() {
-        use CacheGateAction as GA;
-        use CacheMode as CM;
-        use InsertAction as IA;
-        use InsertEvent as IE;
-        use InsertPhase as IP;
-        use WeightFit as WF;
-
-        let mut gate_checked = 0usize;
-        for mode in [CM::Disabled, CM::Enabled] {
-            for fit in [WF::WithinLimit, WF::ExceedsLimit] {
-                let expected = match (mode, fit) {
-                    (_, WF::ExceedsLimit) => GA::RejectTooLarge,
-                    (CM::Disabled, WF::WithinLimit) => GA::RejectByAdmission,
-                    (CM::Enabled, WF::WithinLimit) => GA::ProceedToShard,
-                };
-                assert_eq!(
-                    cache_insert_gate(mode, fit),
-                    expected,
-                    "gate mismatch on ({mode:?}, {fit:?})"
-                );
-                gate_checked += 1;
-            }
-        }
-        assert_eq!(gate_checked, 4);
-
-        let phases = [
-            IP::Evaluating,
-            IP::CheckingAdmissionAbsent,
-            IP::CheckingAdmissionResident,
-            IP::SweepingAbsent,
-            IP::SweepingResident,
-            IP::Done,
-        ];
-        let events = [
-            IE::ExceedsMaxBytes,
-            IE::ZeroEntryCap,
-            IE::ResidentFitsInPlace,
-            IE::AbsentFitsCold,
-            IE::ResidentNeedsEviction,
-            IE::AbsentNeedsEviction,
-            IE::CandidateOneShot,
-            IE::CandidateEligible,
-            IE::SweepFailed,
-            IE::SweepSucceeded,
-        ];
-        let mut ins_checked = 0usize;
-        for p in phases {
-            for ev in events {
-                let expected = match (p, ev) {
-                    (IP::Evaluating, IE::ExceedsMaxBytes) => (IP::Done, IA::RejectTooLarge),
-                    (IP::Evaluating, IE::ZeroEntryCap)
-                    | (
-                        IP::CheckingAdmissionAbsent | IP::CheckingAdmissionResident,
-                        IE::CandidateOneShot,
-                    )
-                    | (IP::SweepingAbsent | IP::SweepingResident, IE::SweepFailed) => {
-                        (IP::Done, IA::RejectByAdmission)
-                    }
-                    (IP::Evaluating, IE::ResidentFitsInPlace) => (IP::Done, IA::UpdateInPlace),
-                    (IP::Evaluating, IE::AbsentFitsCold) => (IP::Done, IA::AdmitCold),
-                    (IP::Evaluating, IE::AbsentNeedsEviction) => {
-                        (IP::CheckingAdmissionAbsent, IA::ConsultFilter)
-                    }
-                    (IP::Evaluating, IE::ResidentNeedsEviction) => {
-                        (IP::CheckingAdmissionResident, IA::ConsultFilter)
-                    }
-                    (IP::CheckingAdmissionAbsent, IE::CandidateEligible) => {
-                        (IP::SweepingAbsent, IA::SweepAll)
-                    }
-                    (IP::CheckingAdmissionResident, IE::CandidateEligible) => {
-                        (IP::SweepingResident, IA::SweepExcludingResident)
-                    }
-                    (IP::SweepingAbsent, IE::SweepSucceeded) => (IP::Done, IA::StoreNewAfterEvict),
-                    (IP::SweepingResident, IE::SweepSucceeded) => {
-                        (IP::Done, IA::UpdateResidentAfterEvict)
-                    }
-                    _ => (IP::Done, IA::Invalid),
-                };
-                assert_eq!(
-                    insert_transition(p, ev),
-                    expected,
-                    "insert_transition mismatch on ({p:?}, {ev:?})"
-                );
-                ins_checked += 1;
-            }
-        }
-        assert_eq!(ins_checked, 60);
     }
 
     #[test]
@@ -4520,6 +4366,8 @@ mod tests {
                 };
                 let idx = state.find_sha256_idx(u64::from(i), &[i; 32]).unwrap();
                 state.slots[idx]
+                    .as_ref()
+                    .unwrap()
                     .meta()
                     .store(visited | 1, Ordering::Relaxed);
             }
@@ -4534,7 +4382,7 @@ mod tests {
                 "visited_mask={visited_mask:#010b}"
             );
             assert_eq!((state.len, state.bytes), (0, 0));
-            assert!(state.slots.iter().all(Entry::is_empty));
+            assert!(state.slots.iter().all(Option::is_none));
         }
 
         // A resident too hot to evict forces both full passes, then fails

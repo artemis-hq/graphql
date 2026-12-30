@@ -193,7 +193,6 @@ impl<I> Unpin for Iter<I> {}
 impl<I: Iterator> Stream for Iter<I> {
     type Item = I::Item;
 
-    #[allow(clippy::too_many_lines)]
     fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<I::Item>> {
         Poll::Ready(self.items.next())
     }
@@ -1054,7 +1053,6 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
             &env,
             ValueInput::Owned(root_value),
             execution_id,
-            has_field,
             has_field_callbacks,
             has_field_wrappers,
             field_mask,

@@ -6,6 +6,8 @@ mod common;
 mod graphql_execution;
 mod graphql_schema;
 mod graphql_validation;
+mod lookahead;
+mod resolver_api;
 mod resolver_hooks;
 mod schema_inspection;
 mod sdl_print;

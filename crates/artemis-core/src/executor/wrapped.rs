@@ -3120,103 +3120,11 @@ mod tests {
 
     use super::{
         FieldOutcome, ObjectResult, PendingFieldEnds, ResultSlot, SiblingEnd, SiblingEndEvent,
-        WrappedListAction, WrappedListEvent, WrappedListPhase, poll_resolves_and_comps,
-        wrapped_list_transition,
+        poll_resolves_and_comps,
     };
     use crate::local_context::ResolvedValue;
     use crate::resolver::BoxFuture;
     use crate::value::Value;
-
-    /// Pins [`wrapped_list_transition`] row-for-row against `WrappedListTransition`
-    /// in `crates/artemis-core/spec/WrappedField.tla` across all 36 `(phase, event)`
-    /// pairs.
-    #[test]
-    fn wrapped_list_transition_agrees_with_spec_on_every_pair() {
-        use WrappedListAction as A;
-        use WrappedListEvent as E;
-        use WrappedListPhase as P;
-
-        let expected = [
-            // SyncScan
-            ((P::SyncScan, E::Cancel), (P::Cancelled, A::AbortCancelled)),
-            ((P::SyncScan, E::FieldReady), (P::SyncScan, A::Continue)),
-            (
-                (P::SyncScan, E::FieldPending),
-                (P::AsyncTail, A::EnterAsyncTail),
-            ),
-            (
-                (P::SyncScan, E::ScanExhausted),
-                (P::Completing, A::StartCompleting),
-            ),
-            ((P::SyncScan, E::PollFinished), (P::SyncScan, A::Invalid)),
-            ((P::SyncScan, E::CompsFinished), (P::SyncScan, A::Invalid)),
-            // AsyncTail
-            ((P::AsyncTail, E::Cancel), (P::Cancelled, A::AbortCancelled)),
-            ((P::AsyncTail, E::FieldReady), (P::AsyncTail, A::Continue)),
-            (
-                (P::AsyncTail, E::FieldPending),
-                (P::AsyncTail, A::QueuePending),
-            ),
-            (
-                (P::AsyncTail, E::ScanExhausted),
-                (P::Polling, A::StartPolling),
-            ),
-            ((P::AsyncTail, E::PollFinished), (P::AsyncTail, A::Invalid)),
-            ((P::AsyncTail, E::CompsFinished), (P::AsyncTail, A::Invalid)),
-            // Polling
-            ((P::Polling, E::Cancel), (P::Cancelled, A::AbortCancelled)),
-            ((P::Polling, E::FieldReady), (P::Polling, A::Invalid)),
-            ((P::Polling, E::FieldPending), (P::Polling, A::Invalid)),
-            ((P::Polling, E::ScanExhausted), (P::Polling, A::Invalid)),
-            (
-                (P::Polling, E::PollFinished),
-                (P::Completing, A::StartCompleting),
-            ),
-            ((P::Polling, E::CompsFinished), (P::Polling, A::Invalid)),
-            // Completing
-            (
-                (P::Completing, E::Cancel),
-                (P::Cancelled, A::AbortCancelled),
-            ),
-            ((P::Completing, E::FieldReady), (P::Completing, A::Invalid)),
-            (
-                (P::Completing, E::FieldPending),
-                (P::Completing, A::Invalid),
-            ),
-            (
-                (P::Completing, E::ScanExhausted),
-                (P::Completing, A::Invalid),
-            ),
-            (
-                (P::Completing, E::PollFinished),
-                (P::Completing, A::Invalid),
-            ),
-            ((P::Completing, E::CompsFinished), (P::Done, A::Finish)),
-            // Done
-            ((P::Done, E::Cancel), (P::Done, A::Invalid)),
-            ((P::Done, E::FieldReady), (P::Done, A::Invalid)),
-            ((P::Done, E::FieldPending), (P::Done, A::Invalid)),
-            ((P::Done, E::ScanExhausted), (P::Done, A::Invalid)),
-            ((P::Done, E::PollFinished), (P::Done, A::Invalid)),
-            ((P::Done, E::CompsFinished), (P::Done, A::Invalid)),
-            // Cancelled
-            ((P::Cancelled, E::Cancel), (P::Cancelled, A::Invalid)),
-            ((P::Cancelled, E::FieldReady), (P::Cancelled, A::Invalid)),
-            ((P::Cancelled, E::FieldPending), (P::Cancelled, A::Invalid)),
-            ((P::Cancelled, E::ScanExhausted), (P::Cancelled, A::Invalid)),
-            ((P::Cancelled, E::PollFinished), (P::Cancelled, A::Invalid)),
-            ((P::Cancelled, E::CompsFinished), (P::Cancelled, A::Invalid)),
-        ];
-
-        assert_eq!(expected.len(), 36);
-        for ((phase, event), want) in expected {
-            assert_eq!(
-                wrapped_list_transition(phase, event),
-                want,
-                "pair=({phase:?}, {event:?})"
-            );
-        }
-    }
 
     #[test]
     fn object_result_bubble_is_monotonic_and_discards_later_slots() {

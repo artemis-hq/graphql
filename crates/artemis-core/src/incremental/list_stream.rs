@@ -221,8 +221,6 @@ pub(crate) enum CollectEvent {
     StreamExhausted,
     /// `drain_ready` returned [`DrainOutcome::Error`].
     StreamError,
-    /// User setup future, `size_hint`, `poll_next`, or `builder.push` unwound.
-    PanicUnwind,
     /// [`CollectStreamFuture`] is being dropped.
     Drop,
 }
@@ -244,9 +242,6 @@ pub(crate) enum CollectAction {
     /// Drop any owned `setup_fut`, `stream`, and `builder`, enter `Done`, and
     /// return `Poll::Ready(Err(timeout_field_error()))`.
     ReturnCancelled,
-    /// State was already moved to `Done` before polling; drop local resources
-    /// during unwind.
-    DisposeOnUnwind,
     /// Drop active resources on `Drop`.
     DropResources,
     /// No state or resources left to release.
@@ -279,7 +274,6 @@ pub(crate) const fn collect_transition(
             CollectEvent::StreamPending
             | CollectEvent::StreamExhausted
             | CollectEvent::StreamError => (CollectPhase::AwaitingStream, CollectAction::Invalid),
-            CollectEvent::PanicUnwind => (CollectPhase::Done, CollectAction::DisposeOnUnwind),
             CollectEvent::Drop => (CollectPhase::Done, CollectAction::DropResources),
         },
         CollectPhase::Polling => match event {
@@ -291,7 +285,6 @@ pub(crate) const fn collect_transition(
             CollectEvent::StreamPending => (CollectPhase::Polling, CollectAction::RestoreAndPend),
             CollectEvent::StreamExhausted => (CollectPhase::Done, CollectAction::ReturnOk),
             CollectEvent::StreamError => (CollectPhase::Done, CollectAction::ReturnErr),
-            CollectEvent::PanicUnwind => (CollectPhase::Done, CollectAction::DisposeOnUnwind),
             CollectEvent::Drop => (CollectPhase::Done, CollectAction::DropResources),
         },
         CollectPhase::Done => match event {
@@ -303,8 +296,7 @@ pub(crate) const fn collect_transition(
             | CollectEvent::SetupReadyErr
             | CollectEvent::StreamPending
             | CollectEvent::StreamExhausted
-            | CollectEvent::StreamError
-            | CollectEvent::PanicUnwind => (CollectPhase::Done, CollectAction::Invalid),
+            | CollectEvent::StreamError => (CollectPhase::Done, CollectAction::Invalid),
             CollectEvent::Drop => (CollectPhase::Done, CollectAction::Noop),
         },
     }
@@ -437,9 +429,7 @@ impl<'a> CollectStreamFuture<'a> {
         mut fut: BoxFuture<'a, Result<ItemStream, FieldError>>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<ResolvedValue, FieldError>> {
-        let mut panic_guard = CollectPanicGuard::arm(phase);
         let poll_res = fut.as_mut().poll(cx);
-        panic_guard.disarm();
 
         match poll_res {
             Poll::Pending => {
@@ -464,7 +454,6 @@ impl<'a> CollectStreamFuture<'a> {
                     | CollectAction::DrainStream
                     | CollectAction::ReturnOk
                     | CollectAction::ReturnErr
-                    | CollectAction::DisposeOnUnwind
                     | CollectAction::DropResources
                     | CollectAction::Noop
                     | CollectAction::PanicPolledAfterDone
@@ -495,9 +484,7 @@ impl<'a> CollectStreamFuture<'a> {
                     drop(stream);
                     return Poll::Ready(Err(timeout_field_error()));
                 }
-                let mut size_guard = CollectPanicGuard::arm(next);
                 let builder = builder_for(&stream);
-                size_guard.disarm();
                 self.poll_drain(next, stream, builder, cx)
             }
         }
@@ -511,9 +498,7 @@ impl<'a> CollectStreamFuture<'a> {
         mut builder: ResolvedListBuilder,
         cx: &mut Context<'_>,
     ) -> Poll<Result<ResolvedValue, FieldError>> {
-        let mut panic_guard = CollectPanicGuard::arm(phase);
         let outcome = drain_ready(&mut stream, &mut builder, cx, self.cancellation.as_ref());
-        panic_guard.disarm();
 
         match outcome {
             DrainOutcome::Exhausted => {
@@ -562,7 +547,6 @@ impl<'a> CollectStreamFuture<'a> {
                     | CollectAction::DrainStream
                     | CollectAction::ReturnOk
                     | CollectAction::ReturnErr
-                    | CollectAction::DisposeOnUnwind
                     | CollectAction::DropResources
                     | CollectAction::Noop
                     | CollectAction::PanicPolledAfterDone
@@ -571,39 +555,6 @@ impl<'a> CollectStreamFuture<'a> {
                     }
                 }
             }
-        }
-    }
-}
-
-/// Debug-only guard asserting that any unwind inside user setup/stream code
-/// corresponds to a valid `PanicUnwind -> (Done, DisposeOnUnwind)` transition.
-enum CollectPanicGuard {
-    Armed(CollectPhase),
-    Disarmed,
-}
-
-impl CollectPanicGuard {
-    #[inline]
-    const fn arm(phase: CollectPhase) -> Self {
-        Self::Armed(phase)
-    }
-
-    #[inline]
-    fn disarm(&mut self) {
-        *self = Self::Disarmed;
-    }
-}
-
-impl Drop for CollectPanicGuard {
-    fn drop(&mut self) {
-        if let Self::Armed(phase) = *self
-            && std::thread::panicking()
-        {
-            let (next, action) = collect_transition(phase, CollectEvent::PanicUnwind);
-            debug_assert_eq!(
-                (next, action),
-                (CollectPhase::Done, CollectAction::DisposeOnUnwind)
-            );
         }
     }
 }
@@ -622,7 +573,6 @@ impl Drop for CollectStreamFuture<'_> {
             | CollectAction::ReturnOk
             | CollectAction::ReturnErr
             | CollectAction::ReturnCancelled
-            | CollectAction::DisposeOnUnwind
             | CollectAction::PanicPolledAfterDone
             | CollectAction::Invalid => unreachable!("unexpected action in Drop: {action:?}"),
         }
@@ -672,7 +622,6 @@ impl Future for CollectStreamFuture<'_> {
             CollectAction::RestoreAndPend
             | CollectAction::ReturnOk
             | CollectAction::ReturnErr
-            | CollectAction::DisposeOnUnwind
             | CollectAction::DropResources
             | CollectAction::Noop
             | CollectAction::Invalid => {
@@ -1139,98 +1088,6 @@ mod tests {
             polls_after_err,
             "re-polling after Err must not poll errored ItemStream"
         );
-    }
-
-    #[test]
-    fn collect_transition_agrees_with_spec_on_every_pair() {
-        use CollectAction as A;
-        use CollectEvent as E;
-        use CollectPhase as P;
-
-        let expected: &[(P, E, P, A)] = &[
-            // AwaitingStream (10)
-            (
-                P::AwaitingStream,
-                E::PollEntered,
-                P::AwaitingStream,
-                A::PollSetup,
-            ),
-            (
-                P::AwaitingStream,
-                E::CancelObserved,
-                P::Done,
-                A::ReturnCancelled,
-            ),
-            (
-                P::AwaitingStream,
-                E::SetupPending,
-                P::AwaitingStream,
-                A::RestoreAndPend,
-            ),
-            (
-                P::AwaitingStream,
-                E::SetupReadyOk,
-                P::Polling,
-                A::DrainStream,
-            ),
-            (P::AwaitingStream, E::SetupReadyErr, P::Done, A::ReturnErr),
-            (
-                P::AwaitingStream,
-                E::StreamPending,
-                P::AwaitingStream,
-                A::Invalid,
-            ),
-            (
-                P::AwaitingStream,
-                E::StreamExhausted,
-                P::AwaitingStream,
-                A::Invalid,
-            ),
-            (
-                P::AwaitingStream,
-                E::StreamError,
-                P::AwaitingStream,
-                A::Invalid,
-            ),
-            (
-                P::AwaitingStream,
-                E::PanicUnwind,
-                P::Done,
-                A::DisposeOnUnwind,
-            ),
-            (P::AwaitingStream, E::Drop, P::Done, A::DropResources),
-            // Polling (10)
-            (P::Polling, E::PollEntered, P::Polling, A::DrainStream),
-            (P::Polling, E::CancelObserved, P::Done, A::ReturnCancelled),
-            (P::Polling, E::SetupPending, P::Polling, A::Invalid),
-            (P::Polling, E::SetupReadyOk, P::Polling, A::Invalid),
-            (P::Polling, E::SetupReadyErr, P::Polling, A::Invalid),
-            (P::Polling, E::StreamPending, P::Polling, A::RestoreAndPend),
-            (P::Polling, E::StreamExhausted, P::Done, A::ReturnOk),
-            (P::Polling, E::StreamError, P::Done, A::ReturnErr),
-            (P::Polling, E::PanicUnwind, P::Done, A::DisposeOnUnwind),
-            (P::Polling, E::Drop, P::Done, A::DropResources),
-            // Done (10)
-            (P::Done, E::PollEntered, P::Done, A::PanicPolledAfterDone),
-            (P::Done, E::CancelObserved, P::Done, A::PanicPolledAfterDone),
-            (P::Done, E::SetupPending, P::Done, A::Invalid),
-            (P::Done, E::SetupReadyOk, P::Done, A::Invalid),
-            (P::Done, E::SetupReadyErr, P::Done, A::Invalid),
-            (P::Done, E::StreamPending, P::Done, A::Invalid),
-            (P::Done, E::StreamExhausted, P::Done, A::Invalid),
-            (P::Done, E::StreamError, P::Done, A::Invalid),
-            (P::Done, E::PanicUnwind, P::Done, A::Invalid),
-            (P::Done, E::Drop, P::Done, A::Noop),
-        ];
-
-        assert_eq!(expected.len(), 3 * 10);
-        for &(phase, event, next_phase, action) in expected {
-            assert_eq!(
-                collect_transition(phase, event),
-                (next_phase, action),
-                "mismatch for ({phase:?}, {event:?})"
-            );
-        }
     }
 
     #[test]

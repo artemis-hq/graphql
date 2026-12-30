@@ -383,6 +383,7 @@ pub(crate) enum InstrumentationStorageAction {
 /// `spec/RequestInstrumentations.tla`, pinned across all 24 `(phase, event)`
 /// pairs by `executor::tests::storage_transition_agrees_with_spec_on_every_pair`.
 #[inline]
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn storage_transition(
     phase: InstrumentationStoragePhase,
     event: InstrumentationStorageEvent,
@@ -391,34 +392,36 @@ pub(crate) const fn storage_transition(
     use InstrumentationStorageEvent as E;
     use InstrumentationStoragePhase as P;
 
-    match (phase, event) {
-        (P::Empty | P::OwnedOnly, E::WithOwned) => (P::OwnedOnly, A::PushOwned),
-        (P::SharedOnly | P::Split, E::WithOwned) => {
-            (P::OwnedOnly, A::MergeSharedBeforeOwnedThenPush)
-        }
-
-        (P::Empty, E::WithSharedNonEmpty) => (P::SharedOnly, A::StoreShared),
-        (P::OwnedOnly, E::WithSharedNonEmpty) => (P::OwnedOnly, A::ExtendOwnedWithShared),
-        (P::SharedOnly | P::Split, E::WithSharedNonEmpty) => {
-            (P::OwnedOnly, A::MergeSharedBeforeOwnedThenExtend)
-        }
-
-        (p, E::WithSharedEmpty) => (p, A::Noop),
-
-        (P::Empty, E::Normalize) => (P::Empty, A::Noop),
-        (P::SharedOnly, E::Normalize) => (P::SharedOnly, A::Noop),
-        (P::OwnedOnly, E::Normalize) => (P::OwnedOnly, A::Noop),
-        (P::Split, E::Normalize) => (P::OwnedOnly, A::MergeSharedBeforeOwned),
-
-        (P::Empty, E::ResolveRef) => (P::Empty, A::BorrowEmpty),
-        (P::SharedOnly, E::ResolveRef) => (P::SharedOnly, A::BorrowShared),
-        (P::OwnedOnly, E::ResolveRef) => (P::OwnedOnly, A::BorrowOwned),
-        (P::Split, E::ResolveRef) => (P::Split, A::MaterializeSplit),
-
-        (P::Empty, E::TakeOwned) => (P::Empty, A::TakeEmpty),
-        (P::SharedOnly, E::TakeOwned) => (P::Empty, A::TakeShared),
-        (P::OwnedOnly, E::TakeOwned) => (P::Empty, A::TakeOwnedVec),
-        (P::Split, E::TakeOwned) => (P::Empty, A::TakeMergedSplit),
+    match phase {
+        P::Empty => match event {
+            E::WithOwned => (P::OwnedOnly, A::PushOwned),
+            E::WithSharedNonEmpty => (P::SharedOnly, A::StoreShared),
+            E::WithSharedEmpty | E::Normalize => (P::Empty, A::Noop),
+            E::ResolveRef => (P::Empty, A::BorrowEmpty),
+            E::TakeOwned => (P::Empty, A::TakeEmpty),
+        },
+        P::SharedOnly => match event {
+            E::WithOwned => (P::OwnedOnly, A::MergeSharedBeforeOwnedThenPush),
+            E::WithSharedNonEmpty => (P::OwnedOnly, A::MergeSharedBeforeOwnedThenExtend),
+            E::WithSharedEmpty | E::Normalize => (P::SharedOnly, A::Noop),
+            E::ResolveRef => (P::SharedOnly, A::BorrowShared),
+            E::TakeOwned => (P::Empty, A::TakeShared),
+        },
+        P::OwnedOnly => match event {
+            E::WithOwned => (P::OwnedOnly, A::PushOwned),
+            E::WithSharedNonEmpty => (P::OwnedOnly, A::ExtendOwnedWithShared),
+            E::WithSharedEmpty | E::Normalize => (P::OwnedOnly, A::Noop),
+            E::ResolveRef => (P::OwnedOnly, A::BorrowOwned),
+            E::TakeOwned => (P::Empty, A::TakeOwnedVec),
+        },
+        P::Split => match event {
+            E::WithOwned => (P::OwnedOnly, A::MergeSharedBeforeOwnedThenPush),
+            E::WithSharedNonEmpty => (P::OwnedOnly, A::MergeSharedBeforeOwnedThenExtend),
+            E::WithSharedEmpty => (P::Split, A::Noop),
+            E::Normalize => (P::OwnedOnly, A::MergeSharedBeforeOwned),
+            E::ResolveRef => (P::Split, A::MaterializeSplit),
+            E::TakeOwned => (P::Empty, A::TakeMergedSplit),
+        },
     }
 }
 
@@ -1134,28 +1137,28 @@ impl ExecutionResponse {
             if let Some(data) = &self.data {
                 sink.push_str("{\"data\":");
                 sink.write_value(data);
-                sink.push_ascii(b'}');
+                sink.push_rbrace();
             } else {
                 sink.push_str("{}");
             }
             return;
         }
-        sink.push_ascii(b'{');
+        sink.push_lbrace();
         let mut first = true;
         if !self.errors.is_empty() {
             first = false;
             sink.push_str("\"errors\":[");
             for (i, err) in self.errors.iter().enumerate() {
                 if i > 0 {
-                    sink.push_ascii(b',');
+                    sink.push_comma();
                 }
                 err.write_json_into(sink);
             }
-            sink.push_ascii(b']');
+            sink.push_rbracket();
         }
         if let Some(data) = &self.data {
             if !first {
-                sink.push_ascii(b',');
+                sink.push_comma();
             }
             first = false;
             sink.push_str("\"data\":");
@@ -1167,18 +1170,18 @@ impl ExecutionResponse {
         }
         if !self.extensions.is_empty() {
             if !first {
-                sink.push_ascii(b',');
+                sink.push_comma();
             }
             sink.push_str("\"extensions\":{");
             for (i, (k, v)) in self.extensions.iter().enumerate() {
                 if i > 0 {
-                    sink.push_ascii(b',');
+                    sink.push_comma();
                 }
                 sink.write_json_key_colon(k);
                 sink.write_value(v);
             }
-            sink.push_ascii(b'}');
+            sink.push_rbrace();
         }
-        sink.push_ascii(b'}');
+        sink.push_rbrace();
     }
 }

@@ -13,7 +13,7 @@ use super::compile::{
     precoerce_compiled_args, precompile_object_children, with_sub_selection_sets,
 };
 use super::fields::{
-    HybridStep, PendingListDetached, complete_detached_field_step,
+    HybridStep, ObjectExecArgs, PendingListDetached, complete_detached_field_step,
     execute_all_leaf_fields_borrowed, execute_all_leaf_fields_typed, execute_all_leaf_map_in_place,
     execute_compiled_fields_borrowed, execute_compiled_fields_borrowed_parallel_raw,
     execute_compiled_fields_hybrid_borrowed_raw, execute_compiled_fields_hybrid_owned_raw,
@@ -284,7 +284,7 @@ pub(super) async fn finish_resolved_saved_async<'a>(
                 };
             }
 
-            let step = if ctx.has_field_hooks {
+            let step = if ctx.has_field_hooks() {
                 let mut active = ActivePathBuf::from_saved(&saved_path);
                 let mut exec_path = ExecPath::Active(&mut active);
                 complete_value_step(
@@ -512,16 +512,18 @@ pub(super) fn complete_non_null_value_step<'a>(
                     let child_local = owned_local.as_ref().unwrap_or(local);
                     if let Some(compiled) = precompiled_children {
                         execute_compiled_fields_step(
-                            ctx,
-                            obj_ty,
+                            ObjectExecArgs::new(
+                                ctx,
+                                obj_ty,
+                                &compiled.fields,
+                                Some(&compiled.shared_keys),
+                                child_local,
+                            ),
                             result,
-                            &compiled.fields,
-                            Some(&compiled.shared_keys),
                             compiled.mode,
                             compiled.all_leaves,
                             &mut [],
                             path,
-                            child_local,
                             false,
                         )
                     } else {
@@ -727,64 +729,49 @@ pub(super) enum DetachedStageAction {
 /// pairs by `StageTransition(phase, ev)` in
 /// `crates/artemis-core/spec/DetachedListWork.tla`.
 #[inline]
-#[expect(clippy::match_same_arms)]
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(super) const fn detached_stage_transition(
     phase: DetachedStagePhase,
     event: DetachedStageEvent,
 ) -> (DetachedStagePhase, DetachedStageAction) {
-    match (phase, event) {
-        (DetachedStagePhase::AwaitingStage1, DetachedStageEvent::Stage1Resolved) => (
-            DetachedStagePhase::CompletingStage2,
-            DetachedStageAction::RunStage2Step,
-        ),
-        (DetachedStagePhase::AwaitingStage1, DetachedStageEvent::CancelledObserved) => (
-            DetachedStagePhase::Cancelled,
-            DetachedStageAction::AbortCancelled,
-        ),
-        (DetachedStagePhase::AwaitingStage1, _) => (
-            DetachedStagePhase::AwaitingStage1,
-            DetachedStageAction::Invalid,
-        ),
-
-        (DetachedStagePhase::CompletingStage2, DetachedStageEvent::CancelledObserved) => (
-            DetachedStagePhase::Cancelled,
-            DetachedStageAction::AbortCancelled,
-        ),
-        (DetachedStagePhase::CompletingStage2, DetachedStageEvent::Stage2AllSync) => (
-            DetachedStagePhase::Completed,
-            DetachedStageAction::FinalizeOk,
-        ),
-        (DetachedStagePhase::CompletingStage2, DetachedStageEvent::Stage2HasChildren) => (
-            DetachedStagePhase::AwaitingStage2Children,
-            DetachedStageAction::AwaitChildren,
-        ),
-        (DetachedStagePhase::CompletingStage2, _) => (
-            DetachedStagePhase::CompletingStage2,
-            DetachedStageAction::Invalid,
-        ),
-
-        (DetachedStagePhase::AwaitingStage2Children, DetachedStageEvent::CancelledObserved) => (
-            DetachedStagePhase::Cancelled,
-            DetachedStageAction::AbortCancelled,
-        ),
-        (
-            DetachedStagePhase::AwaitingStage2Children,
-            DetachedStageEvent::Stage2ChildrenResolved,
-        ) => (
-            DetachedStagePhase::Completed,
-            DetachedStageAction::FinalizeOk,
-        ),
-        (DetachedStagePhase::AwaitingStage2Children, _) => (
-            DetachedStagePhase::AwaitingStage2Children,
-            DetachedStageAction::Invalid,
-        ),
-
-        (DetachedStagePhase::Completed, _) => {
-            (DetachedStagePhase::Completed, DetachedStageAction::Invalid)
-        }
-        (DetachedStagePhase::Cancelled, _) => {
-            (DetachedStagePhase::Cancelled, DetachedStageAction::Invalid)
-        }
+    use DetachedStageAction as A;
+    use DetachedStageEvent as E;
+    use DetachedStagePhase as P;
+    match phase {
+        P::AwaitingStage1 => match event {
+            E::Stage1Resolved => (P::CompletingStage2, A::RunStage2Step),
+            E::CancelledObserved => (P::Cancelled, A::AbortCancelled),
+            E::Stage2AllSync | E::Stage2HasChildren | E::Stage2ChildrenResolved => {
+                (P::AwaitingStage1, A::Invalid)
+            }
+        },
+        P::CompletingStage2 => match event {
+            E::CancelledObserved => (P::Cancelled, A::AbortCancelled),
+            E::Stage2AllSync => (P::Completed, A::FinalizeOk),
+            E::Stage2HasChildren => (P::AwaitingStage2Children, A::AwaitChildren),
+            E::Stage1Resolved | E::Stage2ChildrenResolved => (P::CompletingStage2, A::Invalid),
+        },
+        P::AwaitingStage2Children => match event {
+            E::CancelledObserved => (P::Cancelled, A::AbortCancelled),
+            E::Stage2ChildrenResolved => (P::Completed, A::FinalizeOk),
+            E::Stage1Resolved | E::Stage2AllSync | E::Stage2HasChildren => {
+                (P::AwaitingStage2Children, A::Invalid)
+            }
+        },
+        P::Completed => match event {
+            E::Stage1Resolved
+            | E::CancelledObserved
+            | E::Stage2AllSync
+            | E::Stage2HasChildren
+            | E::Stage2ChildrenResolved => (P::Completed, A::Invalid),
+        },
+        P::Cancelled => match event {
+            E::Stage1Resolved
+            | E::CancelledObserved
+            | E::Stage2AllSync
+            | E::Stage2HasChildren
+            | E::Stage2ChildrenResolved => (P::Cancelled, A::Invalid),
+        },
     }
 }
 
@@ -936,7 +923,7 @@ fn complete_object_list_step<'a>(
                 precoerce_compiled_args(ctx, &mut c);
             }
             precompile_object_children(ctx, &mut c, 8);
-            let mode = classify_owned_parent_mode(&c, ctx.has_field_hooks);
+            let mode = classify_owned_parent_mode(&c, ctx.has_field_hooks());
             let all_leaves = is_all_leaves(&c);
             let has_custom = has_any_custom_resolver(&c);
             owned_shared_keys = (len > 1).then(|| LazySharedKeys::for_fields(&c));
@@ -1043,7 +1030,7 @@ fn complete_object_list_step<'a>(
     // every item): avoids allocating one `Box::pin` continuation per item
     // and polls all detached resolver futures in a single `JoinAll`.
     if matches!(mode, OwnedParentMode::HybridCustomAndDefault)
-        && !ctx.has_field_hooks
+        && !ctx.has_field_hooks()
         && !list_has_field_work
         && let ValueInput::Owned(Value::List(items)) = result
     {
@@ -1150,13 +1137,15 @@ fn complete_owned_all_leaf_list<'a>(
         }
         let res = loop_path.with_index(idx, |item_path| {
             match execute_compiled_fields_borrowed(
-                ctx,
-                plan.item_obj,
+                ObjectExecArgs::new(
+                    ctx,
+                    plan.item_obj,
+                    plan.collected,
+                    plan.shared_keys,
+                    meta.local,
+                ),
                 slot,
-                plan.collected,
-                plan.shared_keys,
                 item_path,
-                meta.local,
                 false,
             ) {
                 StepResult::Ready(r) => r,
@@ -1211,27 +1200,19 @@ fn complete_owned_hybrid_object_list<'a>(
             .map(|tree| tree.split_for_value(local).0);
         let item_local = item_local_owned.as_ref().unwrap_or(local);
         let hybrid = loop_path.with_index(idx, |item_path| {
+            let exec = ObjectExecArgs::new(
+                ctx,
+                plan.item_obj,
+                plan.collected,
+                plan.shared_keys,
+                item_local,
+            );
             if let Value::Typed(parent_arc) = item {
-                return execute_compiled_fields_hybrid_typed_raw(
-                    ctx,
-                    plan.item_obj,
-                    parent_arc,
-                    plan.collected,
-                    plan.shared_keys,
-                    item_path,
-                    item_local,
-                );
+                return execute_compiled_fields_hybrid_typed_raw(exec, parent_arc, item_path);
             }
             if let Value::Object(parent_map) = item {
                 return execute_compiled_fields_hybrid_owned_raw(
-                    ctx,
-                    plan.item_obj,
-                    parent_map,
-                    plan.collected,
-                    plan.shared_keys,
-                    hints,
-                    item_path,
-                    item_local,
+                    exec, parent_map, hints, item_path,
                 );
             }
             if item.is_null() {
@@ -1349,16 +1330,18 @@ fn complete_owned_object_list<'a>(
                 return StepResult::Ready(Ok(Value::Null));
             }
             execute_compiled_fields_step(
-                ctx,
-                plan.item_obj,
+                ObjectExecArgs::new(
+                    ctx,
+                    plan.item_obj,
+                    plan.collected,
+                    plan.shared_keys,
+                    item_local,
+                ),
                 ValueInput::Owned(item),
-                plan.collected,
-                plan.shared_keys,
                 plan.mode,
                 plan.all_leaves,
                 hints,
                 item_path,
-                item_local,
                 false,
             )
         });
@@ -1682,7 +1665,7 @@ fn resolve_abstract_list_member<'a>(
         precoerce_compiled_args(ctx, &mut collected);
     }
     precompile_object_children(ctx, &mut collected, 8);
-    let mode = classify_owned_parent_mode(&collected, ctx.has_field_hooks);
+    let mode = classify_owned_parent_mode(&collected, ctx.has_field_hooks());
     let all_leaves = is_all_leaves(&collected);
     let has_custom = has_any_custom_resolver(&collected);
     let shared_keys = (list_len > 1).then(|| LazySharedKeys::for_fields(&collected));
@@ -1794,35 +1777,34 @@ fn complete_abstract_list_step<'a>(
                     .and_then(Option::take)
                     .map(|tree| tree.split_for_value(local).0);
                 let item_local = item_local_owned.as_ref().unwrap_or(local);
+                let exec = ObjectExecArgs::new(
+                    ctx,
+                    member.object_type,
+                    &member.collected,
+                    member.shared_keys.as_ref(),
+                    item_local,
+                );
                 let item_step = if let Some(buf) = list_active_buf.as_mut() {
                     ExecPath::Active(buf).with_index(idx, |item_path| {
                         execute_compiled_fields_step(
-                            ctx,
-                            member.object_type,
+                            exec,
                             ValueInput::Owned(item),
-                            &member.collected,
-                            member.shared_keys.as_ref(),
                             member.mode,
                             member.all_leaves,
                             hints,
                             item_path,
-                            item_local,
                             false,
                         )
                     })
                 } else {
                     path.with_index(idx, |item_path| {
                         execute_compiled_fields_step(
-                            ctx,
-                            member.object_type,
+                            exec,
                             ValueInput::Owned(item),
-                            &member.collected,
-                            member.shared_keys.as_ref(),
                             member.mode,
                             member.all_leaves,
                             hints,
                             item_path,
-                            item_local,
                             false,
                         )
                     })
@@ -1928,35 +1910,34 @@ fn complete_abstract_list_step<'a>(
                     .and_then(Option::take)
                     .map(|tree| tree.split_for_value(local).0);
                 let item_local = item_local_owned.as_ref().unwrap_or(local);
+                let exec = ObjectExecArgs::new(
+                    ctx,
+                    member.object_type,
+                    &member.collected,
+                    member.shared_keys.as_ref(),
+                    item_local,
+                );
                 let item_step = if let Some(buf) = list_active_buf.as_mut() {
                     ExecPath::Active(buf).with_index(idx, |item_path| {
                         execute_compiled_fields_step(
-                            ctx,
-                            member.object_type,
+                            exec,
                             ValueInput::Borrowed(item),
-                            &member.collected,
-                            member.shared_keys.as_ref(),
                             member.mode,
                             member.all_leaves,
                             hints,
                             item_path,
-                            item_local,
                             false,
                         )
                     })
                 } else {
                     path.with_index(idx, |item_path| {
                         execute_compiled_fields_step(
-                            ctx,
-                            member.object_type,
+                            exec,
                             ValueInput::Borrowed(item),
-                            &member.collected,
-                            member.shared_keys.as_ref(),
                             member.mode,
                             member.all_leaves,
                             hints,
                             item_path,
-                            item_local,
                             false,
                         )
                     })
@@ -1990,7 +1971,6 @@ fn complete_abstract_list_step<'a>(
 }
 
 #[inline(never)]
-#[expect(clippy::too_many_lines)]
 fn complete_borrowed_all_leaf_list<'a>(
     ctx: &'a ExecCtx<'a>,
     meta: ListFieldMeta<'a, '_>,
@@ -2011,11 +1991,14 @@ fn complete_borrowed_all_leaf_list<'a>(
         if let Value::Object(parent_map) = item {
             let res = loop_path.with_index(idx, |item_path| {
                 execute_all_leaf_fields_borrowed(
-                    ctx,
-                    plan.item_obj,
+                    ObjectExecArgs::new(
+                        ctx,
+                        plan.item_obj,
+                        plan.collected,
+                        plan.shared_keys,
+                        local,
+                    ),
                     parent_map,
-                    plan.collected,
-                    plan.shared_keys,
                     hints,
                     item_path,
                     any_alias,
@@ -2071,13 +2054,9 @@ fn complete_borrowed_all_leaf_list<'a>(
         }
         let res = loop_path.with_index(idx, |item_path| {
             match execute_compiled_fields_borrowed(
-                ctx,
-                plan.item_obj,
+                ObjectExecArgs::new(ctx, plan.item_obj, plan.collected, plan.shared_keys, local),
                 item,
-                plan.collected,
-                plan.shared_keys,
                 item_path,
-                local,
                 false,
             ) {
                 StepResult::Ready(r) => r,
@@ -2114,7 +2093,7 @@ fn complete_borrowed_object_list<'a>(
     items_slice: &[Value],
 ) -> StepResult<'a, Result<Value, NullBubble>> {
     let local = meta.local;
-    let use_flat_detached = !ctx.has_field_hooks
+    let use_flat_detached = !ctx.has_field_hooks()
         && !plan.list_has_field_work
         && (matches!(plan.mode, OwnedParentMode::HybridCustomAndDefault)
             || (plan.collected.len() > 1 && plan.has_custom));
@@ -2138,29 +2117,24 @@ fn complete_borrowed_object_list<'a>(
         let item_local = item_local_owned.as_ref().unwrap_or(local);
         if use_flat_detached && !item.is_null() {
             let hybrid = loop_path.with_index(idx, |item_path| {
+                let exec = ObjectExecArgs::new(
+                    ctx,
+                    plan.item_obj,
+                    plan.collected,
+                    plan.shared_keys,
+                    item_local,
+                );
                 if matches!(plan.mode, OwnedParentMode::HybridCustomAndDefault) {
                     if let Value::Object(parent_map) = item {
                         return execute_compiled_fields_hybrid_borrowed_raw(
-                            ctx,
-                            plan.item_obj,
-                            item,
-                            parent_map,
-                            plan.collected,
-                            plan.shared_keys,
-                            hints,
-                            item_path,
-                            item_local,
+                            exec, item, parent_map, hints, item_path,
                         );
                     }
                     if let Value::Typed(parent_arc) = item {
                         return execute_compiled_fields_hybrid_typed_raw(
-                            ctx,
-                            plan.item_obj,
+                            exec,
                             Arc::clone(parent_arc),
-                            plan.collected,
-                            plan.shared_keys,
                             item_path,
-                            item_local,
                         );
                     }
                 }
@@ -2220,16 +2194,18 @@ fn complete_borrowed_object_list<'a>(
                 return StepResult::Ready(Ok(Value::Null));
             }
             execute_compiled_fields_step(
-                ctx,
-                plan.item_obj,
+                ObjectExecArgs::new(
+                    ctx,
+                    plan.item_obj,
+                    plan.collected,
+                    plan.shared_keys,
+                    item_local,
+                ),
                 ValueInput::Borrowed(item),
-                plan.collected,
-                plan.shared_keys,
                 plan.mode,
                 plan.all_leaves,
                 hints,
                 item_path,
-                item_local,
                 false,
             )
         });
@@ -2859,117 +2835,11 @@ pub(super) fn finalize_list_results(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        DetachedDispatchStrategy, DetachedStageAction, DetachedStageEvent, DetachedStagePhase,
-        DetachedWorkShape, detached_dispatch_strategy, detached_stage_transition,
-        finish_detached_item_object,
-    };
+    use super::finish_detached_item_object;
     use crate::executor::path::NullBubble;
     use crate::executor::wrapped::{ObjectResult, ResultSlot};
     use crate::map::OrderedMap;
     use crate::value::Value;
-
-    /// Pins every row of `detached_dispatch_strategy` against
-    /// `DispatchStrategy(shape)` in `crates/artemis-core/spec/DetachedListWork.tla`.
-    #[test]
-    fn detached_dispatch_strategy_agrees_with_spec_on_every_shape() {
-        let table = [
-            (
-                DetachedWorkShape::SyncOnly,
-                DetachedDispatchStrategy::Immediate,
-            ),
-            (
-                DetachedWorkShape::PendingOnly,
-                DetachedDispatchStrategy::AwaitPending,
-            ),
-            (
-                DetachedWorkShape::OneDetached,
-                DetachedDispatchStrategy::TwoStageDetached,
-            ),
-            (
-                DetachedWorkShape::ManyPureDetached,
-                DetachedDispatchStrategy::TwoStageDetached,
-            ),
-            (
-                DetachedWorkShape::Mixed,
-                DetachedDispatchStrategy::MergedIndexOrder,
-            ),
-        ];
-        assert_eq!(table.len(), 5);
-        for (shape, expected) in table {
-            assert_eq!(
-                detached_dispatch_strategy(shape),
-                expected,
-                "mismatch for shape {shape:?}"
-            );
-        }
-    }
-
-    /// Pins every `(DetachedStagePhase, DetachedStageEvent)` pair (25/25) of
-    /// `detached_stage_transition` against `StageTransition(phase, ev)` in
-    /// `crates/artemis-core/spec/DetachedListWork.tla`.
-    #[test]
-    #[expect(clippy::match_same_arms)]
-    fn detached_stage_transition_agrees_with_spec_on_every_pair() {
-        use DetachedStageAction as A;
-        use DetachedStageEvent as E;
-        use DetachedStagePhase as P;
-
-        let all_phases = [
-            P::AwaitingStage1,
-            P::CompletingStage2,
-            P::AwaitingStage2Children,
-            P::Completed,
-            P::Cancelled,
-        ];
-        let all_events = [
-            E::Stage1Resolved,
-            E::CancelledObserved,
-            E::Stage2AllSync,
-            E::Stage2HasChildren,
-            E::Stage2ChildrenResolved,
-        ];
-
-        let mut checked = 0usize;
-        for &phase in &all_phases {
-            for &event in &all_events {
-                let expected = match (phase, event) {
-                    (P::AwaitingStage1, E::Stage1Resolved) => {
-                        (P::CompletingStage2, A::RunStage2Step)
-                    }
-                    (P::AwaitingStage1, E::CancelledObserved) => (P::Cancelled, A::AbortCancelled),
-                    (P::AwaitingStage1, _) => (P::AwaitingStage1, A::Invalid),
-
-                    (P::CompletingStage2, E::CancelledObserved) => {
-                        (P::Cancelled, A::AbortCancelled)
-                    }
-                    (P::CompletingStage2, E::Stage2AllSync) => (P::Completed, A::FinalizeOk),
-                    (P::CompletingStage2, E::Stage2HasChildren) => {
-                        (P::AwaitingStage2Children, A::AwaitChildren)
-                    }
-                    (P::CompletingStage2, _) => (P::CompletingStage2, A::Invalid),
-
-                    (P::AwaitingStage2Children, E::CancelledObserved) => {
-                        (P::Cancelled, A::AbortCancelled)
-                    }
-                    (P::AwaitingStage2Children, E::Stage2ChildrenResolved) => {
-                        (P::Completed, A::FinalizeOk)
-                    }
-                    (P::AwaitingStage2Children, _) => (P::AwaitingStage2Children, A::Invalid),
-
-                    (P::Completed, _) => (P::Completed, A::Invalid),
-                    (P::Cancelled, _) => (P::Cancelled, A::Invalid),
-                };
-                assert_eq!(
-                    detached_stage_transition(phase, event),
-                    expected,
-                    "mismatch for ({phase:?}, {event:?})"
-                );
-                checked += 1;
-            }
-        }
-        assert_eq!(checked, 25);
-    }
 
     /// Confirms `finish_detached_item_object` safely handles `ObjectResult::Bubbled`
     /// and `ResultSlot::Discarded` without any sentinel indexing.

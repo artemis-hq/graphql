@@ -1,28 +1,22 @@
 //! Tests for wrapping instrumentation hooks, per-request state, composition
 //! order, cancellation guarantees, subscriptions, and incremental delivery.
-//!
-//! Includes minimal public-API prototypes of the three follow-up extensions
-//! this mechanism is designed for:
-//! 1. Parse and validation cache (`DocumentCache`)
-//! 2. Persisted operations / APQ with allow-list mode (`PersistedOperations`)
-//! 3. Per-request span recorder (`SpanRecorder`, Apollo `ftv1` / OpenTelemetry style)
 
-use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use artemis_core::{
-    BoxFuture, ExecuteAction, ExecuteContext, ExecutionInfo, ExecutionRequest, ExecutionResponse,
-    FieldError, FieldInstrumentationContext, FieldWrapContext, FieldWrapper, GraphQLError,
-    Instrumentation, InstrumentationPhases, MaxDepthInstrumentation, NextExecute, NextField,
-    NextParse, NextSubscribe, NextValidate, OrderedMap, ParseContext, ParseResult, PathSegment,
-    RequestAction, RequestContext, RequestEndContext, ResolveFuture, Schema, SchemaBuilder, Stream,
-    SubscribeContext, ValidateContext, ValidateResult, ValidationCacheability, Value, execute,
-    execute_document, execute_incremental, subscribe, subscription,
+    BoxFuture, DocumentCache, ExecuteAction, ExecuteContext, ExecutionInfo, ExecutionRequest,
+    ExecutionResponse, FieldError, FieldInstrumentationContext, FieldWrapContext, FieldWrapper,
+    GraphQLError, Instrumentation, InstrumentationPhases, NextExecute, NextField, NextParse,
+    NextSubscribe, NextValidate, OperationManifest, OrderedMap, ParseContext, ParseResult,
+    PathSegment, PersistedOperations, RequestAction, RequestContext, RequestEndContext,
+    ResolveFuture, Schema, SchemaBuilder, Stream, SubscribeContext, TrustedOperationsConfig,
+    ValidateContext, ValidateResult, ValidationCacheability, Value, execute, execute_document,
+    execute_incremental, sha256_hex, subscribe, subscription,
 };
 use artemis_parser as ast;
 use tokio::sync::Notify;
@@ -92,72 +86,6 @@ fn simple_schema() -> Schema {
         .expect("valid schema")
 }
 
-// ===========================================================================
-// 1. Follow-up prototype: Parse & Validation Cache
-// ===========================================================================
-
-#[derive(Default)]
-struct DocumentCache {
-    entries: RwLock<HashMap<String, Arc<ast::Document>>>,
-    hits: AtomicUsize,
-    misses: AtomicUsize,
-    /// When `false`, caches only the parsed AST and still runs validation.
-    skip_validation_on_hit: bool,
-}
-
-impl DocumentCache {
-    fn new(skip_validation_on_hit: bool) -> Self {
-        Self {
-            entries: RwLock::new(HashMap::new()),
-            hits: AtomicUsize::new(0),
-            misses: AtomicUsize::new(0),
-            skip_validation_on_hit,
-        }
-    }
-}
-
-impl Instrumentation for DocumentCache {
-    fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
-        if let Some(doc) = self.entries.read().unwrap().get(ctx.source) {
-            self.hits.fetch_add(1, Ordering::SeqCst);
-            return if self.skip_validation_on_hit {
-                ParseResult::Validated(Arc::clone(doc))
-            } else {
-                ParseResult::Parsed(Arc::clone(doc))
-            };
-        }
-        self.misses.fetch_add(1, Ordering::SeqCst);
-        let parsed = next.run(ctx);
-        if !self.skip_validation_on_hit
-            && let Some(doc) = parsed.document()
-        {
-            self.entries
-                .write()
-                .unwrap()
-                .insert(ctx.source.to_owned(), Arc::clone(doc));
-        }
-        parsed
-    }
-
-    fn wrap_validate<'a>(
-        &'a self,
-        ctx: ValidateContext<'a>,
-        next: NextValidate<'a>,
-    ) -> ValidateResult {
-        let result = next.run(ctx);
-        if self.skip_validation_on_hit
-            && result.is_ok()
-            && let (Some(source), Some(doc)) = (ctx.source, ctx.document_arc())
-        {
-            self.entries
-                .write()
-                .unwrap()
-                .insert(source.to_owned(), Arc::clone(doc));
-        }
-        result
-    }
-}
-
 #[derive(Default)]
 struct PhaseCounter {
     parse: AtomicUsize,
@@ -183,311 +111,8 @@ impl Instrumentation for PhaseCounter {
     }
 }
 
-#[tokio::test]
-async fn parse_and_validation_cache_skips_both_phases_on_hit_and_skips_invalid_docs() {
-    let schema = simple_schema();
-    let cache = Arc::new(DocumentCache::new(true));
-    let inner_counter = Arc::new(PhaseCounter::default());
-    let depth_limit = Arc::new(MaxDepthInstrumentation::new(2));
-
-    let make_req = |q: &str| {
-        ExecutionRequest::new(q)
-            .instrumentation(cache.clone())
-            .instrumentation(inner_counter.clone())
-            .instrumentation(depth_limit.clone())
-    };
-
-    // 1. Valid query: miss -> parses, validates (including MaxDepth), caches.
-    let r1 = execute(&schema, make_req("{ hello }")).await;
-    assert_eq!(r1.to_json_string(), r#"{"data":{"hello":"Hello, world!"}}"#);
-    assert_eq!(cache.misses.load(Ordering::SeqCst), 1);
-    assert_eq!(cache.hits.load(Ordering::SeqCst), 0);
-    assert_eq!(inner_counter.parse.load(Ordering::SeqCst), 1);
-    assert_eq!(inner_counter.validate.load(Ordering::SeqCst), 1);
-    assert_eq!(inner_counter.execute.load(Ordering::SeqCst), 1);
-
-    // 2. Same query: hit -> skips BOTH parse and validate!
-    let r2 = execute(&schema, make_req("{ hello }")).await;
-    assert_eq!(r2.to_json_string(), r#"{"data":{"hello":"Hello, world!"}}"#);
-    assert_eq!(cache.hits.load(Ordering::SeqCst), 1);
-    assert_eq!(inner_counter.parse.load(Ordering::SeqCst), 1);
-    assert_eq!(inner_counter.validate.load(Ordering::SeqCst), 1);
-    assert_eq!(inner_counter.execute.load(Ordering::SeqCst), 2);
-
-    // 3. Invalid query (exceeds MaxDepth): must NOT be cached.
-    let deep = "{ nested { child { value } } }";
-    let r3 = execute(&schema, make_req(deep)).await;
-    assert!(r3.data.is_none());
-    assert!(
-        r3.errors[0]
-            .message
-            .contains("exceeds maximum allowed depth")
-    );
-    let r4 = execute(&schema, make_req(deep)).await;
-    assert!(r4.data.is_none());
-    assert_eq!(
-        cache.hits.load(Ordering::SeqCst),
-        1,
-        "rejected doc must not be cached"
-    );
-    assert_eq!(cache.misses.load(Ordering::SeqCst), 3);
-
-    // 4. Schema validation error: must NOT be cached.
-    let bad = "{ doesNotExist }";
-    let r5 = execute(&schema, make_req(bad)).await;
-    assert!(r5.data.is_none());
-    assert!(!cache.entries.read().unwrap().contains_key(bad));
-}
-
-#[tokio::test]
-async fn parse_only_cache_still_runs_validation_on_hit() {
-    let schema = simple_schema();
-    let cache = Arc::new(DocumentCache::new(false));
-    let inner = Arc::new(PhaseCounter::default());
-
-    let make_req = || {
-        ExecutionRequest::new("{ hello }")
-            .instrumentation(cache.clone())
-            .instrumentation(inner.clone())
-    };
-
-    let r1 = execute(&schema, make_req()).await;
-    assert!(r1.is_ok());
-    let r2 = execute(&schema, make_req()).await;
-    assert!(r2.is_ok());
-
-    assert_eq!(cache.hits.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        inner.parse.load(Ordering::SeqCst),
-        1,
-        "parse skipped on hit"
-    );
-    assert_eq!(
-        inner.validate.load(Ordering::SeqCst),
-        2,
-        "validate still runs"
-    );
-}
-
 // ===========================================================================
-// 2. Follow-up prototype: Persisted Operations & APQ (with allow-list mode)
-// ===========================================================================
-
-fn toy_hash(s: &str) -> String {
-    // Simple deterministic FNV-1a hex digest (no extra crate dependency).
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in s.as_bytes() {
-        h ^= u64::from(*b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    format!("{h:016x}")
-}
-
-struct PendingApq {
-    hash: String,
-    query: String,
-}
-
-struct PersistedOperations {
-    store: RwLock<HashMap<String, String>>,
-    allow_list_only: bool,
-}
-
-impl PersistedOperations {
-    fn apq() -> Self {
-        Self {
-            store: RwLock::new(HashMap::new()),
-            allow_list_only: false,
-        }
-    }
-
-    fn allow_list(entries: impl IntoIterator<Item = (String, String)>) -> Self {
-        Self {
-            store: RwLock::new(entries.into_iter().collect()),
-            allow_list_only: true,
-        }
-    }
-}
-
-impl Instrumentation for PersistedOperations {
-    fn on_request_start(&self, ctx: &mut RequestContext<'_>) -> RequestAction {
-        let pq_hash = ctx
-            .extensions()
-            .get("persistedQuery")
-            .and_then(Value::as_object)
-            .and_then(|m| m.get("sha256Hash"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-
-        match (pq_hash, ctx.query().is_empty()) {
-            (Some(hash), true) => {
-                if let Some(doc) = self.store.read().unwrap().get(&hash) {
-                    ctx.set_query(doc.clone());
-                    RequestAction::Continue
-                } else {
-                    RequestAction::Respond(ExecutionResponse::from_errors(vec![
-                        GraphQLError::new("PersistedQueryNotFound")
-                            .with_extension("code", Value::from("PERSISTED_QUERY_NOT_FOUND")),
-                    ]))
-                }
-            }
-            (Some(hash), false) => {
-                if self.allow_list_only {
-                    return RequestAction::Respond(ExecutionResponse::from_errors(vec![
-                        GraphQLError::new("PersistedQueryOnly")
-                            .with_extension("code", Value::from("PERSISTED_QUERY_ONLY")),
-                    ]));
-                }
-                if toy_hash(ctx.query()) != hash {
-                    return RequestAction::Respond(ExecutionResponse::from_errors(vec![
-                        GraphQLError::new("provided sha does not match query"),
-                    ]));
-                }
-                ctx.set_state(PendingApq {
-                    hash,
-                    query: ctx.query().to_owned(),
-                });
-                RequestAction::Continue
-            }
-            (None, _) if self.allow_list_only => {
-                RequestAction::Respond(ExecutionResponse::from_errors(vec![
-                    GraphQLError::new("PersistedQueryOnly")
-                        .with_extension("code", Value::from("PERSISTED_QUERY_ONLY")),
-                ]))
-            }
-            (None, _) => RequestAction::Continue,
-        }
-    }
-
-    fn wrap_validate<'a>(
-        &'a self,
-        ctx: ValidateContext<'a>,
-        next: NextValidate<'a>,
-    ) -> ValidateResult {
-        let res = next.run(ctx);
-        if res.is_ok()
-            && let Some(pending) = ctx.state::<PendingApq>()
-        {
-            self.store
-                .write()
-                .unwrap()
-                .insert(pending.hash.clone(), pending.query.clone());
-        }
-        res
-    }
-}
-
-fn apq_extension(hash: &str) -> Value {
-    Value::object([("sha256Hash", Value::from(hash))])
-}
-
-#[tokio::test]
-async fn apq_lookup_registration_and_composition_with_document_cache() {
-    let schema = simple_schema();
-    let apq = Arc::new(PersistedOperations::apq());
-    let cache = Arc::new(DocumentCache::new(true));
-    let inner = Arc::new(PhaseCounter::default());
-
-    let query = "{ hello(name: \"APQ\") }";
-    let hash = toy_hash(query);
-
-    // 1. Hash-only miss -> PersistedQueryNotFound before parse/validate/execute!
-    let miss = execute(
-        &schema,
-        ExecutionRequest::new("")
-            .extension("persistedQuery", apq_extension(&hash))
-            .instrumentation(apq.clone())
-            .instrumentation(cache.clone())
-            .instrumentation(inner.clone()),
-    )
-    .await;
-    assert!(miss.data.is_none());
-    assert_eq!(miss.errors[0].message, "PersistedQueryNotFound");
-    assert_eq!(
-        miss.errors[0].extensions.get("code"),
-        Some(&Value::from("PERSISTED_QUERY_NOT_FOUND"))
-    );
-    assert_eq!(inner.parse.load(Ordering::SeqCst), 0);
-    assert_eq!(inner.validate.load(Ordering::SeqCst), 0);
-    assert_eq!(inner.execute.load(Ordering::SeqCst), 0);
-
-    // 2. Register with query + hash -> parses, validates, registers in APQ + caches doc.
-    let reg = execute(
-        &schema,
-        ExecutionRequest::new(query)
-            .extension("persistedQuery", apq_extension(&hash))
-            .instrumentation(apq.clone())
-            .instrumentation(cache.clone())
-            .instrumentation(inner.clone()),
-    )
-    .await;
-    assert_eq!(reg.to_json_string(), r#"{"data":{"hello":"Hello, APQ!"}}"#);
-    assert_eq!(inner.parse.load(Ordering::SeqCst), 1);
-    assert_eq!(inner.validate.load(Ordering::SeqCst), 1);
-
-    // 3. Hash-only hit -> APQ substitutes query, DocumentCache serves cached validated AST!
-    let hit = execute(
-        &schema,
-        ExecutionRequest::new("")
-            .extension("persistedQuery", apq_extension(&hash))
-            .instrumentation(apq.clone())
-            .instrumentation(cache.clone())
-            .instrumentation(inner.clone()),
-    )
-    .await;
-    assert_eq!(hit.to_json_string(), r#"{"data":{"hello":"Hello, APQ!"}}"#);
-    assert_eq!(cache.hits.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        inner.parse.load(Ordering::SeqCst),
-        1,
-        "parse skipped via cache"
-    );
-    assert_eq!(
-        inner.validate.load(Ordering::SeqCst),
-        1,
-        "validate skipped via cache"
-    );
-    assert_eq!(inner.execute.load(Ordering::SeqCst), 2);
-}
-
-#[tokio::test]
-async fn persisted_operations_allow_list_rejects_arbitrary_documents() {
-    let schema = simple_schema();
-    let allowed_query = "{ hello }";
-    let allowed_hash = toy_hash(allowed_query);
-    let allow = Arc::new(PersistedOperations::allow_list([(
-        allowed_hash.clone(),
-        allowed_query.to_owned(),
-    )]));
-    let inner = Arc::new(PhaseCounter::default());
-
-    // Arbitrary document refused before parse.
-    let refused = execute(
-        &schema,
-        ExecutionRequest::new("{ secret }")
-            .instrumentation(allow.clone())
-            .instrumentation(inner.clone()),
-    )
-    .await;
-    assert!(refused.data.is_none());
-    assert_eq!(refused.errors[0].message, "PersistedQueryOnly");
-    assert_eq!(inner.parse.load(Ordering::SeqCst), 0);
-
-    // Allow-listed hash succeeds.
-    let ok = execute(
-        &schema,
-        ExecutionRequest::new("")
-            .extension("persistedQuery", apq_extension(&allowed_hash))
-            .instrumentation(allow.clone())
-            .instrumentation(inner.clone()),
-    )
-    .await;
-    assert_eq!(ok.to_json_string(), r#"{"data":{"hello":"Hello, world!"}}"#);
-    assert_eq!(inner.parse.load(Ordering::SeqCst), 1);
-}
-
-// ===========================================================================
-// 3. Follow-up prototype: Per-request Span Recorder (`ftv1` / OpenTelemetry)
+// 1. Per-request Span Recorder (`ftv1` / OpenTelemetry)
 // ===========================================================================
 
 /// Simulates an HTTP header placed in `RequestData` by the transport.
@@ -1365,18 +990,22 @@ impl Instrumentation for SubscribeInterceptor {
 async fn subscription_supports_apq_wrap_subscribe_per_event_hooks_and_lifecycle() {
     let schema = simple_schema();
     let sub_query = "subscription { ticks(count: 2) }";
-    let sub_hash = toy_hash(sub_query);
-    let allow = Arc::new(PersistedOperations::allow_list([(
-        sub_hash.clone(),
-        sub_query.to_owned(),
-    )]));
+    let sub_hash = sha256_hex(sub_query.as_bytes());
+    let manifest = OperationManifest::new().hashed_operation(sub_query);
+    let allow = Arc::new(PersistedOperations::trusted(
+        TrustedOperationsConfig::allow_list(manifest),
+    ));
+    let apq_ext = Value::object([
+        ("version", Value::Int(1)),
+        ("sha256Hash", Value::from(sub_hash)),
+    ]);
 
     // 1. Short-circuit rejection in `wrap_subscribe`: `on_request_end` sees error response.
     let log = Arc::new(Mutex::new(Vec::new()));
     let rejected = subscribe(
         &schema,
         ExecutionRequest::new("")
-            .extension("persistedQuery", apq_extension(&sub_hash))
+            .extension("persistedQuery", apq_ext.clone())
             .instrumentation(Arc::new(RecordingExtension::new(
                 "A",
                 Arc::clone(&log),
@@ -1402,7 +1031,7 @@ async fn subscription_supports_apq_wrap_subscribe_per_event_hooks_and_lifecycle(
     let mut stream = subscribe(
         &schema,
         ExecutionRequest::new("")
-            .extension("persistedQuery", apq_extension(&sub_hash))
+            .extension("persistedQuery", apq_ext)
             .instrumentation(Arc::new(RecordingExtension::new(
                 "A",
                 Arc::clone(&log),
@@ -1523,7 +1152,7 @@ async fn subscription_drop_mid_event_cancels_execute_then_request() {
 async fn incremental_delivery_runs_wrapping_hooks_per_unit_and_shares_request_state() {
     let schema = simple_schema();
     let query = "{ hello ... @defer(label: \"d\") { asyncGreeting } items @stream(initialCount: 1, label: \"s\") { label } }";
-    let cache = Arc::new(DocumentCache::new(true));
+    let cache = Arc::new(DocumentCache::default());
     let tracer = Arc::new(SpanRecorder);
 
     let mut stream = execute_incremental(
@@ -1586,7 +1215,7 @@ async fn incremental_delivery_runs_wrapping_hooks_per_unit_and_shares_request_st
     .await
     .expect("second incremental stream");
     while stream2.next().await.is_some() {}
-    assert_eq!(cache.hits.load(Ordering::SeqCst), 1);
+    assert_eq!(cache.stats().hits, 1);
 }
 
 #[tokio::test]

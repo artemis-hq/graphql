@@ -183,9 +183,8 @@ impl FieldWrapper for CountingPassThroughWrapper {
     ) -> ResolveFuture<'a> {
         let call = self.wrap_calls.fetch_add(1, Ordering::SeqCst);
         if self.expire_on_call == Some(call) {
-            while !ctx.resolve.is_cancelled() {
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            crate::common::sleep_past_deadline(ctx.resolve.deadline());
+            assert!(ctx.resolve.is_cancelled());
         }
         next.resolve(ctx)
     }
@@ -262,7 +261,7 @@ async fn wf2_wrapped_list_sync_loop_stops_on_cooperative_cancellation() {
         &schema,
         ExecutionRequest::new("{ items { a b } }")
             .instrumentation(wrapper)
-            .timeout(Some(Duration::from_millis(80))),
+            .timeout(Some(Duration::from_millis(10))),
     )
     .await;
 
@@ -320,9 +319,8 @@ async fn wf3_wrapped_list_async_tail_stops_on_cooperative_cancellation() {
         .sync_resolver("Item", "b", move |ctx| {
             let n = b_calls.fetch_add(1, Ordering::SeqCst);
             if n == 0 {
-                while !ctx.is_cancelled() {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
+                crate::common::sleep_past_deadline(ctx.deadline());
+                assert!(ctx.is_cancelled());
             }
             Ok(Value::from("sync-b"))
         })
@@ -341,7 +339,7 @@ async fn wf3_wrapped_list_async_tail_stops_on_cooperative_cancellation() {
         &schema,
         ExecutionRequest::new("{ items { a b } }")
             .instrumentation(wrapper)
-            .timeout(Some(Duration::from_millis(80))),
+            .timeout(Some(Duration::from_millis(10))),
     )
     .await;
 
@@ -444,9 +442,8 @@ async fn wf4a_execute_field_wrapped_stops_on_cooperative_cancellation() {
         .sync_resolver("Box", "val", move |ctx| {
             let n = vc.fetch_add(1, Ordering::SeqCst);
             if n == 0 {
-                while !ctx.is_cancelled() {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
+                crate::common::sleep_past_deadline(ctx.deadline());
+                assert!(ctx.is_cancelled());
             }
             Ok(Value::from("ok"))
         })
@@ -462,7 +459,7 @@ async fn wf4a_execute_field_wrapped_stops_on_cooperative_cancellation() {
             .instrumentation(Arc::new(BoxValOnlyWrapper {
                 wrap_calls: Arc::clone(&wrap_calls),
             }))
-            .timeout(Some(Duration::from_millis(80))),
+            .timeout(Some(Duration::from_millis(10))),
     )
     .await;
 
@@ -480,118 +477,75 @@ async fn wf4a_execute_field_wrapped_stops_on_cooperative_cancellation() {
 }
 
 /// Trace (`spec/WrappedField.tla`, `NoAbstractListWorkWhenCancelled`):
-/// `complete_abstract_list_step` omits `ctx.is_cancelled()` in its item loop;
-/// after item 0 expires the timeout, items 1..5 must NOT run `resolve_type` or
-/// item resolvers.
+/// `complete_abstract_list_step` (both owned and `ValueInput::Borrowed` arms)
+/// checks `ctx.is_cancelled()` in its item loop; after item 0 expires the
+/// timeout, items 1..5 must NOT run `resolve_type` or item resolvers.
 #[tokio::test]
 async fn wf4b_abstract_list_stops_on_cooperative_cancellation() {
-    let type_resolve_calls = Arc::new(AtomicUsize::new(0));
-    let trc = Arc::clone(&type_resolve_calls);
-    let val_calls = Arc::new(AtomicUsize::new(0));
-    let vc = Arc::clone(&val_calls);
+    for (label, borrowed) in [("owned", false), ("borrowed", true)] {
+        let type_resolve_calls = Arc::new(AtomicUsize::new(0));
+        let trc = Arc::clone(&type_resolve_calls);
+        let val_calls = Arc::new(AtomicUsize::new(0));
+        let vc = Arc::clone(&val_calls);
 
-    let schema = SchemaBuilder::new()
-        .add_sdl(
-            r"
-            interface Node { id: ID! }
-            type Item implements Node { id: ID! val: String! }
-            type Query { nodes: [Node!]! }
-            ",
-        )
-        .type_resolver_impl("Node", CountingItemTypeResolver(trc))
-        .sync_resolver("Query", "nodes", |_| {
-            let items: Vec<Value> = (0..5)
-                .map(|i| Value::object([("id", Value::from(format!("{i}")))]))
-                .collect();
-            Ok(Value::List(items))
-        })
-        .sync_resolver("Item", "val", move |ctx| {
-            let n = vc.fetch_add(1, Ordering::SeqCst);
-            if n == 0 {
-                while !ctx.is_cancelled() {
-                    std::thread::sleep(Duration::from_millis(1));
+        let items = || {
+            Value::List(
+                (0..5)
+                    .map(|i| Value::object([("id", Value::from(format!("{i}")))]))
+                    .collect(),
+            )
+        };
+        let schema = SchemaBuilder::new()
+            .add_sdl(
+                r"
+                interface Node { id: ID! }
+                type Item implements Node { id: ID! val: String! }
+                type Container { nodes: [Node!]! }
+                type Query { nodes: [Node!]! container: Container! }
+                ",
+            )
+            .type_resolver_impl("Node", CountingItemTypeResolver(trc))
+            .sync_resolver("Query", "nodes", move |_| Ok(items()))
+            .sync_resolver("Query", "container", move |_| {
+                Ok(Value::object([("nodes", items())]))
+            })
+            .sync_resolver("Item", "val", move |ctx| {
+                let n = vc.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    crate::common::sleep_past_deadline(ctx.deadline());
+                    assert!(ctx.is_cancelled());
                 }
-            }
-            Ok(Value::from("ok"))
-        })
-        .build()
-        .expect("valid schema");
+                Ok(Value::from("ok"))
+            })
+            .build()
+            .expect("valid schema");
 
-    let resp = execute(
-        &schema,
-        ExecutionRequest::new("{ nodes { ... on Item { id val } } }")
-            .timeout(Some(Duration::from_millis(80))),
-    )
-    .await;
-
-    assert!(is_timeout_response(&resp), "expected timeout: {resp:?}");
-    assert_eq!(
-        type_resolve_calls.load(Ordering::SeqCst),
-        1,
-        "complete_abstract_list_step must stop resolving abstract members after cancellation"
-    );
-    assert_eq!(
-        val_calls.load(Ordering::SeqCst),
-        1,
-        "complete_abstract_list_step must stop invoking item resolvers after cancellation"
-    );
-}
-
-/// Exercises the `ValueInput::Borrowed` arm of `complete_abstract_list_step`
-/// (default-resolved list field on a parent object) under cooperative cancellation.
-#[tokio::test]
-async fn wf4b_abstract_list_borrowed_stops_on_cooperative_cancellation() {
-    let type_resolve_calls = Arc::new(AtomicUsize::new(0));
-    let trc = Arc::clone(&type_resolve_calls);
-    let val_calls = Arc::new(AtomicUsize::new(0));
-    let vc = Arc::clone(&val_calls);
-
-    let schema = SchemaBuilder::new()
-        .add_sdl(
-            r"
-            interface Node { id: ID! }
-            type Item implements Node { id: ID! val: String! }
-            type Container { nodes: [Node!]! }
-            type Query { container: Container! }
-            ",
+        let query = if borrowed {
+            "{ container { nodes { ... on Item { id val } } } }"
+        } else {
+            "{ nodes { ... on Item { id val } } }"
+        };
+        let resp = execute(
+            &schema,
+            ExecutionRequest::new(query).timeout(Some(Duration::from_millis(10))),
         )
-        .type_resolver_impl("Node", CountingItemTypeResolver(trc))
-        .sync_resolver("Query", "container", |_| {
-            let items: Vec<Value> = (0..5)
-                .map(|i| Value::object([("id", Value::from(format!("{i}")))]))
-                .collect();
-            Ok(Value::object([("nodes", Value::List(items))]))
-        })
-        .sync_resolver("Item", "val", move |ctx| {
-            let n = vc.fetch_add(1, Ordering::SeqCst);
-            if n == 0 {
-                while !ctx.is_cancelled() {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            }
-            Ok(Value::from("ok"))
-        })
-        .build()
-        .expect("valid schema");
+        .await;
 
-    let resp = execute(
-        &schema,
-        ExecutionRequest::new("{ container { nodes { ... on Item { id val } } } }")
-            .timeout(Some(Duration::from_millis(80))),
-    )
-    .await;
-
-    assert!(is_timeout_response(&resp), "expected timeout: {resp:?}");
-    assert_eq!(
-        type_resolve_calls.load(Ordering::SeqCst),
-        1,
-        "borrowed complete_abstract_list_step must stop resolving abstract members after cancellation"
-    );
-    assert_eq!(
-        val_calls.load(Ordering::SeqCst),
-        1,
-        "borrowed complete_abstract_list_step must stop invoking item resolvers after cancellation"
-    );
+        assert!(
+            is_timeout_response(&resp),
+            "{label}: expected timeout: {resp:?}"
+        );
+        assert_eq!(
+            type_resolve_calls.load(Ordering::SeqCst),
+            1,
+            "{label}: complete_abstract_list_step must stop resolving abstract members after cancellation"
+        );
+        assert_eq!(
+            val_calls.load(Ordering::SeqCst),
+            1,
+            "{label}: complete_abstract_list_step must stop invoking item resolvers after cancellation"
+        );
+    }
 }
 
 /// Verifies `NextFieldDispatch::EagerSyncLayer` (default property lookup with

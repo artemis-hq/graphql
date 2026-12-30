@@ -554,7 +554,7 @@ pub(super) fn precompile_object_children<'a>(
     if max_depth == 0 {
         return;
     }
-    let has_inst = ctx.has_field_hooks;
+    let has_inst = ctx.has_field_hooks();
     for cf in collected.iter_mut() {
         if cf.is_introspection {
             continue;

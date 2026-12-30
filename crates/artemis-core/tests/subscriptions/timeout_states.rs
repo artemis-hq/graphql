@@ -5,41 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use artemis_core::{
-    Cancellation, ExecutionRequest, Instrumentation, RequestAction, RequestContext,
-    RequestEndContext, SchemaBuilder, Value, is_timeout_response, subscribe,
+    ExecutionRequest, Instrumentation, SchemaBuilder, Value, is_timeout_response, subscribe,
 };
 
-use crate::common::TokioTimer;
-
-struct ObserveCancelOnCancelHook {
-    hook_saw_cancelled: Arc<AtomicBool>,
-}
-
-impl Instrumentation for ObserveCancelOnCancelHook {
-    fn on_request_start(&self, _ctx: &mut RequestContext<'_>) -> RequestAction {
-        RequestAction::Continue
-    }
-
-    fn on_request_cancelled(&self, ctx: &RequestEndContext<'_>) {
-        let cancelled = ctx
-            .data()
-            .get::<Cancellation>()
-            .is_some_and(Cancellation::is_cancelled);
-        self.hook_saw_cancelled.store(cancelled, Ordering::SeqCst);
-    }
-}
-
-struct DropCancelObserver {
-    cancel: Cancellation,
-    saw_cancelled: Arc<AtomicBool>,
-}
-
-impl Drop for DropCancelObserver {
-    fn drop(&mut self) {
-        self.saw_cancelled
-            .store(self.cancel.is_cancelled(), Ordering::SeqCst);
-    }
-}
+use crate::common::{DropCancelObserver, ObserveCancelOnCancelHook, TokioTimer};
 
 #[tokio::test(start_paused = true)]
 async fn st3_subscribe_setup_timeout_cancels_before_dropping_resolver_and_hooks() {

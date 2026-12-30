@@ -169,41 +169,41 @@ impl GraphQLError {
             sink.push_str(",\"locations\":[");
             for (i, loc) in self.locations.iter().enumerate() {
                 if i > 0 {
-                    sink.push_ascii(b',');
+                    sink.push_comma();
                 }
                 sink.push_str("{\"line\":");
                 sink.write_usize(loc.line);
                 sink.push_str(",\"column\":");
                 sink.write_usize(loc.column);
-                sink.push_ascii(b'}');
+                sink.push_rbrace();
             }
-            sink.push_ascii(b']');
+            sink.push_rbracket();
         }
         if !self.path.is_empty() {
             sink.push_str(",\"path\":[");
             for (i, seg) in self.path.iter().enumerate() {
                 if i > 0 {
-                    sink.push_ascii(b',');
+                    sink.push_comma();
                 }
                 match seg {
                     PathSegment::Field(name) => sink.write_json_string(name),
                     PathSegment::Index(idx) => sink.write_usize(*idx),
                 }
             }
-            sink.push_ascii(b']');
+            sink.push_rbracket();
         }
         if !self.extensions.is_empty() {
             sink.push_str(",\"extensions\":{");
             for (i, (k, v)) in self.extensions.iter().enumerate() {
                 if i > 0 {
-                    sink.push_ascii(b',');
+                    sink.push_comma();
                 }
                 sink.write_json_key_colon(k);
                 sink.write_value(v);
             }
-            sink.push_ascii(b'}');
+            sink.push_rbrace();
         }
-        sink.push_ascii(b'}');
+        sink.push_rbrace();
     }
 }
 

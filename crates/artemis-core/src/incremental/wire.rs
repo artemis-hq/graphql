@@ -327,7 +327,7 @@ impl IncrementalParts {
     pub(crate) fn write_json<O: JsonOut>(&self, sink: &mut JsonSink<'_, O>, mut first: bool) {
         let mut sep = |sink: &mut JsonSink<'_, O>| {
             if !first {
-                sink.push_ascii(b',');
+                sink.push_comma();
             }
             first = false;
         };
@@ -336,7 +336,7 @@ impl IncrementalParts {
             sink.push_str("\"pending\":[");
             for (i, p) in self.pending.iter().enumerate() {
                 if i > 0 {
-                    sink.push_ascii(b',');
+                    sink.push_comma();
                 }
                 sink.push_str("{\"id\":");
                 sink.write_json_string(&p.id);
@@ -346,16 +346,16 @@ impl IncrementalParts {
                     sink.push_str(",\"label\":");
                     sink.write_json_string(label);
                 }
-                sink.push_ascii(b'}');
+                sink.push_rbrace();
             }
-            sink.push_ascii(b']');
+            sink.push_rbracket();
         }
         if !self.incremental.is_empty() {
             sep(sink);
             sink.push_str("\"incremental\":[");
             for (i, r) in self.incremental.iter().enumerate() {
                 if i > 0 {
-                    sink.push_ascii(b',');
+                    sink.push_comma();
                 }
                 match r {
                     IncrementalResult::Defer {
@@ -380,31 +380,31 @@ impl IncrementalParts {
                         sink.push_str(",\"items\":[");
                         for (j, item) in items.iter().enumerate() {
                             if j > 0 {
-                                sink.push_ascii(b',');
+                                sink.push_comma();
                             }
                             sink.write_value(item);
                         }
-                        sink.push_ascii(b']');
+                        sink.push_rbracket();
                         write_errors(sink, errors);
                     }
                 }
-                sink.push_ascii(b'}');
+                sink.push_rbrace();
             }
-            sink.push_ascii(b']');
+            sink.push_rbracket();
         }
         if !self.completed.is_empty() {
             sep(sink);
             sink.push_str("\"completed\":[");
             for (i, c) in self.completed.iter().enumerate() {
                 if i > 0 {
-                    sink.push_ascii(b',');
+                    sink.push_comma();
                 }
                 sink.push_str("{\"id\":");
                 sink.write_json_string(&c.id);
                 write_errors(sink, &c.errors);
-                sink.push_ascii(b'}');
+                sink.push_rbrace();
             }
-            sink.push_ascii(b']');
+            sink.push_rbracket();
         }
         sep(sink);
         sink.push_str(if self.has_next {
@@ -416,17 +416,17 @@ impl IncrementalParts {
 }
 
 fn write_path<O: JsonOut>(sink: &mut JsonSink<'_, O>, path: &[PathSegment]) {
-    sink.push_ascii(b'[');
+    sink.push_lbracket();
     for (i, seg) in path.iter().enumerate() {
         if i > 0 {
-            sink.push_ascii(b',');
+            sink.push_comma();
         }
         match seg {
             PathSegment::Field(name) => sink.write_json_string(name),
             PathSegment::Index(idx) => sink.write_usize(*idx),
         }
     }
-    sink.push_ascii(b']');
+    sink.push_rbracket();
 }
 
 fn write_errors<O: JsonOut>(sink: &mut JsonSink<'_, O>, errors: &[GraphQLError]) {
@@ -436,9 +436,9 @@ fn write_errors<O: JsonOut>(sink: &mut JsonSink<'_, O>, errors: &[GraphQLError])
     sink.push_str(",\"errors\":[");
     for (i, err) in errors.iter().enumerate() {
         if i > 0 {
-            sink.push_ascii(b',');
+            sink.push_comma();
         }
         err.write_json_into(sink);
     }
-    sink.push_ascii(b']');
+    sink.push_rbracket();
 }
