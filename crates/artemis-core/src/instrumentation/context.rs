@@ -45,6 +45,67 @@ impl ExecutionId {
     }
 }
 
+/// Explicit per-request [`DocumentCache`](crate::DocumentCache) lookup status
+/// recorded during the parse phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub(crate) enum DocumentCacheStatus {
+    /// No `DocumentCache` ran for this request, or the request terminated
+    /// before reaching a `DocumentCache` lookup.
+    #[default]
+    NotRun = 0,
+    /// `DocumentCache` looked up the query and missed.
+    Miss = 1,
+    /// `DocumentCache` served the validated document from cache.
+    Hit = 2,
+}
+
+impl DocumentCacheStatus {
+    /// Convert to the public `Option<bool>` representation:
+    /// `None` for `NotRun`, `Some(false)` for `Miss`, `Some(true)` for `Hit`.
+    #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) const fn into_option(self) -> Option<bool> {
+        match self {
+            Self::NotRun => None,
+            Self::Miss => Some(false),
+            Self::Hit => Some(true),
+        }
+    }
+}
+
+/// Event recorded by [`DocumentCache`](crate::DocumentCache) during the parse phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DocumentCacheEvent {
+    /// A `DocumentCache` lookup missed.
+    Miss,
+    /// A `DocumentCache` lookup hit and returned a cached validated AST.
+    Hit,
+}
+
+/// Pure transition table for per-request [`DocumentCacheStatus`].
+///
+/// `Hit` is sticky once any `DocumentCache` in the parse chain serves a cached
+/// document; an outer miss followed by an inner hit transitions `Miss -> Hit`.
+#[inline]
+#[deny(clippy::wildcard_enum_match_arm)]
+pub(crate) const fn document_cache_transition(
+    status: DocumentCacheStatus,
+    event: DocumentCacheEvent,
+) -> DocumentCacheStatus {
+    use DocumentCacheEvent as E;
+    use DocumentCacheStatus as S;
+    match status {
+        S::NotRun | S::Miss => match event {
+            E::Miss => S::Miss,
+            E::Hit => S::Hit,
+        },
+        S::Hit => match event {
+            E::Miss | E::Hit => S::Hit,
+        },
+    }
+}
+
 /// High-level execution metadata passed to [`Instrumentation::on_execute_start`],
 /// [`Instrumentation::on_execute_end`], [`Instrumentation::on_execute_cancelled`],
 /// and [`Instrumentation::wrap_execute`].
@@ -79,9 +140,23 @@ pub struct ExecutionInfo<'a> {
     pub(crate) extensions: &'a OrderedMap<String, Value>,
     pub(crate) request_state: Option<&'a (dyn Any + Send + Sync)>,
     pub(crate) is_incremental_followup: bool,
+    pub(crate) document_cache_status: DocumentCacheStatus,
 }
 
 impl<'a> ExecutionInfo<'a> {
+    /// Whether the parsed/validated document was served from a [`DocumentCache`](crate::DocumentCache).
+    ///
+    /// Returns `Some(true)` on a cache hit, `Some(false)` on a cache miss,
+    /// and `None` when no document cache ran for this request (for example when
+    /// no cache is configured, when [`crate::execute_document`] ran on a
+    /// pre-parsed AST, or when an outer hook such as
+    /// [`PersistedOperations`](crate::PersistedOperations) supplied the document
+    /// before the cache ran).
+    #[inline]
+    pub const fn document_cache_hit(&self) -> Option<bool> {
+        self.document_cache_status.into_option()
+    }
+
     /// Resolved name of the executing operation.
     ///
     /// Unlike [`ExecutionInfo::operation_name`] (the request's
@@ -913,6 +988,7 @@ pub struct RequestEndContext<'a> {
     pub(super) extensions: &'a OrderedMap<String, Value>,
     pub(super) state: Option<&'a (dyn Any + Send + Sync)>,
     pub(super) outcome: RequestOutcome<'a>,
+    pub(super) document_cache: DocumentCacheStatus,
 }
 
 impl<'a> RequestEndContext<'a> {
@@ -976,6 +1052,16 @@ impl<'a> RequestEndContext<'a> {
     #[inline]
     pub const fn operation_type(&self) -> Option<ast::OperationType> {
         self.outcome.operation_type()
+    }
+
+    /// Whether the parsed/validated document was served from a [`DocumentCache`](crate::DocumentCache).
+    ///
+    /// Returns `Some(true)` on a cache hit, `Some(false)` on a cache miss,
+    /// and `None` when no document cache ran for this request (or the request
+    /// terminated before lookup).
+    #[inline]
+    pub const fn document_cache_hit(&self) -> Option<bool> {
+        self.document_cache.into_option()
     }
 }
 
@@ -1535,6 +1621,15 @@ impl<'a> ExecuteContext<'a> {
     pub fn state<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
         self.info.state()
     }
+
+    /// Whether the parsed/validated document was served from a [`DocumentCache`](crate::DocumentCache).
+    ///
+    /// Returns `Some(true)` on a cache hit, `Some(false)` on a cache miss,
+    /// and `None` when no document cache ran for this request.
+    #[inline]
+    pub const fn document_cache_hit(&self) -> Option<bool> {
+        self.info.document_cache_hit()
+    }
 }
 
 /// Control flow returned by [`Instrumentation::wrap_execute`].
@@ -1733,5 +1828,32 @@ mod tests {
         }
         state2.on_hook_return(0, &res_outer);
         assert_eq!(state2.validated_by(), Some(0));
+    }
+
+    #[test]
+    fn document_cache_transition_covers_all_pairs_and_into_option() {
+        use DocumentCacheEvent as E;
+        use DocumentCacheStatus as S;
+
+        assert_eq!(S::NotRun.into_option(), None);
+        assert_eq!(S::Miss.into_option(), Some(false));
+        assert_eq!(S::Hit.into_option(), Some(true));
+
+        let table = [
+            (S::NotRun, E::Miss, S::Miss),
+            (S::NotRun, E::Hit, S::Hit),
+            (S::Miss, E::Miss, S::Miss),
+            (S::Miss, E::Hit, S::Hit),
+            (S::Hit, E::Miss, S::Hit),
+            (S::Hit, E::Hit, S::Hit),
+        ];
+        assert_eq!(table.len(), 6);
+        for (status, event, expected) in table {
+            assert_eq!(
+                document_cache_transition(status, event),
+                expected,
+                "mismatch for ({status:?}, {event:?})"
+            );
+        }
     }
 }

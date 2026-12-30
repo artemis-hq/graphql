@@ -13,9 +13,9 @@ use crate::executor::{
 };
 use crate::incremental::{Analysis, StreamTimeout, response_stream};
 use crate::instrumentation::{
-    ExecutionId, InstrumentationPhases, OwnedRequestHooks, PhaseMasks, RequestHookHandoff,
-    RequestHooks, RequestOutcome, RequestStates, narrow_started_masks, resolved_operation_name,
-    start_request_mut,
+    DocumentCacheStatus, ExecutionId, InstrumentationPhases, OwnedRequestHooks, PhaseMasks,
+    RequestHookHandoff, RequestHooks, RequestOutcome, RequestStates, narrow_started_masks,
+    resolved_operation_name, start_request_mut,
 };
 use crate::local_context::LocalContext;
 use crate::map::OrderedMap;
@@ -145,11 +145,13 @@ pub(crate) struct RequestHandoffParts {
 /// zero user-controlled `Drop` impls run before `OwnedRequestHooks` is live on
 /// the stack and `request` has no remaining drop glue at the caller's scope
 /// exit.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn handoff_to_owned_hooks<S: Deref<Target = Schema>>(
     schema: S,
     request: ExecutionRequest,
     states: RequestStates,
     request_mask: u64,
+    document_cache: DocumentCacheStatus,
     handoff: RequestHookHandoff,
 ) -> (OwnedRequestHooks<S>, RequestHandoffParts) {
     let (data, extensions, owned_instrumentations, parts, document_id) =
@@ -161,6 +163,7 @@ pub(crate) fn handoff_to_owned_hooks<S: Deref<Target = Schema>>(
         owned_instrumentations,
         states,
         request_mask,
+        document_cache,
         handoff,
     );
     drop(document_id);
@@ -226,12 +229,17 @@ pub(crate) fn parse_stream_document(
     masks: PhaseMasks,
     tracker: &mut TimedExecuteTracker<'_>,
     request_hooks: &mut Option<RequestHooks<'_>>,
-) -> Result<(ParsedDoc, Option<usize>), Box<ExecutionResponse>> {
+) -> Result<(ParsedDoc, Option<usize>, DocumentCacheStatus), Box<ExecutionResponse>> {
     if tracker.abort_if_cancelled(request_hooks) {
         return Err(Box::new(request_timeout_response()));
     }
+    let (parsed, document_cache) = parse_request(schema, request, states, masks);
+    if let Some(hooks) = request_hooks.as_mut() {
+        hooks.set_document_cache(document_cache);
+    }
     tracker
-        .on_parse_result(parse_request(schema, request, states, masks), request_hooks)
+        .on_parse_result(parsed, request_hooks)
+        .map(|(doc, validated_by)| (doc, validated_by, document_cache))
         .map_err(Box::new)
 }
 
@@ -325,6 +333,7 @@ pub(crate) async fn execute_single_instrumented_outcome(
     request: &ExecutionRequest,
     prepared: &PreparedOperation<'_>,
     started: &StartedRequest,
+    document_cache: DocumentCacheStatus,
     tracker: &mut TimedExecuteTracker<'_>,
 ) -> ExecuteOutcome {
     tracker.enter_execute();
@@ -342,6 +351,7 @@ pub(crate) async fn execute_single_instrumented_outcome(
         },
         request_states: &started.states,
         operation_name: request.operation_name.as_deref(),
+        document_cache,
     };
     execute_operation_with_phases_outcome(
         schema,
@@ -373,14 +383,21 @@ pub(crate) fn finish_incremental_stream<'s, S>(
     analysis: Analysis,
     states: RequestStates,
     masks: PhaseMasks,
+    document_cache: DocumentCacheStatus,
     handoff: RequestHookHandoff,
     timeout_handoff: Option<StreamTimeoutHandoff>,
 ) -> ResponseStream<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
 {
-    let (owned_hooks, parts) =
-        handoff_to_owned_hooks(schema, request, states, masks.request, handoff);
+    let (owned_hooks, parts) = handoff_to_owned_hooks(
+        schema,
+        request,
+        states,
+        masks.request,
+        document_cache,
+        handoff,
+    );
     finish_incremental_stream_from_parts(
         owned_hooks,
         parts,

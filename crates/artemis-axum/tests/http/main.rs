@@ -16,5 +16,6 @@ mod multipart_slabs;
 mod persisted_operations;
 mod persisted_states;
 mod response_headers;
+mod response_serialize;
 mod spec;
 mod timeout;

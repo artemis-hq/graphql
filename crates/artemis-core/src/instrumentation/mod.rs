@@ -9,14 +9,14 @@ mod next;
 mod runners;
 mod trait_def;
 
+pub(crate) use self::context::{
+    DocumentCacheEvent, DocumentCacheStatus, OwnedInstrumentations, ParseValidationState,
+    RequestRefOverrides, RequestStates, document_cache_transition, resolved_operation_name,
+};
 pub use self::context::{
     ExecuteAction, ExecuteContext, ExecutionId, ExecutionInfo, FieldInstrumentationContext,
     FieldWrapContext, ParseContext, ParseResult, RequestAction, RequestContext, RequestEndContext,
     RequestOutcome, SubscribeContext, ValidateContext, ValidateResult,
-};
-pub(crate) use self::context::{
-    OwnedInstrumentations, ParseValidationState, RequestRefOverrides, RequestStates,
-    resolved_operation_name,
 };
 pub use self::field_timing::{FieldTiming, FieldTimingInstrumentation};
 pub use self::max_complexity::{

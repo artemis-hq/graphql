@@ -106,8 +106,8 @@ use crate::executor::{
     has_any_field_callbacks, has_any_field_wrapper, index_fragments,
 };
 use crate::instrumentation::{
-    InstrumentationPhases, OwnedRequestHooks, PhaseMasks, RequestHookHandoff, RequestOutcome,
-    RequestStates, resolved_operation_name,
+    DocumentCacheStatus, InstrumentationPhases, OwnedRequestHooks, PhaseMasks, RequestHookHandoff,
+    RequestOutcome, RequestStates, resolved_operation_name,
 };
 use crate::local_context::LocalContext;
 use crate::map::OrderedMap;
@@ -199,7 +199,7 @@ where
     }
 
     let mut tracker = TimedExecuteTracker::new_parsing(request.data.get::<Cancellation>());
-    let (document, validated_by) = parse_stream_document(
+    let (document, validated_by, document_cache) = parse_stream_document(
         &schema,
         &request,
         &EMPTY_REQUEST_STATES,
@@ -239,6 +239,7 @@ where
             analysis,
             RequestStates::EMPTY,
             PhaseMasks::EMPTY,
+            document_cache,
             handoff,
             timeout_handoff,
         ));
@@ -272,6 +273,7 @@ enum IncrementalBranch {
         index: usize,
         variables: OrderedMap<String, Value>,
         analysis: Analysis,
+        document_cache: DocumentCacheStatus,
         handoff: RequestHookHandoff,
     },
     Single(Box<ExecutionResponse>),
@@ -289,6 +291,7 @@ async fn run_incremental_instrumented_setup(
             usize,
             OrderedMap<String, Value>,
             Analysis,
+            DocumentCacheStatus,
             RequestHookHandoff,
         ),
         Single(Box<ExecutionResponse>),
@@ -297,7 +300,7 @@ async fn run_incremental_instrumented_setup(
     let mut request_hooks = started.hooks(schema, request);
     let mut tracker = TimedExecuteTracker::new_parsing(request.data.get::<Cancellation>());
 
-    let (document, validated_by) = match parse_stream_document(
+    let (document, validated_by, document_cache) = match parse_stream_document(
         schema,
         request,
         &started.states,
@@ -331,7 +334,13 @@ async fn run_incremental_instrumented_setup(
                 )))
             } else if let Some(analysis) = analyse(schema, &prepared, &request.data) {
                 let handoff = tracker.handoff_stream(&mut request_hooks);
-                PrepStep::Incremental(prepared.index, prepared.variables, analysis, handoff)
+                PrepStep::Incremental(
+                    prepared.index,
+                    prepared.variables,
+                    analysis,
+                    document_cache,
+                    handoff,
+                )
             } else {
                 let outcome = execute_single_instrumented_outcome(
                     schema,
@@ -339,6 +348,7 @@ async fn run_incremental_instrumented_setup(
                     request,
                     &prepared,
                     started,
+                    document_cache,
                     &mut tracker,
                 )
                 .await;
@@ -359,12 +369,13 @@ async fn run_incremental_instrumented_setup(
 
     match step {
         PrepStep::Error(response) => IncrementalBranch::Error(response),
-        PrepStep::Incremental(index, variables, analysis, handoff) => {
+        PrepStep::Incremental(index, variables, analysis, document_cache, handoff) => {
             IncrementalBranch::Incremental {
                 document,
                 index,
                 variables,
                 analysis,
+                document_cache,
                 handoff,
             }
         }
@@ -394,6 +405,7 @@ where
             index,
             variables,
             analysis,
+            document_cache,
             handoff,
         } => Ok(finish_incremental_stream(
             schema,
@@ -404,6 +416,7 @@ where
             analysis,
             started.states,
             started.masks,
+            document_cache,
             handoff,
             timeout_handoff,
         )),
@@ -507,6 +520,7 @@ where
                 has_field_callbacks,
                 has_field_wrappers,
                 operation_name: operation_name.as_deref(),
+                document_cache: owned_hooks.document_cache(),
                 analysis: &analysis,
                 next_key: AtomicUsize::new(0),
                 general: probe.is_some_and(|p| p.force_general),

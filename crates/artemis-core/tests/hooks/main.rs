@@ -4,6 +4,7 @@
 mod common;
 
 mod cache_control_states;
+mod document_cache_hit;
 mod field_end_states;
 mod field_timing_sessions;
 mod field_wrapper_parent;

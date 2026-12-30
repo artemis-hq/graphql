@@ -40,8 +40,9 @@ use crate::incremental::plan::{
     build_plan, collect_tagged, directive_label,
 };
 use crate::instrumentation::{
-    ExecuteContext, ExecutionId, ExecutionInfo, FieldInstrumentationContext, FieldLayerStep,
-    FieldWrapContext, Instrumentation, RequestStates, run_execute_chain, run_field_layer_root,
+    DocumentCacheStatus, ExecuteContext, ExecutionId, ExecutionInfo, FieldInstrumentationContext,
+    FieldLayerStep, FieldWrapContext, Instrumentation, RequestStates, run_execute_chain,
+    run_field_layer_root,
 };
 use crate::local_context::{LocalContext, LocalContextTree, ResolvedListBuilder, ResolvedValue};
 use crate::map::OrderedMap;
@@ -74,6 +75,7 @@ pub(crate) struct OpCtx<'a> {
     pub(crate) has_field_callbacks: bool,
     pub(crate) has_field_wrappers: bool,
     pub(crate) operation_name: Option<&'a str>,
+    pub(crate) document_cache: DocumentCacheStatus,
     pub(crate) analysis: &'a Analysis,
     /// Allocates deferred fragment keys (unique within the response).
     pub(crate) next_key: AtomicUsize,
@@ -1473,6 +1475,7 @@ impl<'a> Unit<'a> {
             extensions: self.op.extensions,
             request_state: None,
             is_incremental_followup: self.is_followup,
+            document_cache_status: self.op.document_cache,
         }
     }
 

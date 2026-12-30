@@ -32,7 +32,7 @@ use crate::lifecycle::{
 };
 use crate::params;
 use crate::rejection::GraphQLRejection;
-use crate::response::reclaim_headers;
+use crate::response::{ResponseSerializeMetrics, reclaim_headers};
 
 /// The default request body limit: 2 MiB (axum's default as well).
 pub const DEFAULT_BODY_LIMIT: usize = 2 * 1024 * 1024;
@@ -54,6 +54,8 @@ pub(crate) type SyncBorrowedContextFn =
 pub(crate) type AsyncBorrowedContextFn =
     dyn Fn(&Parts, Request) -> BoxFuture<Result<Request, Response>> + Send + Sync;
 pub(crate) type ResponseHook = dyn Fn(&artemis_server::Response, &mut Response) + Send + Sync;
+pub(crate) type ResponseSerializeHook =
+    dyn Fn(&artemis_server::Response, &ResponseSerializeMetrics, &mut Response) + Send + Sync;
 
 #[derive(Clone)]
 pub(crate) enum ContextHook {
@@ -186,6 +188,70 @@ impl ResponseHooks {
     }
 }
 
+/// Configured response-serialization observation hooks for a [`GraphQL`] endpoint.
+#[derive(Clone)]
+pub(crate) enum ResponseSerializeHooks {
+    /// No serialization hooks registered (zero clock overhead fast path).
+    None,
+    /// Single serialization hook (no slice allocation).
+    One(Arc<ResponseSerializeHook>),
+    /// Multiple serialization hooks invoked in registration order.
+    Many(Arc<[Arc<ResponseSerializeHook>]>),
+}
+
+pub(crate) enum ResponseSerializeHookRegistration {
+    Replace(Arc<ResponseSerializeHook>),
+    Append(Arc<ResponseSerializeHook>),
+}
+
+impl ResponseSerializeHooks {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) fn register(self, event: ResponseSerializeHookRegistration) -> Self {
+        match self {
+            Self::None => match event {
+                ResponseSerializeHookRegistration::Replace(hook)
+                | ResponseSerializeHookRegistration::Append(hook) => Self::One(hook),
+            },
+            Self::One(first) => match event {
+                ResponseSerializeHookRegistration::Replace(hook) => Self::One(hook),
+                ResponseSerializeHookRegistration::Append(second) => {
+                    Self::Many(Arc::from([first, second]))
+                }
+            },
+            Self::Many(existing) => match event {
+                ResponseSerializeHookRegistration::Replace(hook) => Self::One(hook),
+                ResponseSerializeHookRegistration::Append(hook) => {
+                    Self::Many(append_arc_slice(&existing, hook))
+                }
+            },
+        }
+    }
+
+    #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) fn run(
+        &self,
+        gql: &artemis_server::Response,
+        metrics: &ResponseSerializeMetrics,
+        http_response: &mut Response,
+    ) {
+        match self {
+            Self::None => {}
+            Self::One(hook) => hook(gql, metrics, http_response),
+            Self::Many(hooks) => {
+                for hook in hooks.iter() {
+                    hook(gql, metrics, http_response);
+                }
+            }
+        }
+    }
+}
+
 fn append_arc_slice<T: Clone>(existing: &[T], item: T) -> Arc<[T]> {
     let mut next = Vec::with_capacity(existing.len() + 1);
     next.extend_from_slice(existing);
@@ -200,6 +266,7 @@ struct GraphQLConfig {
     timeout: Option<Duration>,
     context: ContextHooks,
     on_response: ResponseHooks,
+    on_response_serialized: ResponseSerializeHooks,
     #[cfg(feature = "graphiql")]
     graphiql: bool,
     multipart: bool,
@@ -362,6 +429,10 @@ impl fmt::Debug for GraphQL {
             .field("timeout", &c.timeout)
             .field("context", &!c.context.is_empty())
             .field("on_response", &!c.on_response.is_empty())
+            .field(
+                "on_response_serialized",
+                &!c.on_response_serialized.is_empty(),
+            )
             .field("multipart", &c.multipart)
             .field("shutdown", &c.shutdown.is_some());
         #[cfg(feature = "graphiql")]
@@ -384,6 +455,7 @@ impl GraphQL {
                 timeout: None,
                 context: ContextHooks::None,
                 on_response: ResponseHooks::None,
+                on_response_serialized: ResponseSerializeHooks::None,
                 #[cfg(feature = "graphiql")]
                 graphiql: true,
                 multipart: true,
@@ -736,6 +808,103 @@ impl GraphQL {
         })
     }
 
+    /// Set a hook invoked immediately after a single GraphQL HTTP response body
+    /// is encoded to JSON bytes, receiving timing and payload-size metrics
+    /// ([`ResponseSerializeMetrics`]).
+    ///
+    /// When no hook is registered (the default), response encoding takes an
+    /// untimed fast path with zero `Instant::now()` syscalls. Replaces any
+    /// previously registered serialization hooks; use
+    /// [`GraphQL::and_on_response_serialized`] to compose multiple hooks.
+    ///
+    /// Like [`GraphQL::on_response`], these hooks run only for single
+    /// (non-streamed) responses produced by execution — not for pre-execution
+    /// rejections, context hook `Err(response)` / timeouts, or
+    /// `text/event-stream` / `multipart/mixed` streams. They run before any
+    /// [`GraphQL::on_response`] / [`GraphQL::and_on_response`] hooks, with
+    /// `http_resp.status() == metrics.status` on entry.
+    ///
+    /// ```
+    /// # use artemis_axum::GraphQL;
+    /// # use artemis_server::Server;
+    /// use http::HeaderValue;
+    ///
+    /// # let server = Server::builder().sdl("type Query { ok: Boolean! }").query("ok", |_| Ok(true)).build().unwrap();
+    /// let graphql = GraphQL::new(server).on_response_serialized(|_gql, metrics, http_resp| {
+    ///     http_resp
+    ///         .headers_mut()
+    ///         .insert("x-encoded-bytes", HeaderValue::from(metrics.encoded_bytes));
+    /// });
+    /// # let _ = graphql;
+    /// ```
+    #[must_use]
+    pub fn on_response_serialized<F>(self, hook: F) -> Self
+    where
+        F: Fn(&artemis_server::Response, &ResponseSerializeMetrics, &mut Response)
+            + Send
+            + Sync
+            + 'static,
+    {
+        let hook: Arc<ResponseSerializeHook> = Arc::new(hook);
+        self.with(|c| {
+            let prev =
+                std::mem::replace(&mut c.on_response_serialized, ResponseSerializeHooks::None);
+            c.on_response_serialized =
+                prev.register(ResponseSerializeHookRegistration::Replace(hook));
+        })
+    }
+
+    /// Append a response-serialization hook invoked immediately after a single
+    /// GraphQL HTTP response body is encoded to JSON bytes, without replacing
+    /// previously registered serialization hooks.
+    ///
+    /// Hooks registered via [`GraphQL::on_response_serialized`] and
+    /// `and_on_response_serialized` run strictly in registration order, before
+    /// any [`GraphQL::on_response`] / [`GraphQL::and_on_response`] hooks.
+    /// Calling [`GraphQL::on_response_serialized`] afterwards replaces all
+    /// previously registered serialization hooks, including those appended
+    /// here.
+    ///
+    /// When no serialization hook is registered (the default), response
+    /// encoding skips `Instant::now()` entirely.
+    ///
+    /// ```
+    /// # use artemis_axum::GraphQL;
+    /// # use artemis_server::Server;
+    /// use http::HeaderValue;
+    ///
+    /// # let server = Server::builder().sdl("type Query { ok: Boolean! }").query("ok", |_| Ok(true)).build().unwrap();
+    /// let graphql = GraphQL::new(server)
+    ///     .and_on_response_serialized(|_gql, metrics, http_resp| {
+    ///         http_resp
+    ///             .headers_mut()
+    ///             .insert("x-encoded-bytes", HeaderValue::from(metrics.encoded_bytes));
+    ///     })
+    ///     .and_on_response_serialized(|_gql, metrics, http_resp| {
+    ///         let nanos = u64::try_from(metrics.duration.as_nanos()).unwrap_or(u64::MAX);
+    ///         http_resp
+    ///             .headers_mut()
+    ///             .insert("x-serialize-ns", HeaderValue::from(nanos));
+    ///     });
+    /// # let _ = graphql;
+    /// ```
+    #[must_use]
+    pub fn and_on_response_serialized<F>(self, hook: F) -> Self
+    where
+        F: Fn(&artemis_server::Response, &ResponseSerializeMetrics, &mut Response)
+            + Send
+            + Sync
+            + 'static,
+    {
+        let hook: Arc<ResponseSerializeHook> = Arc::new(hook);
+        self.with(|c| {
+            let prev =
+                std::mem::replace(&mut c.on_response_serialized, ResponseSerializeHooks::None);
+            c.on_response_serialized =
+                prev.register(ResponseSerializeHookRegistration::Append(hook));
+        })
+    }
+
     /// Serve the `GraphiQL` IDE to browsers: a `GET` (or `HEAD`) with no
     /// `query` parameter whose `Accept` lists `text/html` at least as high
     /// as the GraphQL media types. On by default when the `graphiql`
@@ -1030,7 +1199,7 @@ where
                     stage.on(Event::of_response(&response)),
                     &response,
                     headers,
-                    &config.on_response,
+                    config,
                 )
             }
             #[cfg(feature = "sse")]
@@ -1121,7 +1290,7 @@ where
         stage.on(Event::of_response(&response)),
         &response,
         headers,
-        &config.on_response,
+        &config,
     ))
 }
 
@@ -2304,7 +2473,7 @@ async fn run_decoded_single_service(
             stage.on(Event::of_response(&response)),
             &response,
             headers,
-            &config.on_response,
+            &config,
         ),
         is_head,
     ))
@@ -2426,7 +2595,7 @@ fn finish_sse_result(
                 stage.on(Event::Refused),
                 &response,
                 HeaderMap::new(),
-                &config.on_response,
+                config,
             );
         }
         Err(response) => artemis_server::ResponseStream::once(response),
@@ -2484,12 +2653,7 @@ fn finish_multipart_result(
                 Event::Executed(Outcome::Data) => Event::Executed(Outcome::RequestError),
                 event => event,
             };
-            finish_executed(
-                stage.on(event),
-                &response,
-                HeaderMap::new(),
-                &config.on_response,
-            )
+            finish_executed(stage.on(event), &response, HeaderMap::new(), config)
         }
     }
 }
@@ -2661,8 +2825,11 @@ fn finish_executed(
     stage: Stage,
     response: &artemis_server::Response,
     headers: HeaderMap,
-    on_response: &ResponseHooks,
+    config: &GraphQLConfig,
 ) -> Response {
+    if !config.on_response_serialized.is_empty() {
+        return finish_executed_timed(stage, response, headers, config);
+    }
     let mut http_response = match stage {
         Stage::Done(reply @ Reply::Executed { .. }) => {
             crate::response::reply_response_with_headers(reply, response, headers)
@@ -2672,7 +2839,30 @@ fn finish_executed(
         }
         stage => unreachable!("after execution: {stage:?}"),
     };
-    on_response.run(response, &mut http_response);
+    config.on_response.run(response, &mut http_response);
+    http_response
+}
+
+#[inline(never)]
+fn finish_executed_timed(
+    stage: Stage,
+    response: &artemis_server::Response,
+    headers: HeaderMap,
+    config: &GraphQLConfig,
+) -> Response {
+    let (mut http_response, metrics) = match stage {
+        Stage::Done(reply @ Reply::Executed { .. }) => {
+            crate::response::reply_response_with_headers_timed(reply, response, headers)
+        }
+        Stage::Done(Reply::Rejected(Failure::MutationOverGet)) => {
+            crate::extract::mutation_over_get().into_response_with_headers_timed(headers)
+        }
+        stage => unreachable!("after execution: {stage:?}"),
+    };
+    config
+        .on_response_serialized
+        .run(response, &metrics, &mut http_response);
+    config.on_response.run(response, &mut http_response);
     http_response
 }
 
@@ -2996,6 +3186,75 @@ mod tests {
 
         let replaced = three.on_response(|_, _| {});
         assert!(matches!(replaced.config.on_response, ResponseHooks::One(_)));
+    }
+
+    #[test]
+    fn response_serialize_hooks_state_transitions() {
+        let server = test_server();
+
+        let none = GraphQL::new(server);
+        assert!(none.config.on_response_serialized.is_empty());
+        assert!(format!("{none:?}").contains("on_response_serialized: false"));
+
+        let one = none.and_on_response_serialized(|_, _, _| {});
+        assert!(matches!(
+            one.config.on_response_serialized,
+            ResponseSerializeHooks::One(_)
+        ));
+        assert!(format!("{one:?}").contains("on_response_serialized: true"));
+
+        let two = one.and_on_response_serialized(|_, _, _| {});
+        match &two.config.on_response_serialized {
+            ResponseSerializeHooks::Many(hooks) => assert_eq!(hooks.len(), 2),
+            _ => panic!("expected Many"),
+        }
+
+        let three = two.and_on_response_serialized(|_, _, _| {});
+        match &three.config.on_response_serialized {
+            ResponseSerializeHooks::Many(hooks) => assert_eq!(hooks.len(), 3),
+            _ => panic!("expected Many"),
+        }
+
+        let replaced = three.on_response_serialized(|_, _, _| {});
+        assert!(matches!(
+            replaced.config.on_response_serialized,
+            ResponseSerializeHooks::One(_)
+        ));
+
+        // Exhaustive 6-pair transition check for ResponseSerializeHooks::register.
+        let noop: Arc<ResponseSerializeHook> = Arc::new(|_, _, _| {});
+        let cases: Vec<(ResponseSerializeHooks, usize, usize)> = vec![
+            (ResponseSerializeHooks::None, 1, 1),
+            (ResponseSerializeHooks::One(Arc::clone(&noop)), 1, 2),
+            (
+                ResponseSerializeHooks::Many(Arc::from([Arc::clone(&noop), Arc::clone(&noop)])),
+                1,
+                3,
+            ),
+        ];
+        for (state, want_replace, want_append) in cases {
+            let count = |h: &ResponseSerializeHooks| match h {
+                ResponseSerializeHooks::None => 0,
+                ResponseSerializeHooks::One(_) => 1,
+                ResponseSerializeHooks::Many(v) => v.len(),
+            };
+            assert_eq!(
+                count(
+                    &state
+                        .clone()
+                        .register(ResponseSerializeHookRegistration::Replace(Arc::clone(
+                            &noop
+                        )))
+                ),
+                want_replace
+            );
+            assert_eq!(
+                count(
+                    &state.register(ResponseSerializeHookRegistration::Append(Arc::clone(&noop)))
+                ),
+                want_append
+            );
+        }
     }
 
     #[test]
