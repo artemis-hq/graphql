@@ -439,8 +439,9 @@ about a minute and `SdlIndex.tla` explores 15,099 in ~60 seconds.
 - Not modelled because they hold no state: the error-mapping pipeline
   (`ErrorPolicy::map` is a pure fold over the cause chain: `FieldError` /
   `GraphQLError`, then mappers in registration order, per error from the
-  outermost; the hook runs only for unmapped errors; the error's own
-  extensions override the mapped ones; covered by `error::tests` and
+  outermost; the hook and then the fallback mapper run only for unmapped
+  errors; the error's own extensions override the mapped ones; the
+  `transform_field_error` hooks run last, in registration order; covered by `error::tests` and
   `tests/core_features/errors.rs`), scalar coercion (`FnScalar` maps errors through the
   same policy), and directive application (a fold: field-level applications
   wrap first, then object-level ones, in document order; covered by

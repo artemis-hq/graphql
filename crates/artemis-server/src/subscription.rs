@@ -62,7 +62,9 @@ pub trait IntoEvent {
     ///
     /// Infallible implementations (`impl<T: IntoResolvedValue> IntoEvent for T`)
     /// set this to `false` so stream adaptation avoids cloning the server's
-    /// shared state.
+    /// shared state. An implementation that sets `false` must never return
+    /// `Err`: the error would be masked by a default policy, skipping the
+    /// server's mappers and error hooks.
     const FALLIBLE: bool = true;
 
     /// The event's resolved value, or the error that ends the stream.

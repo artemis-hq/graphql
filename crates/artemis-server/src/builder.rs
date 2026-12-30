@@ -19,9 +19,9 @@ use std::time::Duration;
 use artemis_core::incremental::ListStreamResolver;
 use artemis_core::{
     ApqConfig, CacheControlOptions, DEFAULT_MAX_DEPTH, DEFAULT_PARSE_OPTIONS, DocumentCache,
-    DocumentCacheConfig, FieldDef, FieldResolver, Instrumentation, ObjectType, ParseOptions,
-    PersistedOperations, ResolverRegistry, Schema, SchemaBuilder, SchemaValidationOptions, Stream,
-    SubscriptionResolver, Timer, TrustedOperationsConfig,
+    DocumentCacheConfig, FieldDef, FieldError, FieldResolver, Instrumentation, ObjectType,
+    ParseOptions, PersistedOperations, ResolverRegistry, Schema, SchemaBuilder,
+    SchemaValidationOptions, Stream, SubscriptionResolver, Timer, TrustedOperationsConfig,
 };
 #[cfg(doc)]
 use artemis_core::{CACHE_CONTROL_DIRECTIVE_SDL, CacheControlInstrumentation};
@@ -40,7 +40,10 @@ use crate::context::{AppData, Ctx, Shared};
 use crate::diagnostics::Diagnostic;
 use crate::directive::DirectiveWiring;
 use crate::entity::{EntityKey, LoaderEntity};
-use crate::error::{Error, InternalErrorHook, RegisteredMapper, ToFieldError, mapper_for};
+use crate::error::{
+    Error, ErrorOrigin, FallbackErrorMapper, FieldErrorTransformer, InternalErrorHook,
+    RegisteredMapper, ToFieldError, UnmappedErrorContext, mapper_for,
+};
 use crate::handler::{
     AsyncCtxFn, AsyncEntityCtxFn, FieldItem, FieldOutput, build_entity_async_fn,
     build_subscription_async_fn, marker,
@@ -789,6 +792,8 @@ pub struct ServerBuilder {
     mappers: Vec<(&'static str, RegisteredMapper)>,
     expose_internal: bool,
     internal_hook: Option<Arc<InternalErrorHook>>,
+    fallback_error_mapper: Option<Arc<FallbackErrorMapper>>,
+    field_error_transformers: Vec<Arc<FieldErrorTransformer>>,
     outer_instrumentations: Vec<Arc<dyn Instrumentation>>,
     instrumentations: Vec<Arc<dyn Instrumentation>>,
     document_cache: DocumentCacheSetting,
@@ -1145,6 +1150,10 @@ impl ServerBuilder {
 
     /// Send internal error messages to clients instead of the generic
     /// `"Internal server error"` (default `false`; enable in development).
+    ///
+    /// When a [`fallback_error_mapper`](Self::fallback_error_mapper) is
+    /// registered it builds the message instead, and this flag only reaches it
+    /// as [`UnmappedErrorContext::expose_internal_errors`].
     pub fn expose_internal_errors(mut self, expose: bool) -> Self {
         self.expose_internal = expose;
         self
@@ -1156,6 +1165,109 @@ impl ServerBuilder {
         hook: impl Fn(&(dyn StdError + 'static)) + Send + Sync + 'static,
     ) -> Self {
         self.internal_hook = Some(Arc::new(hook));
+        self
+    }
+
+    /// Customize the [`FieldError`] returned to clients when an internal error
+    /// is not claimed by any [`map_error`](Self::map_error) or
+    /// [`map_error_impl`](Self::map_error_impl) mapper.
+    ///
+    /// [`on_internal_error`](Self::on_internal_error) still runs before this
+    /// mapper, and calling this method again replaces the previous fallback
+    /// mapper. When unset, Artemis returns `"Internal server error"` (or
+    /// `error.to_string()` if [`expose_internal_errors`](Self::expose_internal_errors)
+    /// is enabled) with `extensions.code = "INTERNAL_SERVER_ERROR"`. A fallback
+    /// mapper replaces that error completely: no `extensions.code` is added
+    /// unless the mapper (or the throw site) sets one.
+    ///
+    /// ```
+    /// use artemis_server::{FieldError, Request, Server, Value};
+    ///
+    /// let server = Server::builder()
+    ///     .sdl("type Query { boom: String }")
+    ///     .fallback_error_mapper(|ctx| {
+    ///         let msg = if ctx.expose_internal_errors {
+    ///             ctx.error.to_string()
+    ///         } else {
+    ///             "Service unavailable".to_owned()
+    ///         };
+    ///         FieldError::new(msg).with_extension("errorType", Value::from("UNAVAILABLE"))
+    ///     })
+    ///     .query("boom", |_| -> Result<String, artemis_server::Error> {
+    ///         Err(std::io::Error::other("secret").into())
+    ///     })
+    ///     .build()
+    ///     .unwrap();
+    ///
+    /// let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    /// let res = rt.block_on(server.execute(Request::new("{ boom }")));
+    /// assert_eq!(res.errors[0].message, "Service unavailable");
+    /// assert_eq!(
+    ///     res.errors[0].extensions.get("errorType"),
+    ///     Some(&Value::from("UNAVAILABLE"))
+    /// );
+    /// ```
+    pub fn fallback_error_mapper<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&UnmappedErrorContext<'_>) -> FieldError + Send + Sync + 'static,
+    {
+        self.fallback_error_mapper = Some(Arc::new(f));
+        self
+    }
+
+    /// Transform or observe every [`FieldError`] the server's [`ErrorPolicy`](crate::ErrorPolicy)
+    /// produces, after error mapping.
+    ///
+    /// Hooks run in registration order for [`ErrorOrigin::Public`],
+    /// [`ErrorOrigin::Mapped`], and [`ErrorOrigin::UnmappedInternal`] errors,
+    /// after any throw-site [`Error::with_extension`] / [`Error::with_code`]
+    /// entries are merged.
+    ///
+    /// Errors that never pass through the policy do not reach these hooks, so
+    /// do not rely on them alone to redact a whole response:
+    ///
+    /// - errors the executor creates itself (request errors, null in a non-null
+    ///   field, built-in scalar coercion, timeouts, `_entities` input
+    ///   or results the federation layer rejects);
+    /// - [`FieldError`]s returned by `artemis-core`-level resolvers
+    ///   ([`FieldResolver`], [`sync_resolver_impl`](Self::sync_resolver_impl)),
+    ///   [`ScalarCoercer`](crate::ScalarCoercer)s and directive wirings.
+    ///
+    /// For a custom scalar's input errors, only the transformed message reaches
+    /// the client: input coercion does not carry extensions.
+    ///
+    /// ```
+    /// use artemis_server::{Error, ErrorOrigin, Request, Server, Value};
+    ///
+    /// let server = Server::builder()
+    ///     .sdl("type Query { fail: String }")
+    ///     .transform_field_error(|err, origin| {
+    ///         let label = match origin {
+    ///             ErrorOrigin::Public => "public",
+    ///             ErrorOrigin::Mapped => "mapped",
+    ///             ErrorOrigin::UnmappedInternal => "internal",
+    ///         };
+    ///         if !err.extensions.contains_key("origin") {
+    ///             err.extensions
+    ///                 .insert("origin".to_owned(), Value::from(label));
+    ///         }
+    ///     })
+    ///     .query("fail", |_| -> Result<String, Error> { Err(Error::new("nope")) })
+    ///     .build()
+    ///     .unwrap();
+    ///
+    /// let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    /// let res = rt.block_on(server.execute(Request::new("{ fail }")));
+    /// assert_eq!(
+    ///     res.errors[0].extensions.get("origin"),
+    ///     Some(&Value::from("public"))
+    /// );
+    /// ```
+    pub fn transform_field_error<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&mut FieldError, ErrorOrigin) + Send + Sync + 'static,
+    {
+        self.field_error_transformers.push(Arc::new(f));
         self
     }
 

@@ -14,7 +14,7 @@ use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt, Stream};
 
 use crate::context::{EntityCtx, Shared};
-use crate::error::{Error, ErrorPolicy, codes};
+use crate::error::{Error, ErrorOrigin, ErrorPolicy, codes};
 use crate::handler::{AsyncEntityBatchCtxFn, AsyncEntityCtxFn};
 use crate::join::{JoinAction, JoinEvent, JoinPhase, join_transition};
 use crate::local::IntoResolvedValue;
@@ -676,10 +676,13 @@ where
                                     IntoResolvedValue::into_resolved_value,
                                 ))
                             } else {
-                                Err(FieldError::new(format!(
-                                    "representation of {type_name} does not contain its key fields"
+                                Err(policy.apply_transformers(
+                                    FieldError::new(format!(
+                                        "representation of {type_name} does not contain its key fields"
+                                    ))
+                                    .with_extension("code", Value::from(codes::BAD_USER_INPUT)),
+                                    ErrorOrigin::Public,
                                 ))
-                                .with_extension("code", Value::from(codes::BAD_USER_INPUT)))
                             }
                         })
                         .collect())
