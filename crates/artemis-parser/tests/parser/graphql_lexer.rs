@@ -116,6 +116,17 @@ fn lexer_skips_whitespace_and_comments() {
         (t4.kind, t4.span.start, t4.span.end, t4.text),
         (TokenKind::Name, 3, 6, "foo")
     );
+
+    // Every ignored token kind at once: BOM, spaces, tabs, commas, CRLF, and
+    // comments ended by a lone CR, by LF, and by the end of input.
+    let mixed = "\u{FEFF}  \t , , \r\n # comment 1\r# comment 2\n foo , bar # trailing";
+    let mut lexer = Lexer::new(mixed);
+    let texts: Vec<_> = std::iter::from_fn(|| {
+        let tok = lexer.next_token().expect("valid ignored tokens");
+        (tok.kind != TokenKind::Eof).then_some((tok.kind, tok.text))
+    })
+    .collect();
+    assert_eq!(texts, [(TokenKind::Name, "foo"), (TokenKind::Name, "bar")]);
 }
 
 #[test]
@@ -172,6 +183,11 @@ fn lexer_strings() {
         ("\"\\u{000000000}\"", "\0"),
         ("\"\\u{000000041}!\"", "A!"),
         ("\"\\u{0000010FFFF}\"", "\u{10FFFF}"),
+        // Adjacent escapes of different widths.
+        (
+            "\"var \\u{41}\\u{1F600}\\u{000001F680}\"",
+            "var A\u{1F600}\u{1F680}",
+        ),
         (
             "\"string with unicode surrogate pair escape \\uD83D\\uDE00\"",
             "string with unicode surrogate pair escape \u{1F600}",
@@ -396,6 +412,19 @@ fn lexer_block_strings_and_line_advancement() {
             "\"\"\"\n\n        spans\n          multiple\n            lines\n\n        \"\"\"",
             "spans\n  multiple\n    lines",
         ),
+        // Spec example: the common indent goes, relative indent and interior
+        // blank lines stay.
+        (
+            "\"\"\"\n    Hello,\n      World!\n\n    Yours,\n      GraphQL.\n  \"\"\"",
+            "Hello,\n  World!\n\nYours,\n  GraphQL.",
+        ),
+        // The first line's indent is kept and is not part of the common indent.
+        (
+            "\"\"\"  first\n    second\n      third\n\"\"\"",
+            "  first\nsecond\n  third",
+        ),
+        // Only whitespace-only lines.
+        ("\"\"\"   \n\t\n  \"\"\"", ""),
     ];
 
     for (src, expected) in cases {

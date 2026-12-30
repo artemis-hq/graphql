@@ -749,6 +749,7 @@ impl<'src> Parser<'src> {
         self.error_nesting_limit(open.span());
         self.skip_balanced(open.kind, close);
     }
+
     #[cold]
     #[inline(never)]
     fn error_nesting_limit(&mut self, span: Span) {
@@ -1156,8 +1157,17 @@ impl<'src> Parser<'src> {
         })
     }
 
-    #[inline]
+    #[inline(never)]
     fn next_selection_item(&mut self) -> Option<Selection> {
+        self.next_selection_item_inline()
+    }
+
+    /// Body of [`Self::next_selection_item`], inlined into the long-selection
+    /// loop so each `Selection` is built in place instead of being returned
+    /// through a stack slot.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn next_selection_item_inline(&mut self) -> Option<Selection> {
         loop {
             if self.current.kind == TokenKind::Name {
                 let tok = self.advance();
@@ -1227,7 +1237,7 @@ impl<'src> Parser<'src> {
         selections.push(first);
         selections.push(second);
         selections.push(third);
-        while let Some(sel) = self.next_selection_item() {
+        while let Some(sel) = self.next_selection_item_inline() {
             selections.push(sel);
         }
         selections
@@ -1891,11 +1901,24 @@ impl<'src> Parser<'src> {
 
     #[inline]
     fn parse_field_definition(&mut self) -> Option<FieldDefinition> {
-        let description = if self.at_string() {
-            Some(self.parse_string_value()?)
-        } else {
-            None
-        };
+        if self.at_string() {
+            return self.parse_described_field_definition();
+        }
+        self.parse_field_definition_body(None)
+    }
+
+    #[inline(never)]
+    fn parse_described_field_definition(&mut self) -> Option<FieldDefinition> {
+        let description = self.parse_string_value()?;
+        self.parse_field_definition_body(Some(description))
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn parse_field_definition_body(
+        &mut self,
+        description: Option<StringValue>,
+    ) -> Option<FieldDefinition> {
         let name = self.parse_name()?;
         let start = description
             .as_ref()
@@ -1950,11 +1973,24 @@ impl<'src> Parser<'src> {
 
     #[inline]
     fn parse_input_value_definition(&mut self) -> Option<InputValueDefinition> {
-        let description = if self.at_string() {
-            Some(self.parse_string_value()?)
-        } else {
-            None
-        };
+        if self.at_string() {
+            return self.parse_described_input_value_definition();
+        }
+        self.parse_input_value_definition_body(None)
+    }
+
+    #[inline(never)]
+    fn parse_described_input_value_definition(&mut self) -> Option<InputValueDefinition> {
+        let description = self.parse_string_value()?;
+        self.parse_input_value_definition_body(Some(description))
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn parse_input_value_definition_body(
+        &mut self,
+        description: Option<StringValue>,
+    ) -> Option<InputValueDefinition> {
         let name = self.parse_name()?;
         let start = description
             .as_ref()
@@ -2101,11 +2137,24 @@ impl<'src> Parser<'src> {
 
     #[inline]
     fn parse_enum_value_definition(&mut self) -> Option<EnumValueDefinition> {
-        let description = if self.at_string() {
-            Some(self.parse_string_value()?)
-        } else {
-            None
-        };
+        if self.at_string() {
+            return self.parse_described_enum_value_definition();
+        }
+        self.parse_enum_value_definition_body(None)
+    }
+
+    #[inline(never)]
+    fn parse_described_enum_value_definition(&mut self) -> Option<EnumValueDefinition> {
+        let description = self.parse_string_value()?;
+        self.parse_enum_value_definition_body(Some(description))
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn parse_enum_value_definition_body(
+        &mut self,
+        description: Option<StringValue>,
+    ) -> Option<EnumValueDefinition> {
         let name = self.parse_enum_value_name()?;
         let start = description
             .as_ref()

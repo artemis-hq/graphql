@@ -1272,35 +1272,36 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
             Type::NonNullNamed { name, .. } => {
                 self.write_compact_and_byte(&name.value, b'!');
             }
-            Type::List { inner, .. } => self.print_list_type(inner, false),
-            Type::NonNullList { inner, .. } => self.print_list_type(inner, true),
+            Type::List { inner, .. } => self.print_list_type::<false>(inner),
+            Type::NonNullList { inner, .. } => self.print_list_type::<true>(inner),
         }
     }
 
-    #[inline]
-    fn print_list_type(&mut self, inner: &Type, list_non_null: bool) {
+    /// Print `[inner]` or, when `NON_NULL`, `[inner]!`.
+    ///
+    /// `NON_NULL` is a const parameter so each arm of [`Self::print_type`] keeps
+    /// its own straight-line store sequence: a runtime flag here merged the two
+    /// and cost ~20% on printing SDL.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn print_list_type<const NON_NULL: bool>(&mut self, inner: &Type) {
         match inner {
-            Type::Named(name) => {
-                self.out
-                    .write_list_named_type(&name.value, false, list_non_null);
-            }
+            Type::Named(name) => self.out.write_list_named_type(&name.value, false, NON_NULL),
             Type::NonNullNamed { name, .. } => {
-                self.out
-                    .write_list_named_type(&name.value, true, list_non_null);
+                self.out.write_list_named_type(&name.value, true, NON_NULL);
             }
-            other => self.print_nested_list_type(other, list_non_null),
+            Type::List { .. } | Type::NonNullList { .. } => {
+                self.write_ascii(b'[');
+                self.print_nested_type(inner);
+                self.write_str(if NON_NULL { "]!" } else { "]" });
+            }
         }
     }
 
+    /// Out-of-line recursion point for lists of lists.
     #[inline(never)]
-    fn print_nested_list_type(&mut self, inner: &Type, list_non_null: bool) {
-        self.write_ascii(b'[');
-        self.print_type(inner);
-        if list_non_null {
-            self.write_str("]!");
-        } else {
-            self.write_ascii(b']');
-        }
+    fn print_nested_type(&mut self, ty: &Type) {
+        self.print_type(ty);
     }
 
     #[inline]

@@ -554,6 +554,40 @@ impl<'src> Lexer<'src> {
         let bytes = self.bytes;
         let len = bytes.len();
 
+        // Skip ignored bytes, then return if the next token is EOF or one the
+        // hot path handles; otherwise fall through with `pos`/`tag` updated.
+        //
+        // Expanded separately after a comment and at the loop tail, with
+        // explicit exits rather than `skip_ignored`: merging the two, or
+        // routing the exits through an `Option`, costs 10% or more in cycles
+        // on comment-heavy documents.
+        macro_rules! resume_after_ignored {
+            () => {
+                if pos >= len {
+                    self.pos = pos;
+                    return RawToken::from_usize(TokenKind::Eof, pos, pos);
+                }
+                tag = DISPATCH[bytes[pos] as usize];
+                if tag == D_IGNORED {
+                    loop {
+                        pos += 1;
+                        if pos >= len {
+                            self.pos = pos;
+                            return RawToken::from_usize(TokenKind::Eof, pos, pos);
+                        }
+                        tag = DISPATCH[bytes[pos] as usize];
+                        if tag != D_IGNORED {
+                            break;
+                        }
+                    }
+                }
+                if tag < 13 || tag == D_NAME {
+                    self.pos = pos;
+                    return self.next_parser_token(diag, token_count, token_limit);
+                }
+            };
+        }
+
         loop {
             if tag == D_BOM && pos + 2 < len && bytes[pos + 1] == 0xBB && bytes[pos + 2] == 0xBF {
                 pos += 3;
@@ -562,39 +596,34 @@ impl<'src> Lexer<'src> {
                 let report = diag.wants();
                 if tag == D_HASH {
                     match self.skip_comment(report) {
-                        Ok(()) => pos = self.pos,
+                        Ok(()) => {
+                            pos = self.pos;
+                            resume_after_ignored!();
+                            continue;
+                        }
                         Err(limit) => {
                             diag.record(limit.err);
                             return RawToken::new(TokenKind::Eof, limit.span);
                         }
                     }
-                } else {
-                    match self.lex_other(pos, tag, report) {
-                        Ok((kind, span)) => {
-                            if *token_count >= token_limit {
-                                return self.token_limit_exceeded(diag, token_limit, span);
-                            }
-                            *token_count += 1;
-                            return RawToken::new(kind, span);
+                }
+
+                match self.lex_other(pos, tag, report) {
+                    Ok((kind, span)) => {
+                        if *token_count >= token_limit {
+                            return self.token_limit_exceeded(diag, token_limit, span);
                         }
-                        Err(err) => {
-                            diag.record(err);
-                            pos = self.pos;
-                        }
+                        *token_count += 1;
+                        return RawToken::new(kind, span);
+                    }
+                    Err(err) => {
+                        diag.record(err);
+                        pos = self.pos;
                     }
                 }
             }
 
-            let Some((next_pos, next_tag)) = skip_ignored(bytes, pos) else {
-                self.pos = len;
-                return RawToken::from_usize(TokenKind::Eof, len, len);
-            };
-            pos = next_pos;
-            tag = next_tag;
-            if tag < 13 || tag == D_NAME {
-                self.pos = pos;
-                return self.next_parser_token(diag, token_count, token_limit);
-            }
+            resume_after_ignored!();
         }
     }
 
@@ -1757,17 +1786,23 @@ const fn string_scan_transition(phase: ScanPhase, event: ScanEvent) -> ScanStep 
 
 /// Advance `pos` past any ignored bytes (`D_IGNORED`), returning the next
 /// non-ignored offset and its dispatch tag, or `None` if EOF is reached.
-#[inline]
+///
+/// The first byte is tested outside the loop: most tokens are preceded by at
+/// most one ignored byte, and a single rotated loop costs 6-10% on lexing.
+#[inline(always)]
+#[allow(clippy::inline_always)]
 fn skip_ignored(bytes: &[u8], mut pos: usize) -> Option<(usize, u8)> {
-    let len = bytes.len();
-    while pos < len {
-        let tag = DISPATCH[bytes[pos] as usize];
-        if tag != D_IGNORED {
-            return Some((pos, tag));
+    let mut tag = DISPATCH[usize::from(*bytes.get(pos)?)];
+    if tag == D_IGNORED {
+        loop {
+            pos += 1;
+            tag = DISPATCH[usize::from(*bytes.get(pos)?)];
+            if tag != D_IGNORED {
+                break;
+            }
         }
-        pos += 1;
     }
-    None
+    Some((pos, tag))
 }
 
 /// Surface an error from a call site that passed `report = true`

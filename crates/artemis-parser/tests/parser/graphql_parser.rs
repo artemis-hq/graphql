@@ -9,9 +9,9 @@
 use artemis_parser::{
     Definition, DirectiveLocationKind, OperationType, ParseErrorKind, ParseOptions,
     SchemaCoordinate, Selection, SourceLocation, Span, Type, TypeDefinition, TypeExtension,
-    ValueKind, parse, parse_const_value, parse_schema_coordinate, parse_type,
-    parse_type_with_options, parse_value, parse_value_with_options, parse_with_options,
-    print_document, print_document_compact, print_schema_coordinate,
+    ValueKind, parse, parse_const_value, parse_executable, parse_schema_coordinate, parse_type,
+    parse_type_system, parse_type_with_options, parse_value, parse_value_with_options,
+    parse_with_options, print_document, print_document_compact, print_schema_coordinate,
 };
 
 /// Verbatim `kitchenSinkQuery` from `graphql/graphql-js`.
@@ -509,9 +509,15 @@ fn parser_useful_errors_and_locations() {
             ParseErrorKind::InvalidSyntax,
         ),
         (
+            "query ($x: Obj = { a: $y }) { a }",
+            ParseErrorKind::InvalidSyntax,
+        ),
+        (
             "query ($x: Int @dir(a: $y)) { a }",
             ParseErrorKind::InvalidSyntax,
         ),
+        ("fragment on on User { id }", ParseErrorKind::InvalidSyntax),
+        ("query { ...on }", ParseErrorKind::UnexpectedToken),
     ] {
         let out = parse(src);
         assert!(
@@ -567,6 +573,40 @@ fn parser_values_keywords_multibyte_and_operations() {
     ] {
         assert!(parse(src).is_ok(), "failed on {src}");
     }
+
+    // Keywords as field names in a shorthand query.
+    let keyword_fields = "{ unnamed(truthy: true, falsy: false, nullish: null) query mutation subscription fragment on type implements repeatable }";
+    let doc = parse(keyword_fields)
+        .into_result()
+        .expect("keywords as field names");
+    let Definition::Operation(op) = &doc.definitions[0] else {
+        panic!("expected op");
+    };
+    assert_eq!(op.operation_type, OperationType::Query);
+    assert!(op.shorthand);
+    let names: Vec<_> = op
+        .selection_set
+        .selections
+        .iter()
+        .map(|selection| match selection {
+            Selection::Field(field) => field.name.as_str(),
+            other => panic!("expected field, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "unnamed",
+            "query",
+            "mutation",
+            "subscription",
+            "fragment",
+            "on",
+            "type",
+            "implements",
+            "repeatable",
+        ]
+    );
 }
 
 #[test]
@@ -598,15 +638,15 @@ fn parser_empty_selection_sets_and_descriptions() {
     assert_eq!(frag.selection_set.selections, Vec::new());
 
     // Disallowed when `allow_empty_selection_sets: false`.
-    let strict = parse_with_options(
-        "{ node { } }",
-        ParseOptions {
-            allow_empty_selection_sets: false,
-            ..ParseOptions::default()
-        },
-    );
-    assert!(strict.has_errors());
-    assert_eq!(strict.errors[0].location, SourceLocation::new(1, 10));
+    let options = ParseOptions {
+        allow_empty_selection_sets: false,
+        ..ParseOptions::default()
+    };
+    for (src, column) in [("{ node { } }", 10), ("{}", 2)] {
+        let strict = parse_with_options(src, options);
+        assert_eq!(strict.errors[0].kind, ParseErrorKind::InvalidSyntax);
+        assert_eq!(strict.errors[0].location, SourceLocation::new(1, column));
+    }
 
     // Operation, variable, and fragment descriptions.
     let described_src = "\"Operation description\"\nquery myQuery(\n  \"Variable a description\"\n  $a: Int,\n  \"\"\"Variable b\nmultiline description\"\"\"\n  $b: String\n) {\n  field(a: $a, b: $b)\n}";
@@ -895,7 +935,7 @@ fn schema_parser_definitions_and_extensions() {
     assert_eq!(ext.directives[0].name.as_str(), "bar");
     assert_eq!(ext.span, Span::new(0, 26));
 
-    // Leading `&` in `implements` and all 19 classic + `DIRECTIVE_DEFINITION` locations.
+    // Leading `&` in `implements`, on objects and interfaces.
     let leading_amp = parse("type User implements & Node & Resource { id: ID! }")
         .into_result()
         .expect("leading & in implements");
@@ -905,6 +945,131 @@ fn schema_parser_definitions_and_extensions() {
     assert_eq!(obj.interfaces.len(), 2);
     assert_eq!(obj.interfaces[0].as_str(), "Node");
     assert_eq!(obj.interfaces[1].as_str(), "Resource");
+    let leading_amp = parse("interface Resource implements & Node { id: ID! }")
+        .into_result()
+        .expect("leading & in interface implements");
+    let Definition::Type(TypeDefinition::Interface(iface)) = &leading_amp.definitions[0] else {
+        panic!("expected interface");
+    };
+    assert_eq!(iface.interfaces.len(), 1);
+    assert_eq!(iface.interfaces[0].as_str(), "Node");
+}
+
+#[test]
+fn schema_parser_directive_locations() {
+    // Every location, in spec order, with a leading `|` and `repeatable`.
+    let locations = [
+        ("QUERY", DirectiveLocationKind::Query),
+        ("MUTATION", DirectiveLocationKind::Mutation),
+        ("SUBSCRIPTION", DirectiveLocationKind::Subscription),
+        ("FIELD", DirectiveLocationKind::Field),
+        (
+            "FRAGMENT_DEFINITION",
+            DirectiveLocationKind::FragmentDefinition,
+        ),
+        ("FRAGMENT_SPREAD", DirectiveLocationKind::FragmentSpread),
+        ("INLINE_FRAGMENT", DirectiveLocationKind::InlineFragment),
+        (
+            "VARIABLE_DEFINITION",
+            DirectiveLocationKind::VariableDefinition,
+        ),
+        ("SCHEMA", DirectiveLocationKind::Schema),
+        ("SCALAR", DirectiveLocationKind::Scalar),
+        ("OBJECT", DirectiveLocationKind::Object),
+        ("FIELD_DEFINITION", DirectiveLocationKind::FieldDefinition),
+        (
+            "ARGUMENT_DEFINITION",
+            DirectiveLocationKind::ArgumentDefinition,
+        ),
+        ("INTERFACE", DirectiveLocationKind::Interface),
+        ("UNION", DirectiveLocationKind::Union),
+        ("ENUM", DirectiveLocationKind::Enum),
+        ("ENUM_VALUE", DirectiveLocationKind::EnumValue),
+        ("INPUT_OBJECT", DirectiveLocationKind::InputObject),
+        (
+            "INPUT_FIELD_DEFINITION",
+            DirectiveLocationKind::InputFieldDefinition,
+        ),
+        (
+            "DIRECTIVE_DEFINITION",
+            DirectiveLocationKind::DirectiveDefinition,
+        ),
+    ];
+    let names: Vec<_> = locations.iter().map(|(name, _)| *name).collect();
+    let src = format!(
+        "directive @everything(flag: Boolean = true) repeatable on | {}",
+        names.join(" | ")
+    );
+    let doc = parse(&src).into_result().expect("every directive location");
+    let Definition::Directive(def) = &doc.definitions[0] else {
+        panic!("expected directive definition");
+    };
+    assert!(def.repeatable);
+    let parsed: Vec<_> = def.locations.iter().map(|l| l.kind).collect();
+    let expected: Vec<_> = locations.iter().map(|(_, kind)| *kind).collect();
+    assert_eq!(parsed, expected);
+}
+
+#[test]
+fn schema_parser_extensions_with_directives_and_body() {
+    // Each extension kind with its directives and its body together; the
+    // kitchen sink only has one or the other.
+    let doc = parse_type_system(
+        "extend schema @d { mutation: M }\n\
+         extend scalar S @d\n\
+         extend type T implements N @d { a: Int }\n\
+         extend interface I implements N @d { a: Int }\n\
+         extend union U @d = A | B\n\
+         extend enum E @d { X }\n\
+         extend input In @d { a: Int }",
+    )
+    .into_result()
+    .expect("extensions with directives and a body");
+
+    // (kind, directives, interfaces, members)
+    let parsed: Vec<_> = doc
+        .definitions
+        .iter()
+        .map(|def| match def {
+            Definition::SchemaExtension(e) => (
+                "schema",
+                e.directives.len(),
+                0,
+                e.root_operation_types.len(),
+            ),
+            Definition::TypeExtension(ext) => match ext {
+                TypeExtension::Scalar(e) => ("scalar", e.directives.len(), 0, 0),
+                TypeExtension::Object(e) => (
+                    "type",
+                    e.directives.len(),
+                    e.interfaces.len(),
+                    e.fields.len(),
+                ),
+                TypeExtension::Interface(e) => (
+                    "interface",
+                    e.directives.len(),
+                    e.interfaces.len(),
+                    e.fields.len(),
+                ),
+                TypeExtension::Union(e) => ("union", e.directives.len(), 0, e.member_types.len()),
+                TypeExtension::Enum(e) => ("enum", e.directives.len(), 0, e.values.len()),
+                TypeExtension::InputObject(e) => ("input", e.directives.len(), 0, e.fields.len()),
+            },
+            other => panic!("expected an extension, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        parsed,
+        [
+            ("schema", 1, 0, 1),
+            ("scalar", 1, 0, 0),
+            ("type", 1, 1, 1),
+            ("interface", 1, 1, 1),
+            ("union", 1, 0, 2),
+            ("enum", 1, 0, 1),
+            ("input", 1, 0, 1),
+        ]
+    );
 }
 
 // =============================================================================
@@ -917,6 +1082,12 @@ fn kitchen_sink_query_parses_and_roundtrips() {
         .into_result()
         .expect("official graphql-js kitchenSinkQuery must parse with zero errors");
     assert_eq!(doc.definitions.len(), 6);
+    assert_eq!(
+        parse_executable(GRAPHQL_JS_KITCHEN_SINK_QUERY)
+            .into_result()
+            .expect("kitchenSinkQuery is an executable document"),
+        doc
+    );
 
     // Operation 0: described named query with described variable
     let Definition::Operation(op0) = &doc.definitions[0] else {
@@ -963,6 +1134,26 @@ fn kitchen_sink_sdl_parses_and_roundtrips() {
     let doc = parse(GRAPHQL_JS_KITCHEN_SINK_SDL)
         .into_result()
         .expect("official graphql-js kitchenSinkSDL must parse with zero errors");
+    assert_eq!(
+        parse_type_system(GRAPHQL_JS_KITCHEN_SINK_SDL)
+            .into_result()
+            .expect("kitchenSinkSDL is a type system document"),
+        doc
+    );
+
+    let one_of = doc
+        .definitions
+        .iter()
+        .find_map(|d| match d {
+            Definition::Type(TypeDefinition::InputObject(i))
+                if i.name.as_str() == "OneOfInputType" =>
+            {
+                Some(i)
+            }
+            _ => None,
+        })
+        .expect("input OneOfInputType");
+    assert_eq!(one_of.directives[0].name.as_str(), "oneOf");
 
     // Verify DIRECTIVE_DEFINITION location, directive on directive definition, and extend directive
     let on_dir_def = doc

@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use artemis_core::{TypeDef, TypeRef, json};
 use artemis_parser::Definition;
 use artemis_server::{Error, Request, Requirements, Server, Value};
+use artemis_test::block_on;
 
-use crate::executor::block_on;
 use crate::protocol::{member, messages, path_to_value, send_error, send_line, text};
 
 /// Servers without resolvers, by SDL: what `schema`, `validate` and

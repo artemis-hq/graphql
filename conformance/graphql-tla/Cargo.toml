@@ -17,6 +17,8 @@ path = "src/main.rs"
 artemis-core = { workspace = true }
 artemis-parser = { workspace = true }
 artemis-server = { workspace = true }
+# `block_on` for requests that no kit message can suspend.
+artemis-test = { workspace = true }
 # Oneshot and unbounded channels between the kit's messages and the pending
 # resolvers.
 futures-channel = { workspace = true }

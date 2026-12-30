@@ -184,7 +184,10 @@ impl Execution {
     }
 
     fn end(&self) {
-        *self.state.lock().unwrap() = ExecutionState::Ended;
+        // Drop the pending senders after unlocking: dropping one wakes the
+        // task that waits on it.
+        let ended = std::mem::replace(&mut *self.state.lock().unwrap(), ExecutionState::Ended);
+        drop(ended);
     }
 
     /// Report a call and return the channel its `settle` arrives on.

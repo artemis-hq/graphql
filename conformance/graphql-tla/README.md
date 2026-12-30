@@ -101,7 +101,7 @@ validation rules.
   `hasNext: true`, each later result is an `update` and the end of the stream
   is `done`. Every other document runs on a server without the directives.
 - **Scheduling.** Everything runs on one thread, on a small executor in
-  `src/main.rs`. Only a message from the kit can wake a task, so once no
+  `src/executor.rs`. Only a message from the kit can wake a task, so once no
   task is woken the engine is blocked on the kit and the adapter says
   `idle`.
 - **Subscriptions.** A root subscription field gets a subscribe resolver
