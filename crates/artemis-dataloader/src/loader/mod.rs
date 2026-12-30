@@ -289,25 +289,21 @@ where
         if !self.inner.config.caching {
             return;
         }
-        let old_primed = {
+        let displaced = {
             let mut state = self.inner.lock_state();
-            let evicted = state
-                .index
-                .cache_mut()
-                .and_then(|c| (!c.is_empty()).then(|| c.remove(&key)).flatten());
-            // Account for any evicted batch entry BEFORE inserting into `primed`
-            // so a panic inside `primed.insert` cannot leave `cache_mutation_epoch`
-            // or `pending.may_have_dups` stale.
-            if evicted.is_some() {
-                state.entry_evicted(evicted, false, Eviction::Overwrite);
-            }
-            let old_primed = state.primed.insert(key, Some(value));
-            if evicted.is_none() {
-                state.entry_evicted(None, old_primed.is_some(), Eviction::Overwrite);
-            }
-            old_primed
+            let (cached, primed) = state.take_entry(&key);
+            // Account for the eviction BEFORE inserting into `primed` so a panic
+            // inside `primed.insert` cannot leave `cache_mutation_epoch` or
+            // `pending.may_have_dups` stale.
+            state.entry_evicted(
+                cached.as_ref().map(|(_, entry)| *entry),
+                primed.is_some(),
+                Eviction::Overwrite,
+            );
+            state.primed.insert(key, Some(value));
+            (cached, primed)
         };
-        drop(old_primed);
+        drop(displaced);
     }
 
     /// Prime multiple `(key, value)` pairs under a single lock acquisition,
@@ -339,20 +335,17 @@ where
 
     /// Remove a single key from the cache.
     pub fn clear(&self, key: &L::Key) {
-        let removed_primed = {
+        let removed = {
             let mut state = self.inner.lock_state();
-            if !state.primed.is_empty()
-                && let Some(val) = state.primed.remove(key)
-            {
-                state.entry_evicted(None, true, Eviction::Clear);
-                Some(val)
-            } else {
-                let evicted = state.index.cache_mut().and_then(|c| c.remove(key));
-                state.entry_evicted(evicted, false, Eviction::Clear);
-                None
-            }
+            let (cached, primed) = state.take_entry(key);
+            state.entry_evicted(
+                cached.as_ref().map(|(_, entry)| *entry),
+                primed.is_some(),
+                Eviction::Clear,
+            );
+            (cached, primed)
         };
-        drop(removed_primed);
+        drop(removed);
     }
 
     /// Remove all entries from the cache.

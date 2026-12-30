@@ -705,4 +705,47 @@ mod tests {
             Err(Ftv1DecodeError::NestingLimitExceeded)
         );
     }
+
+    #[test]
+    fn node_navigation_follows_fields_and_indices() {
+        let node = |id, start_time, end_time, children| Ftv1Node {
+            id: Some(id),
+            start_time,
+            end_time,
+            children,
+            ..Ftv1Node::default()
+        };
+        let field = |name: &str| Ftv1NodeId::ResponseName(name.to_owned());
+        let name = node(field("name"), 30, 45, vec![]);
+        let second = node(Ftv1NodeId::Index(1), 0, 0, vec![name.clone()]);
+        let first = node(Ftv1NodeId::Index(0), 0, 0, vec![]);
+        // Children in completion order, so lookup must match on the index.
+        let items = node(field("items"), 10, 50, vec![second.clone(), first]);
+        let trace = Ftv1Trace {
+            root: Some(Ftv1Node {
+                children: vec![items.clone()],
+                ..Ftv1Node::default()
+            }),
+            ..Ftv1Trace::default()
+        };
+
+        let path = [
+            PathSegment::Field("items".into()),
+            PathSegment::Index(1),
+            PathSegment::Field("name".into()),
+        ];
+        assert_eq!(trace.find_path(&path), Some(&name));
+        assert_eq!(trace.find_path(&path[..1]), Some(&items));
+        assert_eq!(trace.find_path(&[]), trace.root.as_ref());
+        assert_eq!(items.child_index(1), Some(&second));
+        assert_eq!(items.child_index(2), None);
+        assert_eq!(items.child_field("name"), None);
+        assert_eq!(items.find_path(&path), None);
+        assert_eq!(items.find_path(&[PathSegment::Index(usize::MAX)]), None);
+        assert_eq!(Ftv1Trace::default().find_path(&[]), None);
+
+        assert_eq!(name.duration_ns(), 15);
+        // An unfinished node has no end time yet.
+        assert_eq!(node(field("open"), 30, 0, vec![]).duration_ns(), 0);
+    }
 }

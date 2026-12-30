@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 
 use artemis_dataloader::{
     BatchEndEvent, BatchLoader, BatchStartEvent, DataLoader, LoadFuture, LoaderConfig,
-    LoaderObserver, LoaderRegistry, TryBatchLoader, TryLoader, TryPositionalBatchLoader,
+    LoaderObserver, LoaderRegistry, Positional, PositionalBatchLoader, TryBatchLoader, TryLoader,
+    TryPositional, TryPositionalBatchLoader,
 };
 use tokio::sync::Notify;
 
@@ -944,6 +945,8 @@ async fn try_positional_mixed_short_long_cache_errors_and_no_dedup() {
 #[derive(Default)]
 struct NamedLoader {
     events: Arc<Mutex<Vec<&'static str>>>,
+    /// How long `load_batch` measured itself to take.
+    load_elapsed: Arc<Mutex<Duration>>,
 }
 
 impl BatchLoader for NamedLoader {
@@ -951,7 +954,13 @@ impl BatchLoader for NamedLoader {
     type Value = u64;
     type Error = ();
     async fn load_batch(&self, keys: &[u64]) -> Result<HashMap<u64, u64>, ()> {
-        tokio::task::yield_now().await;
+        // Suspend at least once and until the clock visibly advances, so an
+        // observer that times nothing cannot pass for one that times the load.
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(1) {
+            tokio::task::yield_now().await;
+        }
+        *self.load_elapsed.lock().unwrap() = start.elapsed();
         self.events.lock().unwrap().push("load_batch");
         Ok(keys
             .iter()
@@ -977,8 +986,10 @@ async fn observer_metadata_composition_dedup_timing_and_registry() {
     let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
     let obs_a = Arc::new(RecordingObserver::default());
     let dyn_obs: Arc<dyn LoaderObserver> = obs_a.clone();
+    let load_elapsed = Arc::new(Mutex::new(Duration::ZERO));
     let loader = DataLoader::new(NamedLoader {
         events: Arc::clone(&events),
+        load_elapsed: Arc::clone(&load_elapsed),
     })
     .with_name("custom-loader")
     .with_default_name("should-not-override")
@@ -1010,7 +1021,15 @@ async fn observer_metadata_composition_dedup_timing_and_registry() {
         ),
         (1, 1, 0, false)
     );
-    assert!(end.elapsed <= wall_elapsed);
+    // `load_batch`'s own interval nests inside the reported one, which nests
+    // inside the dispatch, however slowly the test runs.
+    let load_elapsed = *load_elapsed.lock().unwrap();
+    assert!(load_elapsed >= Duration::from_millis(1));
+    assert!(
+        load_elapsed <= end.elapsed && end.elapsed <= wall_elapsed,
+        "load {load_elapsed:?} <= reported {:?} <= dispatch {wall_elapsed:?}",
+        end.elapsed
+    );
 
     // Registry attaches observer both to loaders registered before AND after.
     let reg_obs = RecordingObserver::default();
@@ -1131,6 +1150,101 @@ async fn observer_hostile_no_deadlock_and_panic_safety() {
     }));
     assert!(res.is_err());
     assert_eq!(fut.await, Ok(Some(42)));
+}
+
+/// Every constructor without an explicit config takes the loader's own
+/// `default_config()`, through each adapter; an explicit config replaces it.
+#[test]
+fn default_config_applies_through_every_adapter_and_explicit_config_overrides() {
+    struct Configured;
+    fn configured() -> LoaderConfig {
+        LoaderConfig::new().max_batch_size(2).cache_errors(true)
+    }
+    impl BatchLoader for Configured {
+        type Key = u64;
+        type Value = u64;
+        type Error = ();
+        fn load_batch(
+            &self,
+            _: &[u64],
+        ) -> impl Future<Output = Result<HashMap<u64, u64>, ()>> + Send {
+            std::future::ready(Err(()))
+        }
+        fn default_config(&self) -> LoaderConfig {
+            configured()
+        }
+    }
+    impl PositionalBatchLoader for Configured {
+        type Key = u64;
+        type Value = u64;
+        type Error = ();
+        fn load_batch_positional(
+            &self,
+            _: &[u64],
+        ) -> impl Future<Output = Result<Vec<Option<u64>>, ()>> + Send {
+            std::future::ready(Err(()))
+        }
+        fn default_config(&self) -> LoaderConfig {
+            configured()
+        }
+    }
+    impl TryBatchLoader for Configured {
+        type Key = u64;
+        type Value = u64;
+        type Error = ();
+        fn load_batch_try(
+            &self,
+            _: &[u64],
+        ) -> impl Future<Output = Result<HashMap<u64, Result<u64, ()>>, ()>> + Send {
+            std::future::ready(Err(()))
+        }
+        fn default_config(&self) -> LoaderConfig {
+            configured()
+        }
+    }
+    impl TryPositionalBatchLoader for Configured {
+        type Key = u64;
+        type Value = u64;
+        type Error = ();
+        fn load_batch_try_positional(
+            &self,
+            _: &[u64],
+        ) -> impl Future<Output = Result<Vec<Option<Result<u64, ()>>>, ()>> + Send {
+            std::future::ready(Err(()))
+        }
+        fn default_config(&self) -> LoaderConfig {
+            configured()
+        }
+    }
+
+    let want = configured();
+    assert_ne!(want, LoaderConfig::new());
+    assert_eq!(DataLoader::new(Configured).config(), &want);
+    assert_eq!(DataLoader::from_positional(Configured).config(), &want);
+    assert_eq!(DataLoader::from_try(Configured).config(), &want);
+    assert_eq!(DataLoader::from_try_positional(Configured).config(), &want);
+    // The adapters forward it as `BatchLoader`s too.
+    assert_eq!(DataLoader::new(Positional(Configured)).config(), &want);
+    assert_eq!(DataLoader::new(TryLoader(Configured)).config(), &want);
+    assert_eq!(DataLoader::new(TryPositional(Configured)).config(), &want);
+
+    let plain = LoaderConfig::new();
+    assert_eq!(
+        DataLoader::with_config(Configured, plain.clone()).config(),
+        &plain
+    );
+    assert_eq!(
+        DataLoader::from_positional_with_config(Configured, plain.clone()).config(),
+        &plain
+    );
+    assert_eq!(
+        DataLoader::from_try_with_config(Configured, plain.clone()).config(),
+        &plain
+    );
+    assert_eq!(
+        DataLoader::from_try_positional_with_config(Configured, plain.clone()).config(),
+        &plain
+    );
 }
 
 // ============================================================================

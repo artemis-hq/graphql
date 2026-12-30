@@ -37,7 +37,7 @@ SpanValid(t, p) ==
       [] OTHER          -> ~ParentSuppressed(p)
 SpanRecording(t, p) == t = "recording" /\ ~ParentSuppressed(p)
 
-\* request_mode(RequestFacts { .. })
+\* request_mode(RequestSpanState, ParentTraceState)
 Mode(spanValid, spanRecording, parentValid, parentSuppressed) ==
     IF spanRecording THEN "traced"
     ELSE IF spanValid THEN "propagateSpan"

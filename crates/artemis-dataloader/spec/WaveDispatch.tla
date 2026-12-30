@@ -1,6 +1,6 @@
 --------------------------- MODULE WaveDispatch ----------------------------
 \* Model of the explicit wave-driver state machine shared by
-\* `DataLoader::dispatch` (`LoaderWaves` in `src/loader.rs`) and
+\* `DataLoader::dispatch` (`LoaderWaves` in `src/loader/dispatch.rs`) and
 \* `LoaderRegistry::dispatch_all` (`DispatchAllFuture` + `ActiveDispatches` in
 \* `src/registry.rs`, `src/join.rs`), governed by `wave_transition` in
 \* `crates/artemis-dataloader/src/lifecycle.rs`.

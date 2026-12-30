@@ -99,9 +99,7 @@ pub(crate) enum QueryRootEvent<'a> {
 }
 
 impl<'a> QueryRootState<'a> {
-    /// Pure 15-row transition table (`Transition` in `spec/TransformRoots.tla`),
-    /// pinned row-for-row by
-    /// `transform::tests::query_root_transition_agrees_with_spec_on_every_pair`.
+    /// Pure 15-row transition table (`Transition` in `spec/TransformRoots.tla`).
     #[deny(clippy::wildcard_enum_match_arm)]
     pub(crate) const fn transition(self, event: QueryRootEvent<'a>) -> Self {
         match self {

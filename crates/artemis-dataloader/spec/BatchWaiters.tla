@@ -149,7 +149,7 @@ OwnerPhase ==
       [] OTHER              -> "Settled"
 
 ---------------------------------------------------------------------------
-\* ---- The dispatch task (src/loader.rs) ----
+\* ---- The dispatch task (src/loader/{mod,dispatch}.rs) ----
 
 \* dispatch(): takes pending_batch, arms the DispatchGuard.
 Dispatch ==

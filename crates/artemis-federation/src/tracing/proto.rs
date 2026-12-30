@@ -176,7 +176,7 @@ impl SpanStorage {
 /// A typical GraphQL query resolves hundreds or thousands of fields that share
 /// only a handful of distinct schema strings, so interning collapses per-field
 /// string allocations down to O(unique strings) in one contiguous buffer.
-/// Small tables (< 31 unique strings) keep their hash buckets and span index
+/// Small tables (at most 15 unique strings) keep their hash buckets and span index
 /// inline in `TraceState` with zero extra heap allocations.
 #[derive(Debug)]
 pub(crate) struct StringTable {

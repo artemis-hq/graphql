@@ -623,7 +623,7 @@ fn entity_context_exposes_ast_on_single_type_sync_and_async() {
     );
     assert_eq!(checks.swap(0, Ordering::Relaxed), 1);
 
-    // Single-type async batch (`resolve_one_batch` -> `finish_one_batch_sync_or_async`).
+    // Single-type async batch (`resolve_one_batch` -> `finish_one_batch`).
     let c2 = Arc::clone(&checks);
     let async_only = SubgraphBuilder::new()
         .add_sdl(SDL)

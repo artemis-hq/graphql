@@ -1482,13 +1482,18 @@ fn find_ftv1_field<'a>(
 ///
 /// Synchronization is deterministic: both siblings meet at a `Barrier` so both
 /// spans are open simultaneously, `fast` then finishes immediately, and `slow`
-/// yields until `Query.fast` has been exported before finishing.
+/// yields until `Query.fast` has been exported, then stays open for another
+/// `SLOW_TAIL`. `fast`'s recorded end must precede that tail: the bound is
+/// one-sided, so a slow machine only widens the gap, while ending `fast` when
+/// the siblings join would close it.
 #[tokio::test]
 async fn field_spans_resolvers_with_ftv1_records_individual_async_sibling_lifetimes() {
     use artemis_server::{
         FEDERATED_TRACING_EXTENSION_KEY, FederatedTracingInstrumentation, FederatedTracingRequest,
         decode_ftv1,
     };
+
+    const SLOW_TAIL: std::time::Duration = std::time::Duration::from_millis(5);
 
     for otel_first in [true, false] {
         let (provider, exporter) = test_tracer();
@@ -1535,6 +1540,7 @@ async fn field_spans_resolvers_with_ftv1_records_individual_async_sibling_lifeti
                             .any(|s| s.name == "Query.fast"),
                         "otel_first={otel_first}: Query.fast should finish before Query.slow resolves"
                     );
+                    tokio::time::sleep(SLOW_TAIL).await;
                     Ok("slow-val")
                 }
             });
@@ -1571,8 +1577,8 @@ async fn field_spans_resolvers_with_ftv1_records_individual_async_sibling_lifeti
             "otel_first={otel_first}: siblings should overlap in ftv1"
         );
         assert!(
-            fast_node.end_time <= slow_node.end_time,
-            "otel_first={otel_first}: fast ({}) should end before slow ({})",
+            fast_node.end_time + u64::try_from(SLOW_TAIL.as_nanos()).unwrap() <= slow_node.end_time,
+            "otel_first={otel_first}: fast ({}) should end {SLOW_TAIL:?} before slow ({})",
             fast_node.end_time,
             slow_node.end_time
         );
@@ -1633,6 +1639,30 @@ async fn cached_field_path_handles_same_field_at_different_paths_and_aliases() {
             ]
         );
         exporter.reset();
+    }
+}
+
+/// Custom propagators look up their own header names, in any case.
+#[cfg(feature = "http")]
+#[test]
+fn header_map_extractor_reads_any_header_case_insensitively() {
+    use artemis_opentelemetry::HeaderMapExtractor;
+    use opentelemetry::propagation::Extractor;
+
+    let mut headers = axum::http::HeaderMap::new();
+    for (name, value) in [("traceparent", "tp"), ("tracestate", "ts"), ("x-b3", "b3")] {
+        headers.insert(name, value.parse().unwrap());
+    }
+    let ext = HeaderMapExtractor(&headers);
+    for (key, want) in [
+        ("traceparent", Some("tp")),
+        ("tracestate", Some("ts")),
+        ("Traceparent", Some("tp")),
+        ("x-b3", Some("b3")),
+        ("X-B3", Some("b3")),
+        ("missing", None),
+    ] {
+        assert_eq!(ext.get(key), want, "{key}");
     }
 }
 

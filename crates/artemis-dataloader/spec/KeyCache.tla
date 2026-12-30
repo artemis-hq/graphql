@@ -1,6 +1,6 @@
 ---------------------------- MODULE KeyCache -------------------------------
 \* Model of the key / pending-queue / cache lifecycle of DataLoader with
-\* `caching = true` (crates/artemis-dataloader/src/loader.rs).
+\* `caching = true` (crates/artemis-dataloader/src/loader/{mod,state,enqueue}.rs).
 \*
 \* The per-key eviction rules are the explicit machine in src/lifecycle.rs:
 \* NextPhase and EvictionEffects below are the table of its `transition`.
@@ -170,7 +170,7 @@ DispatchEmpty ==
                    tableCount, inflight, done, ops, dispatches, path>>
 
 \* The loader returned Ok with a value for every key it was asked for.
-\* resolve_single_batch -> extract_batch_values.
+\* resolve_batch -> extract_batch_values.
 ResolveOk(f) ==
     /\ f.phase = "loading"
     /\ LET fast == ~f.dups /\ epoch = f.epoch
@@ -189,7 +189,7 @@ ResolveOk(f) ==
     /\ UNCHANGED <<cache, epoch, pendingKeys, pending, mayHaveDups, hasPending,
                    tableBase, tableCount, ops, dispatches>>
 
-\* remove_pending_cache_entries: drop the entries that
+\* remove_cache_entries: drop the entries that
 \* still point at exactly this batch and slot.
 Scrubbed(f) ==
     [k \in Keys |->

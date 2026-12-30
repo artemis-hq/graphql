@@ -747,6 +747,34 @@ impl<K, V, E> LoaderState<K, V, E> {
         }
     }
 
+    /// Take `key` out of `index` or `primed` (which are disjoint) without
+    /// dropping the stored key or value.
+    ///
+    /// The caller passes the result to [`Self::entry_evicted`], then drops it
+    /// after unlocking: a panicking user `Drop` run in between would skip the
+    /// accounting, and one that uses the loader would deadlock.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub(super) fn take_entry(
+        &mut self,
+        key: &K,
+    ) -> (Option<(K, CacheEntry)>, Option<(K, Option<V>)>)
+    where
+        K: Eq + Hash,
+    {
+        let cached = self
+            .index
+            .cache_mut()
+            .filter(|cache| !cache.is_empty())
+            .and_then(|cache| cache.remove_entry(key));
+        let primed = if cached.is_none() && !self.primed.is_empty() {
+            self.primed.remove_entry(key)
+        } else {
+            None
+        };
+        (cached, primed)
+    }
+
     /// Account for one key's entry leaving the cache. Every per-key eviction
     /// goes through here, so [`transition`] alone decides what happens to
     /// `cache_mutation_epoch` and `pending.may_have_dups`.
@@ -784,7 +812,7 @@ impl<L: BatchLoader> LoaderInner<L> {
     /// - Multi-key `load_many` / `load_many_ordered` wrap mutations in
     ///   [`PendingTx`], rolling back partial queue/index/batch writes on unwind.
     /// - `prime_overwrite` accounts for any evicted batch entry before inserting
-    ///   into `primed` and drops displaced values outside the lock.
+    ///   into `primed` and drops displaced keys/values outside the lock.
     /// - `clear` and `clear_all` swap/remove entries, update epoch and batch
     ///   tables atomically, and drop old keys/values outside the lock.
     /// - `BatchTable::push` / `clear_keeping` check `u32::MAX` overflow before

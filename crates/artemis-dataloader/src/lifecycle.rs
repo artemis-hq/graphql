@@ -422,7 +422,7 @@ pub(crate) const fn wave_transition(
 }
 
 /// Explicit lifecycle phase of `LoaderState`'s pending queue (`PendingQueue` in
-/// `src/loader.rs`), coupling `pending_keys`, `pending_batch`,
+/// `src/loader/state.rs`), coupling `pending_keys`, `pending_batch`,
 /// `pending_may_have_dups`, and `LoaderInner::has_pending`.
 ///
 /// Matches `PendingQueueTransition(p, ev)` in `spec/PendingQueue.tla`.

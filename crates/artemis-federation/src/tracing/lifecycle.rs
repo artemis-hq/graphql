@@ -5,8 +5,7 @@
 //! its input through [`decide_field_start`] / [`classify_field_end`] and sends
 //! one [`TraceEvent`] through [`transition`], then performs what the returned
 //! [`TraceAction`] says. The tables are model-checked in
-//! `spec/TraceLifecycle.tla` (`Step`, `DecideFieldStart`, `ClassifyFieldEnd`)
-//! and pinned row-by-row by `lifecycle::tests::decision_and_transition_tables_match_spec`.
+//! `spec/TraceLifecycle.tla` (`Step`, `DecideFieldStart`, `ClassifyFieldEnd`).
 
 /// Where one traced request is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -38,8 +38,7 @@ const MIXED_SOURCE_MSG: &str = "cannot combine add_sdl/add_ast with add_transfor
 /// `parse_sdl` only fails with at least one diagnostic. An empty `ParseFailed`
 /// would still fail the build.
 ///
-/// Model-checked by `spec/SubgraphBuilder.tla` and pinned row-by-row by
-/// `subgraph::tests::schema_source_transition_table_matches_spec`.
+/// Model-checked by `spec/SubgraphBuilder.tla`.
 #[derive(Default)]
 enum SchemaSource {
     /// No SDL, AST, or pre-transformed subgraph has been added yet.

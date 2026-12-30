@@ -103,6 +103,28 @@ impl PositionalBatchLoader for RecordingPositionalLoader {
 // PositionalBatchLoader tests
 // ============================================================================
 
+/// Code generic over `BatchLoader` calls `load_batch` directly on the adapter.
+#[tokio::test]
+async fn positional_adapter_load_batch_builds_a_map() {
+    let backend = RecordingPositionalLoader {
+        skip_odd: true,
+        ..Default::default()
+    };
+    let adapter = Positional::new(backend.clone());
+    assert_eq!(
+        adapter.load_batch(&[2, 3, 4]).await,
+        Ok(HashMap::from([
+            (2, "val-2".to_owned()),
+            (4, "val-4".to_owned())
+        ]))
+    );
+    backend.fail_next.store(true, Ordering::SeqCst);
+    assert_eq!(
+        adapter.load_batch(&[2]).await,
+        Err("positional failure".to_owned())
+    );
+}
+
 #[tokio::test]
 async fn positional_basic_load_load_many_ordered_missing_dedup_and_cache() {
     let backend = RecordingPositionalLoader {

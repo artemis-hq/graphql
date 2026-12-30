@@ -635,20 +635,19 @@ where
     where
         I: Iterator<Item = K>,
     {
-        match &self.index {
+        let (index, mut ctx) = self.split_for_bulk(chunk_layout, has_pending);
+        match index {
             KeyIndex::Cached(cache) => {
-                if cache.is_empty() && self.primed.is_empty() {
-                    self.load_many_cached_cold(chunk_layout, has_pending, iter, lower)
+                if cache.is_empty() && ctx.primed.is_empty() {
+                    ctx.load_many_cached_cold(cache, iter, lower)
                 } else {
-                    self.load_many_cached_warm(chunk_layout, has_pending, iter, lower)
+                    ctx.load_many_cached_warm(cache, iter, lower)
                 }
             }
-            KeyIndex::UncachedDedup(_) => {
-                self.load_many_uncached_dedup(chunk_layout, has_pending, iter, lower)
+            KeyIndex::UncachedDedup(pending_index) => {
+                ctx.load_many_uncached_dedup(pending_index, iter, lower)
             }
-            KeyIndex::Uncached => {
-                self.load_many_uncached_no_dedup(chunk_layout, has_pending, iter, lower)
-            }
+            KeyIndex::Uncached => ctx.load_many_uncached_no_dedup(iter, lower),
         }
     }
 
@@ -662,37 +661,73 @@ where
     where
         I: Iterator<Item = K>,
     {
-        match &self.index {
+        let (index, mut ctx) = self.split_for_bulk(chunk_layout, has_pending);
+        match index {
             KeyIndex::Cached(cache) => {
-                if cache.is_empty() && self.primed.is_empty() {
-                    self.load_many_ordered_cached_cold(chunk_layout, has_pending, iter, lower)
+                if cache.is_empty() && ctx.primed.is_empty() {
+                    ctx.load_many_ordered_cached_cold(cache, iter, lower)
                 } else {
-                    self.load_many_ordered_cached_warm(chunk_layout, has_pending, iter, lower)
+                    ctx.load_many_ordered_cached_warm(cache, iter, lower)
                 }
             }
-            KeyIndex::UncachedDedup(_) => {
-                self.load_many_ordered_uncached_dedup(chunk_layout, has_pending, iter, lower)
+            KeyIndex::UncachedDedup(pending_index) => {
+                ctx.load_many_ordered_uncached_dedup(pending_index, iter, lower)
             }
-            KeyIndex::Uncached => {
-                self.load_many_ordered_uncached_no_dedup(chunk_layout, has_pending, iter, lower)
-            }
+            KeyIndex::Uncached => ctx.load_many_ordered_uncached_no_dedup(iter, lower),
         }
     }
 
+    /// Borrow the mode's key map apart from the rest of the state, so each bulk
+    /// path receives the map it needs from the dispatching `match`.
+    #[inline]
+    fn split_for_bulk<'a>(
+        &'a mut self,
+        chunk_layout: ChunkLayout,
+        has_pending: &'a AtomicBool,
+    ) -> (&'a mut KeyIndex<K>, BulkEnqueue<'a, K, V, E>) {
+        (
+            &mut self.index,
+            BulkEnqueue {
+                primed: &self.primed,
+                pending: &mut self.pending,
+                batches: &mut self.batches,
+                cache_mutation_epoch: self.cache_mutation_epoch,
+                chunk_layout,
+                has_pending,
+            },
+        )
+    }
+}
+
+/// [`LoaderState`] minus its [`KeyIndex`], for the bulk enqueue paths.
+///
+/// Methods take the key map of the one mode they serve as a parameter, so
+/// running a path against the wrong [`KeyIndex`] variant does not compile.
+struct BulkEnqueue<'a, K, V, E> {
+    primed: &'a FastHashMap<K, Option<V>>,
+    pending: &'a mut PendingQueue<K, V, E>,
+    batches: &'a mut BatchTable<V, E>,
+    cache_mutation_epoch: u64,
+    chunk_layout: ChunkLayout,
+    has_pending: &'a AtomicBool,
+}
+
+impl<K, V, E> BulkEnqueue<'_, K, V, E>
+where
+    K: Eq + Hash + Clone,
+    V: Clone,
+    E: Clone,
+{
     #[inline]
     fn load_many_cached_cold<I>(
         &mut self,
-        chunk_layout: ChunkLayout,
-        has_pending: &AtomicBool,
+        cache: &mut FastHashMap<K, CacheEntry>,
         mut iter: I,
         lower: usize,
     ) -> LoadManyState<K, V, E>
     where
         I: Iterator<Item = K>,
     {
-        let KeyIndex::Cached(cache) = &mut self.index else {
-            unreachable!("load_many_cached_cold requires KeyIndex::Cached");
-        };
         let Some(first_key) = iter.next() else {
             return LoadManyState::Ready(Ok(HashMap::new()));
         };
@@ -714,10 +749,10 @@ where
                 let key_for_pending = vac.key().clone();
                 let (batch_id, batch_ref, _) = self.pending.push_cached(
                     key_for_pending,
-                    &mut self.batches,
+                    self.batches,
                     self.cache_mutation_epoch,
-                    chunk_layout,
-                    has_pending,
+                    self.chunk_layout,
+                    self.has_pending,
                     init_cap,
                 );
                 let batch = Arc::clone(batch_ref);
@@ -729,7 +764,7 @@ where
         };
         let PendingQueue::Open {
             keys: pending_keys, ..
-        } = &mut self.pending
+        } = &mut *self.pending
         else {
             unreachable!("PendingQueue is Open after push_cached");
         };
@@ -772,8 +807,7 @@ where
     #[inline]
     fn load_many_cached_warm<I>(
         &mut self,
-        chunk_layout: ChunkLayout,
-        has_pending: &AtomicBool,
+        cache: &mut FastHashMap<K, CacheEntry>,
         mut iter: I,
         lower: usize,
     ) -> LoadManyState<K, V, E>
@@ -782,20 +816,15 @@ where
     {
         let call_start_slot = next_slot_idx(self.pending.len());
         let mut builder = WarmManyBuilder::new(lower);
-        let had_miss = match self.load_many_cached_warm_phase1(
-            chunk_layout,
-            has_pending,
-            &mut iter,
-            lower,
-            &mut builder,
-        ) {
-            Ok(had_miss) => had_miss,
-            Err(err) => return LoadManyState::Ready(Err(err)),
-        };
+        let had_miss =
+            match self.load_many_cached_warm_phase1(cache, &mut iter, lower, &mut builder) {
+                Ok(had_miss) => had_miss,
+                Err(err) => return LoadManyState::Ready(Err(err)),
+            };
 
         if had_miss
             && let Err(err) =
-                self.load_many_cached_warm_phase2(call_start_slot, iter, lower, &mut builder)
+                self.load_many_cached_warm_phase2(cache, call_start_slot, iter, lower, &mut builder)
         {
             return LoadManyState::Ready(Err(err));
         }
@@ -808,8 +837,7 @@ where
     #[inline]
     fn load_many_cached_warm_phase1<I>(
         &mut self,
-        chunk_layout: ChunkLayout,
-        has_pending: &AtomicBool,
+        cache: &mut FastHashMap<K, CacheEntry>,
         iter: &mut I,
         lower: usize,
         builder: &mut WarmManyBuilder<K, V, E>,
@@ -817,9 +845,6 @@ where
     where
         I: Iterator<Item = K>,
     {
-        let KeyIndex::Cached(cache) = &mut self.index else {
-            unreachable!("load_many_cached_warm requires KeyIndex::Cached");
-        };
         let has_primed = !self.primed.is_empty();
         let primed_only = has_primed && cache.is_empty();
         let mut reserved_miss = false;
@@ -834,7 +859,7 @@ where
                 continue;
             }
             if !primed_only && let Some(&entry) = cache.get(&key) {
-                builder.record_hit(entry, key, &self.pending, &self.batches, lower)?;
+                builder.record_hit(entry, key, self.pending, self.batches, lower)?;
                 continue;
             }
 
@@ -857,10 +882,10 @@ where
                     let key_for_acc = vac.key().clone();
                     let (batch_id, batch_ref, _) = self.pending.push_cached(
                         key_for_pending,
-                        &mut self.batches,
+                        self.batches,
                         self.cache_mutation_epoch,
-                        chunk_layout,
-                        has_pending,
+                        self.chunk_layout,
+                        self.has_pending,
                         cap_hint,
                     );
                     vac.insert(CacheEntry::batch(batch_id, slot_idx));
@@ -873,8 +898,8 @@ where
                     builder.record_hit(
                         entry,
                         occ.key().clone(),
-                        &self.pending,
-                        &self.batches,
+                        self.pending,
+                        self.batches,
                         remaining,
                     )?;
                 }
@@ -889,6 +914,7 @@ where
     #[inline]
     fn load_many_cached_warm_phase2<I>(
         &mut self,
+        cache: &mut FastHashMap<K, CacheEntry>,
         call_start_slot: u32,
         iter: I,
         lower: usize,
@@ -897,14 +923,11 @@ where
     where
         I: Iterator<Item = K>,
     {
-        let KeyIndex::Cached(cache) = &mut self.index else {
-            unreachable!("load_many_cached_warm requires KeyIndex::Cached");
-        };
         let PendingQueue::Open {
             batch: open_batch,
             keys: pending_keys,
             ..
-        } = &mut self.pending
+        } = &mut *self.pending
         else {
             unreachable!("PendingQueue is Open after push_cached");
         };
@@ -969,17 +992,13 @@ where
     #[inline]
     fn load_many_uncached_dedup_cold<I>(
         &mut self,
-        chunk_layout: ChunkLayout,
-        has_pending: &AtomicBool,
+        pending_index: &mut FastHashMap<K, u32>,
         mut iter: I,
         lower: usize,
     ) -> LoadManyState<K, V, E>
     where
         I: Iterator<Item = K>,
     {
-        let KeyIndex::UncachedDedup(pending_index) = &mut self.index else {
-            unreachable!("load_many_uncached_dedup_cold requires KeyIndex::UncachedDedup");
-        };
         let start_slot = next_slot_idx(self.pending.len());
         let mut keys_vec = Vec::with_capacity(lower.min(64));
         let mut batch: Option<Arc<Batch<V, E>>> = None;
@@ -998,8 +1017,8 @@ where
                     key_for_pending,
                     false,
                     lower,
-                    chunk_layout,
-                    has_pending,
+                    self.chunk_layout,
+                    self.has_pending,
                 );
                 batch = Some(Arc::clone(batch_ref));
                 vac.insert(slot_idx);
@@ -1012,7 +1031,7 @@ where
         };
         let PendingQueue::Open {
             keys: pending_keys, ..
-        } = &mut self.pending
+        } = &mut *self.pending
         else {
             unreachable!("PendingQueue is Open after push_uncached");
         };
@@ -1049,30 +1068,26 @@ where
     #[inline]
     fn load_many_uncached_dedup<I>(
         &mut self,
-        chunk_layout: ChunkLayout,
-        has_pending: &AtomicBool,
+        pending_index: &mut FastHashMap<K, u32>,
         iter: I,
         lower: usize,
     ) -> LoadManyState<K, V, E>
     where
         I: Iterator<Item = K>,
     {
-        let KeyIndex::UncachedDedup(pending_index) = &mut self.index else {
-            unreachable!("load_many_uncached_dedup requires KeyIndex::UncachedDedup");
-        };
         if lower > 0 {
             self.pending.reserve_if_open(lower);
             pending_index.reserve(lower);
         }
         if pending_index.is_empty() {
-            return self.load_many_uncached_dedup_cold(chunk_layout, has_pending, iter, lower);
+            return self.load_many_uncached_dedup_cold(pending_index, iter, lower);
         }
 
         let PendingQueue::Open {
             batch: open_pending_batch,
             keys: pending_keys,
             ..
-        } = &mut self.pending
+        } = &mut *self.pending
         else {
             unreachable!("pending batch must be open when pending_index is non-empty");
         };
@@ -1124,8 +1139,6 @@ where
     #[inline]
     fn load_many_uncached_no_dedup<I>(
         &mut self,
-        chunk_layout: ChunkLayout,
-        has_pending: &AtomicBool,
         mut iter: I,
         lower: usize,
     ) -> LoadManyState<K, V, E>
@@ -1142,8 +1155,8 @@ where
             first_for_pending,
             true,
             lower,
-            chunk_layout,
-            has_pending,
+            self.chunk_layout,
+            self.has_pending,
         );
         let batch = Arc::clone(batch_ref);
         if lower > 1 {
@@ -1167,8 +1180,7 @@ where
     #[inline]
     fn load_many_ordered_cached_cold<I>(
         &mut self,
-        chunk_layout: ChunkLayout,
-        has_pending: &AtomicBool,
+        cache: &mut FastHashMap<K, CacheEntry>,
         mut iter: I,
         lower: usize,
     ) -> LoadManyOrderedState<V, E>
@@ -1180,9 +1192,6 @@ where
             Slots(Vec<u32>),
         }
 
-        let KeyIndex::Cached(cache) = &mut self.index else {
-            unreachable!("load_many_ordered_cached_cold requires KeyIndex::Cached");
-        };
         let Some(first_key) = iter.next() else {
             return LoadManyOrderedState::Ready(Ok(Vec::new()));
         };
@@ -1203,10 +1212,10 @@ where
             Entry::Vacant(vac) => {
                 let (batch_id, batch_ref, _) = self.pending.push_cached(
                     key_for_pending,
-                    &mut self.batches,
+                    self.batches,
                     self.cache_mutation_epoch,
-                    chunk_layout,
-                    has_pending,
+                    self.chunk_layout,
+                    self.has_pending,
                     init,
                 );
                 let batch = Arc::clone(batch_ref);
@@ -1217,7 +1226,7 @@ where
         };
         let PendingQueue::Open {
             keys: pending_keys, ..
-        } = &mut self.pending
+        } = &mut *self.pending
         else {
             unreachable!("PendingQueue is Open after push_cached");
         };
@@ -1281,17 +1290,13 @@ where
     #[inline]
     fn load_many_ordered_cached_warm<I>(
         &mut self,
-        chunk_layout: ChunkLayout,
-        has_pending: &AtomicBool,
+        cache: &mut FastHashMap<K, CacheEntry>,
         iter: I,
         lower: usize,
     ) -> LoadManyOrderedState<V, E>
     where
         I: Iterator<Item = K>,
     {
-        let KeyIndex::Cached(cache) = &mut self.index else {
-            unreachable!("load_many_ordered_cached_warm requires KeyIndex::Cached");
-        };
         let mut acc = OrderedAcc::Ready(Vec::new());
         let mut reserved_miss = false;
         let mut seen = 0usize;
@@ -1306,8 +1311,8 @@ where
                 Entry::Occupied(occ) => {
                     if let Err(err) = record_warm_ordered_hit(
                         *occ.get(),
-                        &self.pending,
-                        &self.batches,
+                        self.pending,
+                        self.batches,
                         &mut acc,
                         lower,
                     ) {
@@ -1329,8 +1334,8 @@ where
                             Entry::Occupied(occ) => {
                                 if let Err(err) = record_warm_ordered_hit(
                                     *occ.get(),
-                                    &self.pending,
-                                    &self.batches,
+                                    self.pending,
+                                    self.batches,
                                     &mut acc,
                                     lower,
                                 ) {
@@ -1348,10 +1353,10 @@ where
                     let key_for_pending = vac.key().clone();
                     let (batch_id, batch_ref, _) = self.pending.push_cached(
                         key_for_pending,
-                        &mut self.batches,
+                        self.batches,
                         self.cache_mutation_epoch,
-                        chunk_layout,
-                        has_pending,
+                        self.chunk_layout,
+                        self.has_pending,
                         cap_hint,
                     );
                     vac.insert(CacheEntry::batch(batch_id, slot_idx));
@@ -1365,17 +1370,13 @@ where
     #[inline]
     fn load_many_ordered_uncached_dedup<I>(
         &mut self,
-        chunk_layout: ChunkLayout,
-        has_pending: &AtomicBool,
+        pending_index: &mut FastHashMap<K, u32>,
         iter: I,
         lower: usize,
     ) -> LoadManyOrderedState<V, E>
     where
         I: Iterator<Item = K>,
     {
-        let KeyIndex::UncachedDedup(pending_index) = &mut self.index else {
-            unreachable!("load_many_ordered_uncached_dedup requires KeyIndex::UncachedDedup");
-        };
         if lower > 0 {
             self.pending.reserve_if_open(lower);
             pending_index.reserve(lower);
@@ -1398,8 +1399,8 @@ where
                         key_for_pending,
                         false,
                         lower,
-                        chunk_layout,
-                        has_pending,
+                        self.chunk_layout,
+                        self.has_pending,
                     );
                     vac.insert(idx);
                     (batch_ref, idx)
@@ -1413,8 +1414,6 @@ where
     #[inline]
     fn load_many_ordered_uncached_no_dedup<I>(
         &mut self,
-        chunk_layout: ChunkLayout,
-        has_pending: &AtomicBool,
         mut iter: I,
         lower: usize,
     ) -> LoadManyOrderedState<V, E>
@@ -1425,9 +1424,13 @@ where
             return LoadManyOrderedState::Ready(Ok(Vec::new()));
         };
         let start_slot = next_slot_idx(self.pending.len());
-        let (batch_ref, pending_keys) =
-            self.pending
-                .push_uncached_and_get_keys(first, true, lower, chunk_layout, has_pending);
+        let (batch_ref, pending_keys) = self.pending.push_uncached_and_get_keys(
+            first,
+            true,
+            lower,
+            self.chunk_layout,
+            self.has_pending,
+        );
         let batch = Arc::clone(batch_ref);
         if lower > 1 {
             pending_keys.reserve(lower - 1);

@@ -2227,7 +2227,10 @@ fn registry_named_cow_static_and_owned_replacement_across_promotion() {
 struct OwnsFuture<F>(Mutex<F>);
 
 impl<F: Send + 'static> Wake for OwnsFuture<F> {
-    fn wake(self: Arc<Self>) {}
+    // Not `Waker::noop()`: this waker exists to own (and drop) the future.
+    fn wake(self: Arc<Self>) {
+        drop(self);
+    }
 }
 
 fn owning_waker(loader: &DataLoader<GatedLoader>, key: u64) -> Waker {
@@ -3560,7 +3563,8 @@ fn waker_clone_panic_while_parking_never_strands_a_waiter() {
 //
 // These pin what a caller of `dispatch()` observes. The enclosing `async fn`
 // frames also drop their locals on unwind, so the move-out-before-poll order
-// itself is pinned by the `multi_group_state_*` unit tests in `src/loader.rs`.
+// itself is pinned by the `multi_group_state_*` unit tests in
+// `src/loader/dispatch.rs`.
 // ---------------------------------------------------------------------------
 
 /// Re-polling a `dispatch()` future after a caught panic must hit the re-poll
@@ -3779,6 +3783,147 @@ fn chunked_dispatch_multi_group_init_panic_drops_earlier_pending_group_immediate
             1..=3 => assert_eq!(poll_once(fut, noop), Poll::Ready(Ok(Some(k as u64 * 10)))),
             0 | 4 => expect_abort_panic(fut, noop),
             _ => unreachable!(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Evicted keys are user values: their `Drop` runs after the eviction is
+// accounted for and after the loader is unlocked (`spec/KeyCache.tla`).
+// ---------------------------------------------------------------------------
+
+/// What the next dropped [`HostileKey`] does. Disarms itself when it fires.
+#[derive(Default)]
+enum OnKeyDrop {
+    #[default]
+    Nothing,
+    Panic,
+    /// Fails unless the loader is unlocked, without blocking on it.
+    ProbeUnlocked(DataLoader<HostileKeyLoader>),
+}
+
+#[derive(Clone)]
+struct HostileKey {
+    id: u64,
+    on_drop: Arc<Mutex<OnKeyDrop>>,
+}
+
+impl PartialEq for HostileKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+impl Eq for HostileKey {}
+impl std::hash::Hash for HostileKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+    }
+}
+
+impl Drop for HostileKey {
+    fn drop(&mut self) {
+        let action = std::mem::take(&mut *self.on_drop.lock().unwrap());
+        match action {
+            OnKeyDrop::Nothing => {}
+            OnKeyDrop::Panic => panic!("K::drop panicked"),
+            OnKeyDrop::ProbeUnlocked(loader) => {
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(loader.cache_len());
+                });
+                rx.recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("an evicted key was dropped while the loader was locked");
+            }
+        }
+    }
+}
+
+struct HostileKeyLoader;
+impl BatchLoader for HostileKeyLoader {
+    type Key = HostileKey;
+    type Value = u64;
+    type Error = ();
+    fn load_batch(
+        &self,
+        keys: &[HostileKey],
+    ) -> impl Future<Output = Result<HashMap<HostileKey, u64>, ()>> + Send {
+        std::future::ready(Ok(keys.iter().map(|k| (k.clone(), k.id * 10)).collect()))
+    }
+}
+
+/// A `K::drop` that panics while `clear` / `prime_overwrite` evicts a queued
+/// key must not skip `may_have_dups`: the key can then be queued twice in one
+/// batch, and the second slot would resolve to `None`.
+#[test]
+fn panicking_key_drop_on_eviction_keeps_duplicate_accounting() {
+    for overwrite in [false, true] {
+        let on_drop = Arc::new(Mutex::new(OnKeyDrop::Nothing));
+        let key = |id| HostileKey {
+            id,
+            on_drop: Arc::clone(&on_drop),
+        };
+        let loader = DataLoader::new(HostileKeyLoader);
+        let noop = Waker::noop();
+        let probe = key(1);
+
+        let mut first = loader.load(key(1));
+        let incoming = overwrite.then(|| key(1));
+        *on_drop.lock().unwrap() = OnKeyDrop::Panic;
+        let evicted = catch_unwind(AssertUnwindSafe(|| match incoming {
+            Some(incoming) => loader.prime_overwrite(incoming, 99),
+            None => loader.clear(&probe),
+        }));
+        assert!(evicted.is_err(), "overwrite={overwrite}: K::drop must run");
+        if overwrite {
+            assert_eq!(
+                poll_once(&mut loader.load(key(1)), noop),
+                Poll::Ready(Ok(Some(99))),
+                "the overwrite must be complete before the old key is dropped"
+            );
+            loader.clear(&probe);
+        }
+
+        let mut second = loader.load(key(1));
+        let mut dispatch = Box::pin(loader.dispatch());
+        assert_eq!(poll_once(&mut dispatch, noop), Poll::Ready(2));
+        for fut in [&mut first, &mut second] {
+            assert_eq!(
+                poll_once(fut, noop),
+                Poll::Ready(Ok(Some(10))),
+                "overwrite={overwrite}"
+            );
+        }
+    }
+}
+
+/// `clear` and `prime_overwrite` drop evicted keys unlocked, whether the entry
+/// was batch-backed or primed.
+#[test]
+fn evicted_keys_are_dropped_after_unlocking() {
+    for primed in [false, true] {
+        for overwrite in [false, true] {
+            let on_drop = Arc::new(Mutex::new(OnKeyDrop::Nothing));
+            let key = |id| HostileKey {
+                id,
+                on_drop: Arc::clone(&on_drop),
+            };
+            let loader = DataLoader::new(HostileKeyLoader);
+            let probe = key(1);
+            if primed {
+                assert!(loader.prime(key(1), 7));
+            } else {
+                drop(loader.load(key(1)));
+            }
+            let incoming = overwrite.then(|| key(1));
+            *on_drop.lock().unwrap() = OnKeyDrop::ProbeUnlocked(loader.clone());
+            match incoming {
+                Some(incoming) => loader.prime_overwrite(incoming, 99),
+                None => loader.clear(&probe),
+            }
+            assert!(
+                matches!(*on_drop.lock().unwrap(), OnKeyDrop::Nothing),
+                "primed={primed} overwrite={overwrite}: the evicted key must be dropped"
+            );
         }
     }
 }
