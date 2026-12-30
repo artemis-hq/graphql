@@ -823,9 +823,9 @@ pub fn entity(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// `#[entity(Type, key = "field", loader = L)]` on the `#[resolvers]` impl
 /// block or a unit struct.
 ///
-/// The function must be synchronous, take only key fields (and/or
-/// `&Representation`), and return `K` or `Option<K>`. On a free function this
-/// also defines `register_<name>`.
+/// The function must be synchronous, take only key fields, `#[rep] key: T`
+/// (`T: FromRepresentation`), and/or `&Representation`, and return `K` or
+/// `Option<K>`. On a free function this also defines `register_<name>`.
 ///
 /// ```
 /// use std::collections::HashMap;

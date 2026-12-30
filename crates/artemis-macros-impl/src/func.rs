@@ -754,7 +754,7 @@ fn admit(site: Site, role: &Role<'_>, ty: &Type, uses: &mut Uses, errors: &mut E
             } else if matches!(role, Role::Representation { by_ref: false }) {
                 "an #[entity_key] function borrows the representation: take `&Representation`"
             } else {
-                "an #[entity_key] function only takes key fields (or `&Representation`): move \
+                "an #[entity_key] function only takes key fields, `#[rep] key: T`, or `&Representation`: move \
                  this parameter to a resolver"
             },
         );
@@ -807,7 +807,7 @@ fn role<'a>(
                     attr,
                     format!(
                         "`#[{name}]` is not available here: an #[entity_key] function only takes \
-                         key fields (or `&Representation`)"
+                         key fields, `#[rep] key: T`, or `&Representation`"
                     ),
                 );
                 return None;

@@ -598,7 +598,7 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
                         if inputs != 1 {
                             errors.at(
                                 method.sig.ident.span(),
-                                "a batch #[entity] function takes exactly one keys parameter (`Vec<K>` or `Vec<Representation>`)",
+                                "a batch #[entity] function takes exactly one keys parameter (`Vec<K>`, `#[rep] Vec<K>`, or `Vec<Representation>`)",
                             );
                         } else if func::batch_output(&parsed).is_none() {
                             errors.at(

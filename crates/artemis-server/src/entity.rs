@@ -541,55 +541,76 @@ where
     }
 }
 
-/// Outcome of parsing a batch of federation representations into typed keys
-/// or structs without allocating error masks on the happy path.
+/// A batch of federation representations parsed into typed keys, without
+/// allocating per-slot bookkeeping while every representation is valid.
 enum ParsedBatch<K> {
+    /// Every representation parsed so far is valid (also the initial state).
     AllValid(Vec<K>),
-    AllInvalid(Vec<Result<ResolvedValue, FieldError>>),
+    /// At least one representation was parsed and none is valid.
+    AllInvalid(Vec<FieldError>),
+    /// Both kinds occurred: `slots` has one entry per representation, `None`
+    /// standing for the next key of `valid`.
     Partial {
         valid: Vec<K>,
         slots: Vec<Option<FieldError>>,
     },
 }
 
-fn parse_batch<K, T>(
-    items: Vec<T>,
-    mut f: impl FnMut(T) -> Result<K, FieldError>,
-) -> ParsedBatch<K> {
-    let len = items.len();
-    let mut valid = Vec::new();
-    let mut slots: Option<Vec<Option<FieldError>>> = None;
-    for (i, item) in items.into_iter().enumerate() {
-        match f(item) {
-            Ok(k) => {
-                if valid.is_empty() && slots.is_none() {
-                    valid.reserve(len);
+impl<K> ParsedBatch<K> {
+    /// Record the outcome of parsing the next of `len` representations.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn push(&mut self, len: usize, parsed: Result<K, FieldError>) {
+        match self {
+            Self::AllValid(valid) => match parsed {
+                Ok(key) => valid.push(key),
+                Err(err) if valid.is_empty() => {
+                    let mut errors = Vec::with_capacity(len);
+                    errors.push(err);
+                    *self = Self::AllInvalid(errors);
                 }
-                valid.push(k);
-                if let Some(mask) = &mut slots {
-                    mask.push(None);
+                Err(err) => {
+                    let mut slots = Vec::with_capacity(len);
+                    slots.resize_with(valid.len(), || None);
+                    slots.push(Some(err));
+                    *self = Self::Partial {
+                        valid: std::mem::take(valid),
+                        slots,
+                    };
                 }
-            }
-            Err(err) => {
-                let mask = slots.get_or_insert_with(|| {
-                    let mut v = Vec::with_capacity(len);
-                    v.resize_with(i, || None);
-                    v
-                });
-                mask.push(Some(err));
-            }
+            },
+            Self::AllInvalid(errors) => match parsed {
+                Ok(key) => {
+                    let mut slots = Vec::with_capacity(len);
+                    slots.extend(errors.drain(..).map(Some));
+                    slots.push(None);
+                    *self = Self::Partial {
+                        valid: vec![key],
+                        slots,
+                    };
+                }
+                Err(err) => errors.push(err),
+            },
+            Self::Partial { valid, slots } => match parsed {
+                Ok(key) => {
+                    valid.push(key);
+                    slots.push(None);
+                }
+                Err(err) => slots.push(Some(err)),
+            },
         }
     }
-    match slots {
-        None => ParsedBatch::AllValid(valid),
-        Some(slots) if valid.is_empty() => ParsedBatch::AllInvalid(
-            slots
-                .into_iter()
-                .map(|e| Err(e.expect("all slots hold errors")))
-                .collect(),
-        ),
-        Some(slots) => ParsedBatch::Partial { valid, slots },
+}
+
+fn parse_batch<K>(
+    representations: Vec<Representation>,
+    mut parse: impl FnMut(Representation) -> Result<K, FieldError>,
+) -> ParsedBatch<K> {
+    let len = representations.len();
+    let mut batch = ParsedBatch::AllValid(Vec::with_capacity(len));
+    for rep in representations {
+        batch.push(len, parse(rep));
     }
+    batch
 }
 
 fn parse_typed_batch<K: FromRepresentation>(
@@ -601,42 +622,59 @@ fn parse_typed_batch<K: FromRepresentation>(
     })
 }
 
+/// The result of a batch in which no representation parsed.
+#[cold]
+fn all_invalid(errors: Vec<FieldError>) -> BoxFuture<'static, EntityBatchResult> {
+    Box::pin(std::future::ready(Ok(errors
+        .into_iter()
+        .map(Err)
+        .collect())))
+}
+
+/// Fail the valid slots of a partially parsed batch with `err`, keeping the
+/// parse error of every other slot.
+#[cold]
+fn fail_valid_slots(
+    slots: Vec<Option<FieldError>>,
+    err: &FieldError,
+) -> Vec<Result<ResolvedValue, FieldError>> {
+    slots
+        .into_iter()
+        .map(|slot| Err(slot.unwrap_or_else(|| err.clone())))
+        .collect()
+}
+
 fn merge_typed_batch_result<T: IntoResolvedValue>(
+    type_name: &str,
     slots: Vec<Option<FieldError>>,
     valid_count: usize,
     res: Result<Vec<Result<T, Error>>, Error>,
     policy: &ErrorPolicy,
 ) -> Vec<Result<ResolvedValue, FieldError>> {
-    match res {
-        Ok(items) => {
-            if items.len() != valid_count {
-                // Hand back an empty vec so `artemis-federation` reports `WrongCount`
-                // instead of misaligning slots.
-                return Vec::new();
-            }
-            let mut items = items.into_iter();
-            slots
-                .into_iter()
-                .map(|err| match err {
-                    Some(e) => Err(e),
-                    None => match items.next().expect("items.len() == valid_count") {
-                        Ok(v) => Ok(v.into_resolved_value()),
-                        Err(e) => Err(policy.map(e)),
-                    },
-                })
-                .collect()
-        }
-        Err(e) => {
-            let mapped = policy.map(e);
-            slots
-                .into_iter()
-                .map(|err| match err {
-                    Some(parse_err) => Err(parse_err),
-                    None => Err(mapped.clone()),
-                })
-                .collect()
-        }
+    let items = match res {
+        Ok(items) => items,
+        Err(e) => return fail_valid_slots(slots, &policy.map(e)),
+    };
+    if items.len() != valid_count {
+        // `artemis-federation` only sees the merged batch, so report a wrong
+        // count here (in its wording) instead of misaligning slots.
+        let err = FieldError::new(format!(
+            "Entity resolver for \"{type_name}\" returned {} results for {valid_count} representations",
+            items.len()
+        ));
+        return fail_valid_slots(slots, &err);
     }
+    let mut items = items.into_iter();
+    slots
+        .into_iter()
+        .filter_map(|slot| match slot {
+            Some(err) => Some(Err(err)),
+            None => items.next().map(|item| match item {
+                Ok(v) => Ok(v.into_resolved_value()),
+                Err(e) => Err(policy.map(e)),
+            }),
+        })
+        .collect()
 }
 
 /// One typed representation at a time, synchronously.
@@ -875,7 +913,7 @@ where
     ) -> BoxFuture<'a, EntityBatchResult> {
         let policy = &self.shared.policy;
         match parse_typed_batch::<K>(representations, policy) {
-            ParsedBatch::AllInvalid(errors) => Box::pin(std::future::ready(Ok(errors))),
+            ParsedBatch::AllInvalid(errors) => all_invalid(errors),
             ParsedBatch::AllValid(keys) => {
                 let fut = (self.f)(EntityCtx::new(ctx, &self.shared), keys);
                 Box::pin(fut.map(move |res| {
@@ -890,13 +928,18 @@ where
                 }))
             }
             ParsedBatch::Partial { valid, slots } => {
+                let type_name = ctx.type_name;
                 let valid_count = valid.len();
                 let fut = (self.f)(EntityCtx::new(ctx, &self.shared), valid);
-                Box::pin(
-                    fut.map(move |res| {
-                        Ok(merge_typed_batch_result(slots, valid_count, res, policy))
-                    }),
-                )
+                Box::pin(fut.map(move |res| {
+                    Ok(merge_typed_batch_result(
+                        type_name,
+                        slots,
+                        valid_count,
+                        res,
+                        policy,
+                    ))
+                }))
             }
         }
     }
@@ -925,7 +968,7 @@ where
     ) -> BoxFuture<'a, EntityBatchResult> {
         let parsed = parse_typed_batch::<K>(representations, &self.shared.policy);
         match parsed {
-            ParsedBatch::AllInvalid(errors) => Box::pin(std::future::ready(Ok(errors))),
+            ParsedBatch::AllInvalid(errors) => all_invalid(errors),
             ParsedBatch::AllValid(keys) => Box::pin(async move {
                 let ctx = EntityCtx::new(ctx, &self.shared);
                 let items = (self.f)(&ctx, keys)
@@ -944,6 +987,7 @@ where
                 let ctx = EntityCtx::new(ctx, &self.shared);
                 let res = (self.f)(&ctx, valid).await;
                 Ok(merge_typed_batch_result(
+                    ctx.type_name(),
                     slots,
                     valid_count,
                     res,
@@ -1147,7 +1191,7 @@ where
             KeyExtraction::Missing => Err(missing_key_error(policy, type_name)),
             KeyExtraction::Error(e) => Err(policy.map(e)),
         }) {
-            ParsedBatch::AllInvalid(errors) => Box::pin(std::future::ready(Ok(errors))),
+            ParsedBatch::AllInvalid(errors) => all_invalid(errors),
             ParsedBatch::AllValid(keys) => {
                 let fut = loader.load_many_ordered(keys);
                 Box::pin(fut.map(move |res| {
@@ -1171,16 +1215,7 @@ where
                             })
                             .collect())
                     }
-                    Err(e) => {
-                        let mapped = policy.map(e.into());
-                        Ok(slots
-                            .into_iter()
-                            .map(|err| match err {
-                                Some(parse_err) => Err(parse_err),
-                                None => Err(mapped.clone()),
-                            })
-                            .collect())
-                    }
+                    Err(e) => Ok(fail_valid_slots(slots, &policy.map(e.into()))),
                 }))
             }
         }
@@ -1675,5 +1710,95 @@ mod join_all_tests {
             <FieldKey as EntityKey<String>>::extract_owned(&key, missing),
             KeyExtraction::Missing
         ));
+    }
+}
+
+#[cfg(test)]
+mod parsed_batch_tests {
+    use super::*;
+
+    fn message(slot: &Result<ResolvedValue, FieldError>) -> &str {
+        slot.as_ref().map_or_else(|e| e.message.as_str(), |_| "ok")
+    }
+
+    fn parse(pattern: &[bool]) -> ParsedBatch<usize> {
+        let mut batch = ParsedBatch::AllValid(Vec::new());
+        for (i, valid) in pattern.iter().enumerate() {
+            let parsed = if *valid {
+                Ok(i)
+            } else {
+                Err(FieldError::new(format!("bad {i}")))
+            };
+            batch.push(pattern.len(), parsed);
+        }
+        batch
+    }
+
+    /// Assert that valid slots hold `expected(i)` and the others their own
+    /// parse error.
+    fn assert_merged(
+        pattern: &[bool],
+        slots: &[Option<FieldError>],
+        res: Result<Vec<Result<Value, Error>>, Error>,
+        expected: impl Fn(usize) -> String,
+    ) {
+        let valid_count = pattern.iter().filter(|v| **v).count();
+        let out = merge_typed_batch_result(
+            "T",
+            slots.to_vec(),
+            valid_count,
+            res,
+            &ErrorPolicy::default(),
+        );
+        assert_eq!(out.len(), pattern.len());
+        for (i, slot) in out.iter().enumerate() {
+            let want = if pattern[i] {
+                expected(i)
+            } else {
+                format!("bad {i}")
+            };
+            assert_eq!(message(slot), want, "{pattern:?}[{i}]");
+        }
+    }
+
+    /// Every valid/invalid sequence up to length 4, against every resolver
+    /// outcome: each slot keeps its own result whatever the order.
+    #[test]
+    fn every_parse_sequence_keeps_slots_aligned() {
+        for len in 0..=4usize {
+            for mask in 0..1u32 << len {
+                let pattern: Vec<bool> = (0..len).map(|i| mask & (1 << i) != 0).collect();
+                let keys: Vec<usize> = (0..len).filter(|i| pattern[*i]).collect();
+                match parse(&pattern) {
+                    ParsedBatch::AllValid(valid) => {
+                        assert_eq!(valid.len(), len);
+                        assert_eq!(valid, keys);
+                    }
+                    ParsedBatch::AllInvalid(errors) => {
+                        assert_eq!(keys, [] as [usize; 0]);
+                        assert_eq!(errors.len(), len);
+                        assert_ne!(len, 0);
+                    }
+                    ParsedBatch::Partial { valid, slots } => {
+                        assert!(!keys.is_empty() && keys.len() < len);
+                        assert_eq!(valid, keys);
+                        let items = keys
+                            .iter()
+                            .map(|k| Err(Error::new(format!("key {k}"))))
+                            .collect();
+                        assert_merged(&pattern, &slots, Ok(items), |i| format!("key {i}"));
+                        assert_merged(&pattern, &slots, Err(Error::new("down")), |_| {
+                            "down".to_owned()
+                        });
+                        assert_merged(&pattern, &slots, Ok(Vec::new()), |_| {
+                            format!(
+                                "Entity resolver for \"T\" returned 0 results for {} representations",
+                                keys.len()
+                            )
+                        });
+                    }
+                }
+            }
+        }
     }
 }

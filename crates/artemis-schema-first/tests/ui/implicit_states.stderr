@@ -1,4 +1,4 @@
-error: an #[entity_key] function only takes key fields (or `&Representation`): move this parameter to a resolver
+error: an #[entity_key] function only takes key fields, `#[rep] key: T`, or `&Representation`: move this parameter to a resolver
   --> tests/ui/implicit_states.rs:30:21
    |
 30 | fn product_key(ctx: EntityCtx<'_>, rep: Representation, sku: String) -> String {

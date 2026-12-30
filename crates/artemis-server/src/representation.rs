@@ -12,7 +12,7 @@
 use artemis_core::{OrderedMap, Value};
 use artemis_federation::Representation;
 
-use crate::error::{Error, codes};
+use crate::error::{Error, InputFault, codes};
 use crate::value::{FromValue, FromValueRef};
 
 /// Deserialize a typed key or representation struct from an Apollo Federation
@@ -151,17 +151,6 @@ fn display_type_name<'a>(rep: &'a Representation, fallback: &'a str) -> &'a str 
     if tn.is_empty() { fallback } else { tn }
 }
 
-fn is_graphql_name(s: &str) -> bool {
-    let mut bytes = s.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    if !matches!(first, b'_' | b'A'..=b'Z' | b'a'..=b'z') {
-        return false;
-    }
-    bytes.all(|b| matches!(b, b'_' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'))
-}
-
 #[cold]
 #[inline(never)]
 fn missing_representation_field(type_name: &str, field: &str) -> Error {
@@ -183,31 +172,13 @@ fn unknown_representation_field(type_name: &str, field: &str) -> Error {
 #[cold]
 #[inline(never)]
 fn invalid_representation_field(type_name: &str, field: &str, err: &Error) -> Error {
-    let raw = err.message();
-    let mut msg = raw.as_str();
-    let mut path = String::from(field);
-    while let Some((head, rest)) = msg.split_once(": ")
-        && let Some((ty, sub)) = head.split_once('.')
-        && is_graphql_name(ty)
-        && is_graphql_name(sub)
-    {
-        path.push('.');
-        path.push_str(sub);
-        msg = rest;
+    match InputFault::at_field(field, err) {
+        InputFault::Missing { path } => missing_representation_field(type_name, &path),
+        InputFault::Invalid { path, message } => Error::new(format!(
+            "representation for \"{type_name}\" has invalid field \"{path}\": {message}"
+        ))
+        .with_code(codes::BAD_USER_INPUT),
     }
-    if let Some(head) = msg.strip_suffix(" is missing")
-        && let Some((ty, sub)) = head.split_once('.')
-        && is_graphql_name(ty)
-        && is_graphql_name(sub)
-    {
-        path.push('.');
-        path.push_str(sub);
-        return missing_representation_field(type_name, &path);
-    }
-    Error::new(format!(
-        "representation for \"{type_name}\" has invalid field \"{path}\": {msg}"
-    ))
-    .with_code(codes::BAD_USER_INPUT)
 }
 
 /// Extract `field` from `rep` and convert it to `T`.
@@ -517,6 +488,44 @@ mod tests {
                 .unwrap(),
             "representation for \"VariantKey\" is missing required field \"sku\"",
         );
+    }
+
+    /// Custom conversion messages that merely look like a nested field path are
+    /// reported verbatim against the field that was actually converted.
+    #[test]
+    fn custom_error_messages_are_not_mistaken_for_field_paths() {
+        struct Host;
+        impl FromValue for Host {
+            fn from_value(value: &Value) -> Result<Self, Error> {
+                Err(Error::new(value.as_str().unwrap_or_default()))
+            }
+        }
+        struct Site;
+        impl FromValue for Site {
+            fn from_value(value: &Value) -> Result<Self, Error> {
+                let obj = input_object(value, "SiteInput")?;
+                input_field::<Host>(obj, "SiteInput", "host").map(|_| Self)
+            }
+        }
+        for text in [
+            "example.com: host not allowed",
+            "user.email is missing",
+            "a.b: c.d: e",
+        ] {
+            let rep = make_rep(Value::object([
+                ("__typename", Value::from("Page")),
+                ("url", Value::from(text)),
+                ("site", Value::object([("host", Value::from(text))])),
+            ]));
+            assert_bad_user_input(
+                rep.field::<Host>("url").err().unwrap(),
+                &format!("representation for \"Page\" has invalid field \"url\": {text}"),
+            );
+            assert_bad_user_input(
+                rep.field::<Site>("site").err().unwrap(),
+                &format!("representation for \"Page\" has invalid field \"site.host\": {text}"),
+            );
+        }
     }
 
     #[test]

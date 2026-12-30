@@ -1498,3 +1498,58 @@ fn typed_named_loader_and_try_with_key_work() {
         Some(codes::BAD_USER_INPUT)
     );
 }
+
+/// A batch resolver returning the wrong number of items must not discard the
+/// `BAD_USER_INPUT` errors of representations that never reached it, and must
+/// report the counts it actually saw.
+#[test]
+fn typed_batch_wrong_count_keeps_sibling_parse_errors() {
+    async fn named(
+        _ctx: &EntityCtx<'_>,
+        _keys: Vec<StrictVariantKey>,
+    ) -> Result<Vec<Result<Value, Error>>, Error> {
+        Ok(vec![Ok(Value::empty_object())])
+    }
+    let server = Server::builder()
+        .sdl(TYPED_REP_SDL)
+        .query("ping", |_| Ok(true))
+        .entity_typed("SyncVariant", |_, _: VariantKey| Ok(Value::Null))
+        .entity_typed("AsyncVariant", |_, _: VariantKey| Ok(Value::Null))
+        .entity_typed("LoadedVariant", |_, _: VariantKey| Ok(Value::Null))
+        .entity_typed("StrictVariant", |_, _: VariantKey| Ok(Value::Null))
+        .entity_batch_typed("BatchVariant", |_, _keys: Vec<StrictVariantKey>| async {
+            Ok(vec![Ok(Value::empty_object())])
+        })
+        .entity_batch_typed_async_fn("WiredVariant", named)
+        .build()
+        .expect("server builds");
+    for ty in ["BatchVariant", "WiredVariant"] {
+        let resp = run(
+            &server,
+            Request::new(format!("{ENTITIES}__typename }} }}")).variable(
+                "representations",
+                v(&format!(
+                    r#"[
+                        {{ __typename: "{ty}", sku: "A" }},
+                        {{ __typename: "{ty}", sku: 7 }},
+                        {{ __typename: "{ty}", sku: "B" }}
+                    ]"#
+                )),
+            ),
+        );
+        let messages: Vec<_> = resp.errors.iter().map(|e| e.message.as_str()).collect();
+        let count =
+            format!("Entity resolver for \"{ty}\" returned 1 results for 2 representations");
+        let invalid = format!(
+            "representation for \"{ty}\" has invalid field \"sku\": expected String, found Int"
+        );
+        assert_eq!(messages, [count.as_str(), invalid.as_str(), count.as_str()]);
+        assert_eq!(
+            resp.errors[1]
+                .extensions
+                .get("code")
+                .and_then(Value::as_str),
+            Some(codes::BAD_USER_INPUT)
+        );
+    }
+}

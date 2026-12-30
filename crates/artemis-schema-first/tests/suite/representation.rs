@@ -196,8 +196,13 @@ impl VariantResolvers {
 }
 
 #[entity_key(LoadedVariant, loader = VariantLoader)]
-fn loaded_variant_key(#[rep] key: VariantKey) -> Option<String> {
-    key.external_sku.or(key.internal_sku)
+fn loaded_variant_key(
+    #[rep] key: VariantKey,
+    #[field("internalSku")] internal: Option<String>,
+    rep: &Representation,
+) -> Option<String> {
+    assert_eq!(rep.type_name(), key.kind);
+    key.external_sku.or(internal)
 }
 
 fn build_server() -> (Server, Arc<AtomicUsize>) {

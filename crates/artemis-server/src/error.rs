@@ -77,6 +77,10 @@ trait ErrorInner: Send + Sync {
     fn as_std_error(&self) -> Option<&(dyn StdError + 'static)>;
     fn add_extension(&mut self, key: String, value: Value);
     fn message(&self) -> String;
+    /// Which input field failed to convert, when known.
+    fn input_fault(&self) -> Option<&InputFault> {
+        None
+    }
     fn fmt_debug(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
     fn fmt_display(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
     fn into_field_error(self: Box<Self>, policy: &ErrorPolicy) -> (FieldError, ErrorOrigin);
@@ -111,6 +115,77 @@ impl ErrorInner for PublicError {
 
     fn into_field_error(self: Box<Self>, _policy: &ErrorPolicy) -> (FieldError, ErrorOrigin) {
         (self.0, ErrorOrigin::Public)
+    }
+}
+
+/// Which field of an input value failed to convert, with a path relative to
+/// that value (`"region.code"`).
+///
+/// Carried next to the rendered message so an outer converter can re-root the
+/// path without parsing text, which may come from user code.
+#[derive(Debug)]
+pub(crate) enum InputFault {
+    Missing { path: String },
+    Invalid { path: String, message: String },
+}
+
+impl InputFault {
+    /// The fault of converting `field` when that conversion failed with `error`.
+    #[cold]
+    pub(crate) fn at_field(field: &str, error: &Error) -> Self {
+        match error.inner.input_fault() {
+            Some(Self::Missing { path }) => Self::Missing {
+                path: format!("{field}.{path}"),
+            },
+            Some(Self::Invalid { path, message }) => Self::Invalid {
+                path: format!("{field}.{path}"),
+                message: message.clone(),
+            },
+            None => Self::Invalid {
+                path: field.to_owned(),
+                message: error.message(),
+            },
+        }
+    }
+}
+
+/// A public `BAD_USER_INPUT` error that knows which input field failed.
+struct InputError {
+    error: PublicError,
+    fault: InputFault,
+}
+
+impl ErrorInner for InputError {
+    fn is_internal(&self) -> bool {
+        self.error.is_internal()
+    }
+
+    fn as_std_error(&self) -> Option<&(dyn StdError + 'static)> {
+        self.error.as_std_error()
+    }
+
+    fn add_extension(&mut self, key: String, value: Value) {
+        self.error.add_extension(key, value);
+    }
+
+    fn message(&self) -> String {
+        self.error.message()
+    }
+
+    fn input_fault(&self) -> Option<&InputFault> {
+        Some(&self.fault)
+    }
+
+    fn fmt_debug(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt_debug(f)
+    }
+
+    fn fmt_display(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt_display(f)
+    }
+
+    fn into_field_error(self: Box<Self>, _policy: &ErrorPolicy) -> FieldError {
+        self.error.0
     }
 }
 
@@ -173,6 +248,18 @@ impl Error {
         Self {
             inner: Box::new(PublicError(error)),
         }
+    }
+
+    /// A public `BAD_USER_INPUT` error for an input field that failed to
+    /// convert.
+    pub(crate) fn input(message: String, fault: InputFault) -> Self {
+        Self {
+            inner: Box::new(InputError {
+                error: PublicError(FieldError::new(message)),
+                fault,
+            }),
+        }
+        .with_code(codes::BAD_USER_INPUT)
     }
 
     /// An internal error. Its text is hidden from clients unless a mapper

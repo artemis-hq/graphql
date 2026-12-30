@@ -828,3 +828,93 @@ fn ergonomic_scalars_coercer_output_only_and_custom_scalar_in_code_first() {
         .assert_ok()
         .assert_data(r#"{"echoTag":"out:var:y","echoStamp":"ts:99"}"#);
 }
+
+// ---------------------------------------------------------------------------
+// `#[rep]` typed representations on `#[object]` entities
+// ---------------------------------------------------------------------------
+
+#[derive(artemis_code_first::Representation)]
+struct CodeRep {
+    code: String,
+}
+
+#[derive(SimpleObject, Debug, Clone)]
+#[graphql(key = "code", complex)]
+struct SingleRep {
+    code: String,
+}
+
+#[object(complex)]
+impl SingleRep {
+    /// The raw representation is moved while `key` is read from it, so the
+    /// extraction must run first whatever the parameter order.
+    #[entity]
+    async fn load(raw: artemis_server::Representation, #[rep] key: CodeRep) -> SingleRep {
+        ready(()).await;
+        SingleRep {
+            code: format!("{}/{}", raw.type_name(), key.code),
+        }
+    }
+}
+
+#[derive(SimpleObject, Debug, Clone)]
+#[graphql(key = "code", complex)]
+struct BatchRep {
+    code: String,
+}
+
+#[object(complex)]
+impl BatchRep {
+    #[entity(batch)]
+    fn load(#[rep] keys: Vec<CodeRep>) -> Vec<BatchRep> {
+        keys.into_iter()
+            .map(|k| BatchRep { code: k.code })
+            .collect()
+    }
+}
+
+struct RepQuery;
+
+#[object]
+impl RepQuery {
+    fn single() -> Option<SingleRep> {
+        None
+    }
+
+    fn batch() -> Option<BatchRep> {
+        None
+    }
+}
+
+#[tokio::test]
+async fn rep_params_on_object_entities() {
+    let server = Schema::builder()
+        .federation(FederationVersion::V2_7)
+        .query(RepQuery)
+        .build()
+        .into_server_builder()
+        .build()
+        .unwrap();
+    let resp = server
+        .execute(artemis_server::Request::new(
+            r#"{ _entities(representations: [
+                { __typename: "SingleRep", code: "s" },
+                { __typename: "SingleRep" },
+                { __typename: "BatchRep", code: 1 },
+                { __typename: "BatchRep", code: "b" }
+            ]) { ... on SingleRep { code } ... on BatchRep { code } } }"#,
+        ))
+        .await;
+    assert_eq!(
+        resp.data.as_ref().unwrap().to_json_string(),
+        r#"{"_entities":[{"code":"SingleRep/s"},null,null,{"code":"b"}]}"#
+    );
+    let messages: Vec<_> = resp.errors.iter().map(|e| e.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        [
+            "representation for \"SingleRep\" is missing required field \"code\"",
+            "representation for \"BatchRep\" has invalid field \"code\": expected String, found Int",
+        ]
+    );
+}

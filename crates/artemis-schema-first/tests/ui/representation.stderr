@@ -94,7 +94,7 @@ error: a batch #[entity] function takes typed representations as `#[rep] keys: V
 61 | fn batch_rep_non_vec(#[rep] key: ValidKey) -> Vec<Value> {
    |                                  ^^^^^^^^
 
-error: a batch #[entity] function takes exactly one keys parameter (`Vec<K>` or `Vec<Representation>`)
+error: a batch #[entity] function takes exactly one keys parameter (`Vec<K>`, `#[rep] Vec<K>`, or `Vec<Representation>`)
   --> tests/ui/representation.rs:61:4
    |
 61 | fn batch_rep_non_vec(#[rep] key: ValidKey) -> Vec<Value> {
@@ -106,7 +106,7 @@ error: `#[rep]` deserializes owned values via `FromRepresentation`; take `Vec<Va
 66 | fn batch_rep_vec_ref(#[rep] keys: Vec<&ValidKey>) -> Vec<Value> {
    |                                   ^^^^^^^^^^^^^^
 
-error: a batch #[entity] function takes exactly one keys parameter (`Vec<K>` or `Vec<Representation>`)
+error: a batch #[entity] function takes exactly one keys parameter (`Vec<K>`, `#[rep] Vec<K>`, or `Vec<Representation>`)
   --> tests/ui/representation.rs:66:4
    |
 66 | fn batch_rep_vec_ref(#[rep] keys: Vec<&ValidKey>) -> Vec<Value> {

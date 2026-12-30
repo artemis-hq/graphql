@@ -28,7 +28,7 @@ error: a batch #[entity] function takes its keys as `Vec<K>`: `#[field("field")]
 29 |     async fn authors(id: String) -> Vec<Value> {
    |                          ^^^^^^
 
-error: a batch #[entity] function takes exactly one keys parameter (`Vec<K>` or `Vec<Representation>`)
+error: a batch #[entity] function takes exactly one keys parameter (`Vec<K>`, `#[rep] Vec<K>`, or `Vec<Representation>`)
   --> tests/ui/entities.rs:29:14
    |
 29 |     async fn authors(id: String) -> Vec<Value> {
@@ -52,7 +52,7 @@ error: a representation is an object, so `Vec<String>` cannot deserialize whole 
 49 |     fn authors(ids: Vec<String>) -> Vec<Value> {
    |                     ^^^^^^^^^^^
 
-error: a batch #[entity] function takes exactly one keys parameter (`Vec<K>` or `Vec<Representation>`)
+error: a batch #[entity] function takes exactly one keys parameter (`Vec<K>`, `#[rep] Vec<K>`, or `Vec<Representation>`)
   --> tests/ui/entities.rs:49:8
    |
 49 |     fn authors(ids: Vec<String>) -> Vec<Value> {

@@ -62,7 +62,7 @@ pub(super) fn plan_registration(
                 if inputs != 1 {
                     errors.at(
                         f.ident.span(),
-                        "a batch #[entity] function takes exactly one keys parameter (`Vec<K>` or `Vec<Representation>`)",
+                        "a batch #[entity] function takes exactly one keys parameter (`Vec<K>`, `#[rep] Vec<K>`, or `Vec<Representation>`)",
                     );
                     return None;
                 }

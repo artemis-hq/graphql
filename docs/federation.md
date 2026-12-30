@@ -135,6 +135,66 @@ Tester::new(server)
     .assert_data(r#"{"_entities":[{"sku":"apollo-1","name":"Apollo"}]}"#);
 ```
 
+### Typed representations
+
+For compound or nested `@key`s, several `@key`s, or `@requires` fields, read
+the whole representation into a struct with `#[derive(Representation)]`
+(`FromRepresentation`) instead of field by field. `__typename` and fields the
+struct does not name are ignored, unless `#[graphql(deny_unknown_fields)]` is
+set:
+
+```rust
+use artemis_schema_first::{InputObject, Representation, entity, query};
+use artemis_server::{Server, Value};
+use artemis_test::{EntityRepresentation, Tester};
+
+#[derive(InputObject)]
+struct MarketContext {
+    country: String,
+}
+
+#[derive(Representation)]
+struct VariantKey {
+    sku: String,
+    market_context: Option<MarketContext>,
+}
+
+#[query]
+fn ping() -> bool { true }
+
+#[entity(Variant)]
+fn variant(#[rep] key: VariantKey) -> Value {
+    let country = key.market_context.map_or("any".to_owned(), |m| m.country);
+    Value::object([("sku", Value::from(key.sku)), ("country", Value::from(country))])
+}
+
+let server = Server::builder()
+    .sdl(r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+        type Query { ping: Boolean }
+        type Variant @key(fields: "sku") { sku: ID! country: String! }
+    "#)
+    .register((register_ping, register_variant))
+    .build()
+    .unwrap();
+
+Tester::new(server)
+    .entities(
+        [EntityRepresentation::new("Variant").field("sku", "v1")],
+        "... on Variant { sku country }",
+    )
+    .execute_blocking()
+    .assert_ok()
+    .assert_data(r#"{"_entities":[{"sku":"v1","country":"any"}]}"#);
+```
+
+`#[rep] key: T` works in `#[entity(Type)]` and `#[entity_key]` functions, and
+`#[rep] keys: Vec<T>` in `#[entity(Type, batch)]`. The builder equivalents are
+`entity_typed`, `entity_batch_typed`, `entity_loader_typed` and
+`entity_loader_try_with_key`. A representation that does not match fails its
+own slot with `BAD_USER_INPUT` and the path of the offending field
+(`marketContext.country`), and a batch resolver only receives the valid ones.
+
 `FederationMode` (`ServerBuilder::federation`) forces federation on or off
 when auto-detection is not what you want.
 
