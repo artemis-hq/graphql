@@ -19,8 +19,7 @@
 \* Every input method (`add_sdl`, `add_ast`, `add_transformed`) advances the
 \* state solely through `transition_schema_source` (= `Transition` below), and
 \* `build()` resolves the final state through `SchemaSource::resolve` (= `Build`).
-\* Pinned row-by-row to Rust by
-\* `subgraph::tests::schema_source_transition_table_matches_spec`.
+\* Regression tests live in `tests/federation/implicit_states.rs`.
 EXTENDS Naturals
 
 CONSTANTS MaxCalls

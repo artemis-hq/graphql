@@ -8,9 +8,8 @@ use std::sync::{Arc, Mutex};
 #[cfg(feature = "http")]
 use artemis_axum::GraphQL;
 use artemis_opentelemetry::{
-    DocumentRecording, FieldAttributesFn, FieldSpans, OpenTelemetryInstrumentation,
-    OpenTelemetryOptions, ParentTraceContext, RequestAttributesFn, ResponseAttributesFn,
-    W3cTraceContextPropagator, semconv,
+    DocumentRecording, FieldSpans, OpenTelemetryInstrumentation, OpenTelemetryOptions,
+    ParentTraceContext, W3cTraceContextPropagator, semconv,
 };
 #[cfg(feature = "http")]
 use artemis_opentelemetry::{
@@ -23,8 +22,6 @@ use axum::Router;
 use axum::body::Body;
 #[cfg(feature = "http")]
 use axum::http::{Request as HttpRequest, StatusCode};
-use opentelemetry::propagation::text_map_propagator::FieldIter;
-use opentelemetry::propagation::{Extractor, Injector, TextMapPropagator};
 #[cfg(feature = "http")]
 use opentelemetry::trace::Span;
 use opentelemetry::trace::{
@@ -35,65 +32,14 @@ use opentelemetry_sdk::trace::{
     InMemorySpanExporter, SamplingDecision, SamplingResult, SdkTracerProvider, ShouldSample,
     SpanData,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Barrier, Notify};
 #[cfg(feature = "http")]
 use tower::ServiceExt;
 
-fn test_tracer() -> (SdkTracerProvider, InMemorySpanExporter) {
-    let exporter = InMemorySpanExporter::default();
-    let provider = SdkTracerProvider::builder()
-        .with_simple_exporter(exporter.clone())
-        .build();
-    (provider, exporter)
-}
-
-fn attr_str<'a>(span: &'a SpanData, key: &str) -> Option<&'a str> {
-    span.attributes.iter().find_map(|kv| {
-        if kv.key.as_str() == key {
-            match &kv.value {
-                opentelemetry::Value::String(s) => Some(s.as_str()),
-                _ => None,
-            }
-        } else {
-            None
-        }
-    })
-}
-
-fn attr_bool(span: &SpanData, key: &str) -> Option<bool> {
-    span.attributes.iter().find_map(|kv| {
-        if kv.key.as_str() == key {
-            match &kv.value {
-                opentelemetry::Value::Bool(b) => Some(*b),
-                _ => None,
-            }
-        } else {
-            None
-        }
-    })
-}
-
-fn attr_i64(span: &SpanData, key: &str) -> Option<i64> {
-    span.attributes.iter().find_map(|kv| {
-        if kv.key.as_str() == key {
-            match &kv.value {
-                opentelemetry::Value::I64(n) => Some(*n),
-                _ => None,
-            }
-        } else {
-            None
-        }
-    })
-}
-
-fn find_span<'a>(spans: &'a [SpanData], name: &str) -> &'a SpanData {
-    spans.iter().find(|s| s.name == name).unwrap_or_else(|| {
-        panic!(
-            "missing span `{name}` in {:?}",
-            spans.iter().map(|s| &s.name).collect::<Vec<_>>()
-        )
-    })
-}
+use crate::common::{
+    AmbientTag, PropagatorTag, TaggingW3cPropagator, attr_bool, attr_i64, attr_str, find_span,
+    test_tracer,
+};
 
 fn build_server<T>(inst: OpenTelemetryInstrumentation<T>) -> Server
 where
@@ -593,103 +539,92 @@ async fn parent_trace_context_and_raw_otel_context_link_without_http() {
     );
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct AmbientTag(&'static str);
-
-#[derive(Debug, PartialEq, Eq)]
-struct PropagatorTag(&'static str);
-
-#[derive(Debug)]
-struct TaggingW3cPropagator(W3cTraceContextPropagator);
-
-impl TextMapPropagator for TaggingW3cPropagator {
-    fn inject_context(&self, cx: &Context, injector: &mut dyn Injector) {
-        self.0.inject_context(cx, injector);
-    }
-
-    fn extract_with_context(&self, cx: &Context, extractor: &dyn Extractor) -> Context {
-        let next = self.0.extract_with_context(cx, extractor);
-        let extracted = {
-            let next_span = next.span();
-            let next_sc = next_span.span_context();
-            next_sc.is_valid() && next_sc != cx.span().span_context()
-        };
-        if extracted {
-            next.with_value(PropagatorTag("from-propagator"))
-        } else {
-            cx.clone()
-        }
-    }
-
-    fn fields(&self) -> FieldIter<'_> {
-        self.0.fields()
-    }
-}
-
 #[test]
-fn extract_preserves_ambient_context_values_with_valid_traceparent() {
+fn extract_preserves_ambient_context_values_and_ignores_empty_carriers() {
     let incoming_trace_id = "0af7651916cd43dd8448eb211c80319c";
     let incoming_parent_id = "b7ad6b7169203331";
     let traceparent = format!("00-{incoming_trace_id}-{incoming_parent_id}-01");
     let expected_trace = TraceId::from_hex(incoming_trace_id).unwrap();
     let expected_span = SpanId::from_hex(incoming_parent_id).unwrap();
 
-    let mut carrier = HashMap::new();
-    carrier.insert("traceparent".to_owned(), traceparent.clone());
+    let empty = HashMap::<String, String>::new();
+    let carrier = HashMap::from([("traceparent".to_owned(), traceparent.clone())]);
 
-    let assert_remote_and_ambient = |parent: ParentTraceContext| {
-        let cx = parent.context();
-        assert_eq!(cx.get::<AmbientTag>(), Some(&AmbientTag("from-middleware")));
-        let span = cx.span();
+    let assert_remote = |parent: &ParentTraceContext, expect_ambient: bool| {
+        if expect_ambient {
+            assert_eq!(
+                parent.context().get::<AmbientTag>(),
+                Some(&AmbientTag("from-middleware"))
+            );
+        }
+        let span = parent.context().span();
         let sc = span.span_context();
-        assert!(sc.is_valid());
-        assert!(sc.is_remote());
+        assert!(sc.is_valid() && sc.is_remote() && sc.is_sampled());
         assert_eq!(sc.trace_id(), expected_trace);
         assert_eq!(sc.span_id(), expected_span);
     };
+    let assert_empty_none = || {
+        assert!(ParentTraceContext::extract(&empty).is_none());
+        assert!(
+            ParentTraceContext::extract_with(&empty, &W3cTraceContextPropagator::new()).is_none()
+        );
+        #[cfg(feature = "http")]
+        {
+            let h = http::HeaderMap::new();
+            assert!(ParentTraceContext::from_headers(&h).is_none());
+            assert!(
+                ParentTraceContext::from_headers_with(&h, &W3cTraceContextPropagator::new())
+                    .is_none()
+            );
+        }
+    };
 
+    // 1. Empty ambient context.
+    {
+        let _guard = Context::new().attach();
+        assert_empty_none();
+        assert_remote(&ParentTraceContext::extract(&carrier).unwrap(), false);
+        assert_remote(
+            &ParentTraceContext::extract_with(&carrier, &W3cTraceContextPropagator::new()).unwrap(),
+            false,
+        );
+    }
+
+    // 2. Ambient custom value without span (plus custom propagator & HTTP headers).
     {
         let _guard = Context::new()
             .with_value(AmbientTag("from-middleware"))
             .attach();
-
-        // W3C fallback via `extract`.
-        let extracted = ParentTraceContext::extract(&carrier).expect("valid traceparent");
-        assert_remote_and_ambient(extracted);
-
-        // Explicit propagator via `extract_with`.
-        let extracted_with =
-            ParentTraceContext::extract_with(&carrier, &W3cTraceContextPropagator::new())
-                .expect("valid traceparent");
-        assert_remote_and_ambient(extracted_with);
-
-        // Arbitrary custom propagator adding its own context value alongside ambient ones.
-        let extracted_custom = ParentTraceContext::extract_with(
+        assert_remote(&ParentTraceContext::extract(&carrier).unwrap(), true);
+        assert_remote(
+            &ParentTraceContext::extract_with(&carrier, &W3cTraceContextPropagator::new()).unwrap(),
+            true,
+        );
+        let custom = ParentTraceContext::extract_with(
             &carrier,
             &TaggingW3cPropagator(W3cTraceContextPropagator::new()),
         )
-        .expect("valid traceparent");
+        .unwrap();
         assert_eq!(
-            extracted_custom.context().get::<PropagatorTag>(),
+            custom.context().get::<PropagatorTag>(),
             Some(&PropagatorTag("from-propagator"))
         );
-        assert_remote_and_ambient(extracted_custom);
+        assert_remote(&custom, true);
 
         #[cfg(feature = "http")]
         {
             let mut headers = http::HeaderMap::new();
             headers.insert("traceparent", traceparent.parse().unwrap());
-            assert_remote_and_ambient(
-                ParentTraceContext::from_headers(&headers).expect("valid traceparent"),
-            );
-            assert_remote_and_ambient(
-                ParentTraceContext::from_headers_with(&headers, &W3cTraceContextPropagator::new())
-                    .expect("valid traceparent"),
+            assert_remote(&ParentTraceContext::from_headers(&headers).unwrap(), true);
+            assert_remote(
+                &ParentTraceContext::from_headers_with(&headers, &W3cTraceContextPropagator::new())
+                    .unwrap(),
+                true,
             );
         }
     }
 
-    // Also when the ambient context already carries a valid local span plus custom values.
+    // 3. Ambient valid local span + custom value.
     {
         let (provider, _exporter) = test_tracer();
         let ambient_span = provider.tracer("outer").start("http.request");
@@ -697,75 +632,12 @@ fn extract_preserves_ambient_context_values_with_valid_traceparent() {
             .with_span(ambient_span)
             .with_value(AmbientTag("from-middleware"))
             .attach();
-
-        let extracted = ParentTraceContext::extract(&carrier).expect("valid traceparent");
-        assert_remote_and_ambient(extracted);
-
-        let extracted_with =
-            ParentTraceContext::extract_with(&carrier, &W3cTraceContextPropagator::new())
-                .expect("valid traceparent");
-        assert_remote_and_ambient(extracted_with);
-    }
-}
-
-#[test]
-fn extract_returns_none_with_valid_ambient_span_and_no_headers() {
-    let (provider, _exporter) = test_tracer();
-    let ambient_span = provider.tracer("outer").start("http.request");
-    let _guard = Context::new()
-        .with_span(ambient_span)
-        .with_value(AmbientTag("outer"))
-        .attach();
-
-    let empty = HashMap::<String, String>::new();
-    assert!(ParentTraceContext::extract(&empty).is_none());
-    assert!(ParentTraceContext::extract_with(&empty, &W3cTraceContextPropagator::new()).is_none());
-
-    #[cfg(feature = "http")]
-    {
-        let empty_headers = http::HeaderMap::new();
-        assert!(ParentTraceContext::from_headers(&empty_headers).is_none());
-        assert!(
-            ParentTraceContext::from_headers_with(
-                &empty_headers,
-                &W3cTraceContextPropagator::new()
-            )
-            .is_none()
+        assert_empty_none();
+        assert_remote(&ParentTraceContext::extract(&carrier).unwrap(), true);
+        assert_remote(
+            &ParentTraceContext::extract_with(&carrier, &W3cTraceContextPropagator::new()).unwrap(),
+            true,
         );
-    }
-}
-
-#[test]
-fn extract_without_ambient_span_handles_empty_and_valid_headers() {
-    let _guard = Context::new().attach();
-
-    let empty = HashMap::<String, String>::new();
-    assert!(ParentTraceContext::extract(&empty).is_none());
-    assert!(ParentTraceContext::extract_with(&empty, &W3cTraceContextPropagator::new()).is_none());
-
-    let incoming_trace_id = "0af7651916cd43dd8448eb211c80319c";
-    let incoming_parent_id = "b7ad6b7169203331";
-    let mut carrier = HashMap::new();
-    carrier.insert(
-        "traceparent".to_owned(),
-        format!("00-{incoming_trace_id}-{incoming_parent_id}-01"),
-    );
-
-    let expected_trace = TraceId::from_hex(incoming_trace_id).unwrap();
-    let expected_span = SpanId::from_hex(incoming_parent_id).unwrap();
-
-    for parent in [
-        ParentTraceContext::extract(&carrier).expect("valid traceparent"),
-        ParentTraceContext::extract_with(&carrier, &W3cTraceContextPropagator::new())
-            .expect("valid traceparent"),
-    ] {
-        let span = parent.context().span();
-        let sc = span.span_context();
-        assert!(sc.is_valid());
-        assert!(sc.is_remote());
-        assert!(sc.is_sampled());
-        assert_eq!(sc.trace_id(), expected_trace);
-        assert_eq!(sc.span_id(), expected_span);
     }
 }
 
@@ -1011,7 +883,7 @@ async fn timeout_marks_request_and_execute_spans_cancelled() {
 }
 
 #[tokio::test]
-async fn zero_max_depth_disables_field_phase_like_disabled() {
+async fn zero_max_depth_disables_field_phase_and_skips_field_attributes() {
     use artemis_core::{Instrumentation, InstrumentationPhases};
 
     let (provider, exporter) = test_tracer();
@@ -1021,8 +893,14 @@ async fn zero_max_depth_disables_field_phase_like_disabled() {
         FieldSpans::MaxDepth(0),
         FieldSpans::ResolversMaxDepth(0),
     ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
         let inst = OpenTelemetryInstrumentation::new(provider.tracer("test"))
-            .field_spans(field_spans.clone());
+            .field_spans(field_spans.clone())
+            .field_attributes(move |_candidate, _data, attrs| {
+                calls_cb.fetch_add(1, Ordering::Relaxed);
+                attrs.push(KeyValue::new("custom.field", true));
+            });
         assert!(
             !inst.phases().contains(InstrumentationPhases::FIELD),
             "{field_spans:?} must omit InstrumentationPhases::FIELD"
@@ -1034,9 +912,16 @@ async fn zero_max_depth_disables_field_phase_like_disabled() {
 
         let server = build_server(inst);
         let resp = server
-            .execute(Request::new(r#"{ user(id: "1") { id name } }"#))
+            .execute(Request::new(
+                r#"{ user(id: "1") { id name } items { id computed } }"#,
+            ))
             .await;
-        assert!(resp.is_ok());
+        assert!(resp.is_ok(), "{field_spans:?}: {:?}", resp.errors);
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            0,
+            "field_attributes must not be called for {field_spans:?}"
+        );
         let spans = exporter.get_finished_spans().unwrap();
         assert_eq!(
             spans.len(),
@@ -1186,39 +1071,6 @@ async fn field_meta_cache_distinguishes_return_types_across_schemas() {
         attr_str(val_str, semconv::GRAPHQL_FIELD_RETURN_TYPE),
         Some("String!")
     );
-}
-
-#[tokio::test]
-async fn sanitized_document_cache_handles_multi_operation_requests() {
-    let (provider, exporter) = test_tracer();
-    let server = build_server(
-        OpenTelemetryInstrumentation::new(provider.tracer("test"))
-            .document_recording(DocumentRecording::Sanitized)
-            .include_operation_name_in_span_name(true),
-    );
-
-    let multi = r#"
-        query First { user(id: "secret-1") { id } }
-        query Second { user(id: "secret-2") { name } }
-    "#;
-
-    // Run twice each (miss + DocumentCache hit) for both operation names.
-    for (op, expected_name) in [
-        ("First", "query First"),
-        ("First", "query First"),
-        ("Second", "query Second"),
-        ("Second", "query Second"),
-    ] {
-        let resp = server.execute(Request::new(multi).operation_name(op)).await;
-        assert!(resp.is_ok(), "{op}: {:?}", resp.errors);
-        let spans = exporter.get_finished_spans().unwrap();
-        let root = find_span(&spans, expected_name);
-        assert_eq!(attr_str(root, semconv::GRAPHQL_OPERATION_NAME), Some(op));
-        let doc = attr_str(root, semconv::GRAPHQL_DOCUMENT).expect("sanitized doc");
-        assert!(!doc.contains("secret-1") && !doc.contains("secret-2"));
-        assert!(doc.contains("user(id: ?)"));
-        exporter.reset();
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -1500,40 +1352,6 @@ async fn response_attributes_apply_on_success_errors_and_subscription_end() {
 }
 
 #[tokio::test]
-async fn custom_field_attributes_never_run_when_field_spans_disabled() {
-    let (provider, exporter) = test_tracer();
-
-    for disabled_mode in [
-        FieldSpans::Off,
-        FieldSpans::MaxDepth(0),
-        FieldSpans::ResolversMaxDepth(0),
-    ] {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let calls_cb = Arc::clone(&calls);
-        let options = OpenTelemetryOptions::new()
-            .field_spans(disabled_mode.clone())
-            .field_attributes(move |_candidate, _data, attrs| {
-                calls_cb.fetch_add(1, Ordering::Relaxed);
-                attrs.push(KeyValue::new("custom.field", true));
-            });
-        let server = build_server(OpenTelemetryInstrumentation::with_options(
-            provider.tracer("test"),
-            options,
-        ));
-        let resp = server
-            .execute(Request::new("{ items { id computed } }"))
-            .await;
-        assert!(resp.is_ok(), "{disabled_mode:?}: {:?}", resp.errors);
-        assert_eq!(
-            calls.load(Ordering::Relaxed),
-            0,
-            "field_attributes must not be called for {disabled_mode:?}"
-        );
-        exporter.reset();
-    }
-}
-
-#[tokio::test]
 async fn custom_field_attributes_apply_under_resolvers_mode() {
     let (provider, exporter) = test_tracer();
 
@@ -1647,71 +1465,6 @@ async fn custom_field_attributes_apply_under_all_mode() {
     }
 }
 
-#[tokio::test]
-async fn default_options_unchanged_and_debug_includes_custom_hooks() {
-    // Verify exported hook type aliases are accessible and match the expected signatures.
-    let _req_fn: RequestAttributesFn = Arc::new(|_ctx, _attrs| {});
-    let _resp_fn: ResponseAttributesFn = Arc::new(|_ctx, _resp, _attrs| {});
-    let _field_fn: FieldAttributesFn = Arc::new(|_candidate, _data, _attrs| {});
-
-    let default_opts = OpenTelemetryOptions::new();
-    let default_dbg = format!("{default_opts:?}");
-    assert!(
-        default_dbg.contains("request_attributes: None"),
-        "{default_dbg}"
-    );
-    assert!(
-        default_dbg.contains("response_attributes: None"),
-        "{default_dbg}"
-    );
-    assert!(
-        default_dbg.contains("field_attributes: None"),
-        "{default_dbg}"
-    );
-
-    let configured_opts = OpenTelemetryOptions::new()
-        .request_attributes(|_ctx, _attrs| {})
-        .response_attributes(|_ctx, _resp, _attrs| {})
-        .field_attributes(|_candidate, _data, _attrs| {});
-    let configured_dbg = format!("{configured_opts:?}");
-    assert!(
-        configured_dbg.contains("request_attributes: Some(..)"),
-        "{configured_dbg}"
-    );
-    assert!(
-        configured_dbg.contains("response_attributes: Some(..)"),
-        "{configured_dbg}"
-    );
-    assert!(
-        configured_dbg.contains("field_attributes: Some(..)"),
-        "{configured_dbg}"
-    );
-
-    let (provider, exporter) = test_tracer();
-    let server = build_server(OpenTelemetryInstrumentation::with_options(
-        provider.tracer("test"),
-        default_opts,
-    ));
-    let resp = server
-        .execute(Request::new(
-            r#"query GetUser { user(id: "42") { id name } }"#,
-        ))
-        .await;
-    assert!(resp.is_ok(), "{:?}", resp.errors);
-    let spans = exporter.get_finished_spans().unwrap();
-    assert_eq!(spans.len(), 4);
-    let root = find_span(&spans, "query");
-    assert_eq!(
-        attr_str(root, semconv::GRAPHQL_OPERATION_TYPE),
-        Some("query")
-    );
-    assert_eq!(
-        attr_str(root, semconv::GRAPHQL_OPERATION_NAME),
-        Some("GetUser")
-    );
-    assert_eq!(root.attributes.len(), 2);
-}
-
 fn find_ftv1_field<'a>(
     node: &'a artemis_server::Ftv1Node,
     name: &str,
@@ -1722,34 +1475,32 @@ fn find_ftv1_field<'a>(
         .unwrap_or_else(|| panic!("missing ftv1 node `{name}` in {:?}", node.children))
 }
 
-/// Task B8: combining `OpenTelemetryInstrumentation` with
-/// `FieldSpans::Resolvers` (which installs a `FieldWrapper`) and
-/// `FederatedTracingInstrumentation` (`ftv1`) in either registration order
-/// records each concurrent async sibling's own duration in both the decoded
-/// `ftv1` protobuf `Trace` and the exported OpenTelemetry field spans.
+/// Combining `OpenTelemetryInstrumentation` with `FieldSpans::Resolvers` (which
+/// installs a `FieldWrapper`) and `FederatedTracingInstrumentation` (`ftv1`) in
+/// either registration order tracks each concurrent async sibling's individual
+/// span lifetime without blocking or merging them.
 ///
-/// Both time fields with the real clock, so `slow`, released once `fast`
-/// finished, sleeps for everything elapsed since `t0` plus `SLOW_MARGIN`:
-/// `fast`'s end is recorded before the release, so `fast <= t0.elapsed()` at
-/// release and `slow >= fast + SLOW_MARGIN` however slowly CI runs.
+/// Synchronization is deterministic: both siblings meet at a `Barrier` so both
+/// spans are open simultaneously, `fast` then finishes immediately, and `slow`
+/// yields until `Query.fast` has been exported, then stays open for another
+/// `SLOW_TAIL`. `fast`'s recorded end must precede that tail: the bound is
+/// one-sided, so a slow machine only widens the gap, while ending `fast` when
+/// the siblings join would close it.
 #[tokio::test]
-async fn field_spans_resolvers_with_ftv1_records_individual_async_sibling_durations() {
-    use std::time::{Duration, Instant};
-
+async fn field_spans_resolvers_with_ftv1_records_individual_async_sibling_lifetimes() {
     use artemis_server::{
         FEDERATED_TRACING_EXTENSION_KEY, FederatedTracingInstrumentation, FederatedTracingRequest,
         decode_ftv1,
     };
 
-    const FAST_SLEEP: Duration = Duration::from_millis(5);
-    const SLOW_MARGIN: Duration = Duration::from_millis(45);
+    const SLOW_TAIL: std::time::Duration = std::time::Duration::from_millis(5);
 
     for otel_first in [true, false] {
-        let t0 = Instant::now();
         let (provider, exporter) = test_tracer();
-        let fast_done = Arc::new(Notify::new());
-        let fast_done_f = Arc::clone(&fast_done);
-        let fast_done_s = Arc::clone(&fast_done);
+        let both_started = Arc::new(Barrier::new(2));
+        let fast_barrier = Arc::clone(&both_started);
+        let slow_barrier = Arc::clone(&both_started);
+        let exporter_slow = exporter.clone();
 
         let otel = OpenTelemetryInstrumentation::new(provider.tracer("test"))
             .field_spans(FieldSpans::Resolvers);
@@ -1758,18 +1509,38 @@ async fn field_spans_resolvers_with_ftv1_records_individual_async_sibling_durati
         let builder = Server::builder()
             .sdl("type Query { fast: String! slow: String! }")
             .query("fast", move |_| {
-                let done = Arc::clone(&fast_done_f);
+                let barrier = Arc::clone(&fast_barrier);
                 async move {
-                    tokio::time::sleep(FAST_SLEEP).await;
-                    done.notify_one();
+                    barrier.wait().await;
                     Ok("fast-val")
                 }
             })
             .query("slow", move |_| {
-                let done = Arc::clone(&fast_done_s);
+                let barrier = Arc::clone(&slow_barrier);
+                let exp = exporter_slow.clone();
                 async move {
-                    done.notified().await;
-                    tokio::time::sleep(t0.elapsed() + SLOW_MARGIN).await;
+                    barrier.wait().await;
+                    // Wait until `Query.fast` has finished and been exported
+                    // while `Query.slow` is still active.
+                    for _ in 0..64 {
+                        if exp
+                            .get_finished_spans()
+                            .unwrap()
+                            .iter()
+                            .any(|s| s.name == "Query.fast")
+                        {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                    assert!(
+                        exp.get_finished_spans()
+                            .unwrap()
+                            .iter()
+                            .any(|s| s.name == "Query.fast"),
+                        "otel_first={otel_first}: Query.fast should finish before Query.slow resolves"
+                    );
+                    tokio::time::sleep(SLOW_TAIL).await;
                     Ok("slow-val")
                 }
             });
@@ -1801,30 +1572,27 @@ async fn field_spans_resolvers_with_ftv1_records_individual_async_sibling_durati
         let root = trace.root.as_ref().expect("root node");
         let fast_node = find_ftv1_field(root, "fast");
         let slow_node = find_ftv1_field(root, "slow");
-        let fast_dur_ns = fast_node.end_time.saturating_sub(fast_node.start_time);
-        let slow_dur_ns = slow_node.end_time.saturating_sub(slow_node.start_time);
-        let ns = |d: Duration| u64::try_from(d.as_nanos()).expect("fits in u64");
-        assert!(fast_node.end_time < slow_node.end_time);
-        assert!(fast_dur_ns >= ns(FAST_SLEEP), "fast={fast_dur_ns}ns");
         assert!(
-            slow_dur_ns >= fast_dur_ns + ns(SLOW_MARGIN),
-            "otel_first={otel_first}: ftv1 fast ({fast_dur_ns}ns) vs slow ({slow_dur_ns}ns)"
+            slow_node.start_time <= fast_node.end_time,
+            "otel_first={otel_first}: siblings should overlap in ftv1"
+        );
+        assert!(
+            fast_node.end_time + u64::try_from(SLOW_TAIL.as_nanos()).unwrap() <= slow_node.end_time,
+            "otel_first={otel_first}: fast ({}) should end {SLOW_TAIL:?} before slow ({})",
+            fast_node.end_time,
+            slow_node.end_time
         );
 
         let spans = exporter.get_finished_spans().unwrap();
         let fast_span = find_span(&spans, "Query.fast");
         let slow_span = find_span(&spans, "Query.slow");
-        let fast_span_dur = fast_span
-            .end_time
-            .duration_since(fast_span.start_time)
-            .unwrap_or_default();
-        let slow_span_dur = slow_span
-            .end_time
-            .duration_since(slow_span.start_time)
-            .unwrap_or_default();
-        assert!(
-            slow_span_dur >= fast_span_dur + SLOW_MARGIN,
-            "otel_first={otel_first}: OTel Query.fast ({fast_span_dur:?}) vs Query.slow ({slow_span_dur:?})"
+        assert_eq!(
+            fast_span.parent_span_id, slow_span.parent_span_id,
+            "otel_first={otel_first}: sibling field spans share execute parent"
+        );
+        assert_ne!(
+            fast_span.span_context.span_id(),
+            slow_span.span_context.span_id()
         );
     }
 }
@@ -1874,34 +1642,28 @@ async fn cached_field_path_handles_same_field_at_different_paths_and_aliases() {
     }
 }
 
+/// Custom propagators look up their own header names, in any case.
 #[cfg(feature = "http")]
 #[test]
-fn header_map_extractor_handles_standard_and_fallback_keys() {
+fn header_map_extractor_reads_any_header_case_insensitively() {
     use artemis_opentelemetry::HeaderMapExtractor;
+    use opentelemetry::propagation::Extractor;
 
     let mut headers = axum::http::HeaderMap::new();
-    headers.insert(
-        "traceparent",
-        "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
-            .parse()
-            .unwrap(),
-    );
-    headers.insert("tracestate", "rojo=00f067aa0ba902b7".parse().unwrap());
-    headers.insert("x-custom-trace", "abc".parse().unwrap());
-
+    for (name, value) in [("traceparent", "tp"), ("tracestate", "ts"), ("x-b3", "b3")] {
+        headers.insert(name, value.parse().unwrap());
+    }
     let ext = HeaderMapExtractor(&headers);
-    assert_eq!(
-        ext.get("traceparent"),
-        Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")
-    );
-    assert_eq!(ext.get("tracestate"), Some("rojo=00f067aa0ba902b7"));
-    // Mixed-case and non-standard keys take the HeaderMap fallback path.
-    assert_eq!(
-        ext.get("Traceparent"),
-        Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")
-    );
-    assert_eq!(ext.get("x-custom-trace"), Some("abc"));
-    assert_eq!(ext.get("missing"), None);
+    for (key, want) in [
+        ("traceparent", Some("tp")),
+        ("tracestate", Some("ts")),
+        ("Traceparent", Some("tp")),
+        ("x-b3", Some("b3")),
+        ("X-B3", Some("b3")),
+        ("missing", None),
+    ] {
+        assert_eq!(ext.get(key), want, "{key}");
+    }
 }
 
 #[tokio::test]

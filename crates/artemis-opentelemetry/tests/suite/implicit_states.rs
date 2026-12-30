@@ -16,8 +16,6 @@ use artemis_opentelemetry::{
     W3cTraceContextPropagator, current_context, inject_current_context, semconv,
 };
 use artemis_server::{Request, Server, stream};
-use opentelemetry::propagation::text_map_propagator::FieldIter;
-use opentelemetry::propagation::{Extractor, Injector, TextMapPropagator};
 use opentelemetry::trace::{
     FutureExt, Span, SpanBuilder, SpanContext, SpanId, Status, TraceContextExt, TraceFlags,
     TraceId, TraceState, Tracer, TracerProvider,
@@ -28,25 +26,12 @@ use opentelemetry_sdk::trace::{
     InMemorySpanExporter, Sampler, SdkTracerProvider, SpanData, SpanProcessor,
 };
 
+use crate::common::{
+    AmbientTag, PropagatorTag, TaggingW3cPropagator, attr_str, find_span, test_tracer,
+};
+
 const TRACE_ID: &str = "0af7651916cd43dd8448eb211c80319c";
 const PARENT_ID: &str = "b7ad6b7169203331";
-
-fn test_tracer() -> (SdkTracerProvider, InMemorySpanExporter) {
-    let exporter = InMemorySpanExporter::default();
-    let provider = SdkTracerProvider::builder()
-        .with_simple_exporter(exporter.clone())
-        .build();
-    (provider, exporter)
-}
-
-fn find_span<'a>(spans: &'a [SpanData], name: &str) -> &'a SpanData {
-    spans.iter().find(|s| s.name == name).unwrap_or_else(|| {
-        panic!(
-            "missing span `{name}` in {:?}",
-            spans.iter().map(|s| &s.name).collect::<Vec<_>>()
-        )
-    })
-}
 
 fn cancelled(span: &SpanData) -> bool {
     span.attributes.iter().any(|kv| {
@@ -335,13 +320,34 @@ async fn a_shut_down_tracer_still_propagates_the_incoming_trace() {
 /// Trace (`spec/RequestTrace.tla`): tracer "recording", parent
 /// "suppressedSpan", `RequestStart` (traced), Execute. The SDK gives a
 /// suppressed parent an empty span, and `request_cx = parent.with_span(..)`
-/// hid the caller's span from resolvers.
+/// hid the caller's span from resolvers. Custom attribute hooks are also
+/// skipped under telemetry suppression.
 #[tokio::test]
-async fn a_suppressed_parent_is_propagated_and_stays_suppressed() {
+async fn a_suppressed_parent_is_propagated_stays_suppressed_and_skips_hooks() {
     let (provider, exporter) = test_tracer();
     let seen = Arc::new(Mutex::new(Vec::new()));
+    let req_calls = Arc::new(AtomicUsize::new(0));
+    let resp_calls = Arc::new(AtomicUsize::new(0));
+    let field_calls = Arc::new(AtomicUsize::new(0));
+    let req_cb = Arc::clone(&req_calls);
+    let resp_cb = Arc::clone(&resp_calls);
+    let field_cb = Arc::clone(&field_calls);
+
     let server = observing_server(
-        OpenTelemetryInstrumentation::new(provider.tracer("test")),
+        OpenTelemetryInstrumentation::new(provider.tracer("test"))
+            .field_spans(FieldSpans::All)
+            .request_attributes(move |_ctx, attrs| {
+                req_cb.fetch_add(1, Ordering::Relaxed);
+                attrs.push(KeyValue::new("custom.req", true));
+            })
+            .response_attributes(move |_ctx, _resp, attrs| {
+                resp_cb.fetch_add(1, Ordering::Relaxed);
+                attrs.push(KeyValue::new("custom.resp", true));
+            })
+            .field_attributes(move |_candidate, _data, attrs| {
+                field_cb.fetch_add(1, Ordering::Relaxed);
+                attrs.push(KeyValue::new("custom.field", true));
+            }),
         Arc::clone(&seen),
     );
     let parent: Context = incoming_parent("01")
@@ -350,6 +356,9 @@ async fn a_suppressed_parent_is_propagated_and_stays_suppressed() {
     let resp = server.execute(Request::new("{ probe }").data(parent)).await;
     assert!(resp.is_ok());
     assert_eq!(exporter.get_finished_spans().unwrap().len(), 0);
+    assert_eq!(req_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(resp_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(field_calls.load(Ordering::Relaxed), 0);
 
     let seen = seen.lock().unwrap();
     let s = &seen[0];
@@ -572,9 +581,6 @@ async fn ambient_telemetry_suppression_without_span_is_preserved() {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct AmbientTag(&'static str);
-
 /// Trace (`spec/ParentContext.tla`: `AmbientValuesPreserved`):
 /// ambient `Context::current()` carries custom values / baggage with no active
 /// valid span. `resolve_parent_context` replaced it with `Context::new()`,
@@ -615,31 +621,6 @@ async fn ambient_context_values_without_span_are_preserved() {
     );
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PropagatorValue(&'static str);
-
-#[derive(Debug)]
-struct AlwaysTaggingW3cPropagator(W3cTraceContextPropagator);
-
-impl TextMapPropagator for AlwaysTaggingW3cPropagator {
-    fn inject_context(&self, cx: &Context, injector: &mut dyn Injector) {
-        self.0.inject_context(cx, injector);
-    }
-
-    fn extract_with_context(&self, cx: &Context, extractor: &dyn Extractor) -> Context {
-        let next = self.0.extract_with_context(cx, extractor);
-        if extractor.get("traceparent").is_some() {
-            next.with_value(PropagatorValue("from-propagator"))
-        } else {
-            next
-        }
-    }
-
-    fn fields(&self) -> FieldIter<'_> {
-        self.0.fields()
-    }
-}
-
 /// Trace (`spec/ParentContext.tla`: `ExtractConsistentWithCarrier`):
 /// ambient `Context::current()` already holds the same remote `SpanContext` as
 /// the incoming `traceparent` header. `extract_from_ambient` checked
@@ -667,12 +648,12 @@ fn extract_with_accepts_carrier_even_when_matching_ambient_span() {
 
     let extracted = ParentTraceContext::extract_with(
         &carrier,
-        &AlwaysTaggingW3cPropagator(W3cTraceContextPropagator::new()),
+        &TaggingW3cPropagator(W3cTraceContextPropagator::new()),
     )
     .expect("carrier with valid traceparent must be extracted even when matching ambient span");
     assert_eq!(
-        extracted.context().get::<PropagatorValue>(),
-        Some(&PropagatorValue("from-propagator"))
+        extracted.context().get::<PropagatorTag>(),
+        Some(&PropagatorTag("from-propagator"))
     );
     assert_eq!(
         extracted.context().get::<AmbientTag>(),
@@ -684,7 +665,7 @@ fn extract_with_accepts_carrier_even_when_matching_ambient_span() {
     assert!(
         ParentTraceContext::extract_with(
             &empty,
-            &AlwaysTaggingW3cPropagator(W3cTraceContextPropagator::new()),
+            &TaggingW3cPropagator(W3cTraceContextPropagator::new()),
         )
         .is_none()
     );
@@ -1047,13 +1028,15 @@ async fn response_attributes_skipped_when_cancel_precedes_late_end() {
     );
 }
 
-/// A panicking `response_attributes` on both the success (`complete_with`)
-/// and failure (`fail_with`) close paths still ends the span once, cancelled.
+/// Trace (`spec/SpanLifecycle.tla`: `SharedBeginWith -> SharedAnnotatePanic -> DropAfterEnd`):
+/// A panicking `response_attributes` on both the success (`complete_with`) and
+/// failure (`fail_with`) close paths still ends the span exactly once, marked
+/// cancelled, for both the SDK tracer and a custom `CountingTracer` whose span
+/// does not auto-end on `Drop`.
 #[tokio::test]
-async fn panicking_response_attributes_still_ends_request_span_as_cancelled() {
-    for query in ["{ ok }", "{ fail }"] {
-        let (provider, exporter) = test_tracer();
-        let server = Server::builder()
+async fn panicking_response_attributes_ends_request_span_once_as_cancelled() {
+    let make_server = |inst: Arc<dyn Instrumentation>| {
+        Server::builder()
             .sdl("type Query { ok: Int! fail: Int }")
             .query("ok", |_| Ok(1_i64))
             .query("fail", |_| {
@@ -1061,17 +1044,21 @@ async fn panicking_response_attributes_still_ends_request_span_as_cancelled() {
                     artemis_server::FieldError::new("boom"),
                 ))
             })
-            .instrumentation(
-                OpenTelemetryInstrumentation::new(provider.tracer("test")).response_attributes(
-                    |_ctx, _resp, _attrs| {
-                        panic!("response_attributes panicked");
-                    },
-                ),
-            )
+            .instrumentation(inst)
             .build()
-            .expect("valid server");
+            .expect("valid server")
+    };
 
-        run_to_panic(server, query).await;
+    for query in ["{ ok }", "{ fail }"] {
+        let (provider, exporter) = test_tracer();
+        let sdk_server = make_server(Arc::new(
+            OpenTelemetryInstrumentation::new(provider.tracer("test")).response_attributes(
+                |_ctx, _resp, _attrs| {
+                    panic!("response_attributes panicked");
+                },
+            ),
+        ));
+        run_to_panic(sdk_server, query).await;
 
         let spans = exporter.get_finished_spans().unwrap();
         let roots: Vec<&SpanData> = spans.iter().filter(|s| s.name == "query").collect();
@@ -1079,6 +1066,27 @@ async fn panicking_response_attributes_still_ends_request_span_as_cancelled() {
         assert!(
             cancelled(roots[0]),
             "`{query}`: request span whose response_attributes panicked must end as cancelled"
+        );
+
+        let counting = CountingTracer::new();
+        let counting_server = make_server(Arc::new(
+            OpenTelemetryInstrumentation::new(counting.clone()).response_attributes(
+                |_ctx, _resp, _attrs| {
+                    panic!("response_attributes panicked");
+                },
+            ),
+        ));
+        run_to_panic(counting_server, query).await;
+
+        let recorded = counting.snapshot();
+        assert!(!recorded.is_empty(), "`{query}`: no spans recorded");
+        assert_eq!(
+            recorded[0].1, 1,
+            "`{query}`: root request span must end exactly once, got {recorded:?}"
+        );
+        assert!(
+            recorded[0].2,
+            "`{query}`: root request span must be marked cancelled on panic, got {recorded:?}"
         );
     }
 }
@@ -1136,53 +1144,6 @@ async fn panicking_field_attributes_ends_enclosing_spans_as_cancelled() {
         assert_eq!(matching.len(), 1, "{name}: {spans:?}");
         assert!(cancelled(matching[0]), "{name} not cancelled: {spans:?}");
     }
-}
-
-#[tokio::test]
-async fn suppressed_parent_skips_custom_attribute_hooks() {
-    let (provider, exporter) = test_tracer();
-    let req_calls = Arc::new(AtomicUsize::new(0));
-    let resp_calls = Arc::new(AtomicUsize::new(0));
-    let field_calls = Arc::new(AtomicUsize::new(0));
-    let req_cb = Arc::clone(&req_calls);
-    let resp_cb = Arc::clone(&resp_calls);
-    let field_cb = Arc::clone(&field_calls);
-
-    let server = Server::builder()
-        .sdl("type Query { ok: Int! }")
-        .query("ok", |_| Ok(1_i64))
-        .instrumentation(
-            OpenTelemetryInstrumentation::new(provider.tracer("test"))
-                .field_spans(FieldSpans::All)
-                .request_attributes(move |_ctx, attrs| {
-                    req_cb.fetch_add(1, Ordering::Relaxed);
-                    attrs.push(KeyValue::new("custom.req", true));
-                })
-                .response_attributes(move |_ctx, _resp, attrs| {
-                    resp_cb.fetch_add(1, Ordering::Relaxed);
-                    attrs.push(KeyValue::new("custom.resp", true));
-                })
-                .field_attributes(move |_candidate, _data, attrs| {
-                    field_cb.fetch_add(1, Ordering::Relaxed);
-                    attrs.push(KeyValue::new("custom.field", true));
-                }),
-        )
-        .build()
-        .expect("valid server");
-
-    let suppressed = Context::new().with_telemetry_suppressed();
-    let resp = server
-        .execute(Request::new("{ ok }").data(suppressed))
-        .await;
-    assert!(resp.is_ok(), "{:?}", resp.errors);
-    assert_eq!(req_calls.load(Ordering::Relaxed), 0);
-    assert_eq!(resp_calls.load(Ordering::Relaxed), 0);
-    assert_eq!(field_calls.load(Ordering::Relaxed), 0);
-    let spans = exporter.get_finished_spans().unwrap();
-    assert!(
-        spans.is_empty(),
-        "suppressed request emitted spans: {spans:?}"
-    );
 }
 
 /// Trace (`spec/RequestTrace.tla`, `RequestMode::PropagateSpan`): when a
@@ -1324,50 +1285,6 @@ async fn noop_tracer_with_valid_parent_propagates_parent_and_skips_field_hooks()
     );
 }
 
-/// Trace (`spec/SpanLifecycle.tla`: `SharedBeginWith -> SharedAnnotatePanic -> DropAfterEnd`):
-/// using a custom `CountingTracer` whose `Span` does NOT auto-end on `Drop`, a
-/// panicking `response_attributes` hook on both the success (`complete_with`)
-/// and failure (`fail_with`) close paths must still call `end()` exactly once
-/// with `graphql.cancelled = true` (even if `TracedRequest` is subsequently
-/// dropped during unwinding).
-#[tokio::test]
-async fn panicking_response_attributes_calls_end_exactly_once_as_cancelled_on_counting_tracer() {
-    for query in ["{ ok }", "{ fail }"] {
-        let counting = CountingTracer::new();
-        let server = Server::builder()
-            .sdl("type Query { ok: Int! fail: Int }")
-            .query("ok", |_| Ok(1_i64))
-            .query("fail", |_| {
-                Err::<Option<i64>, _>(artemis_server::Error::public(
-                    artemis_server::FieldError::new("boom"),
-                ))
-            })
-            .instrumentation(
-                OpenTelemetryInstrumentation::new(counting.clone()).response_attributes(
-                    |_ctx, _resp, _attrs| {
-                        panic!("response_attributes panicked");
-                    },
-                ),
-            )
-            .build()
-            .expect("valid server");
-
-        run_to_panic(server, query).await;
-
-        let spans = counting.snapshot();
-        // The first span started is always the root request span.
-        assert!(!spans.is_empty(), "`{query}`: no spans recorded");
-        assert_eq!(
-            spans[0].1, 1,
-            "`{query}`: root request span must end exactly once, got {spans:?}"
-        );
-        assert!(
-            spans[0].2,
-            "`{query}`: root request span must be marked cancelled on panic, got {spans:?}"
-        );
-    }
-}
-
 /// Trace (`spec/ParentContext.tla`: `PrecedenceRespected`):
 /// `resolve_parent_context` resolves `ParentTraceContext` > raw `Context` >
 /// ambient `Context::current()` end-to-end through `Server::execute`.
@@ -1443,7 +1360,8 @@ async fn cached_doc_sole_operation_metadata_is_consistent_across_requests() {
         .query("b", |_| Ok(2_i64))
         .instrumentation(
             OpenTelemetryInstrumentation::new(provider.tracer("test"))
-                .document_recording(DocumentRecording::Sanitized),
+                .document_recording(DocumentRecording::Sanitized)
+                .include_operation_name_in_span_name(true),
         )
         .build()
         .expect("valid server");
@@ -1464,27 +1382,25 @@ async fn cached_doc_sole_operation_metadata_is_consistent_across_requests() {
         assert!(resp.is_ok(), "{:?}", resp.errors);
     }
 
-    // 3. Multi-operation document (SoleOperation::None) selecting each op.
+    // 3. Multi-operation document (SoleOperation::None) selecting each op (miss + cache hit).
     let multi = "query First { a(x: \"s\") } query Second { b }";
-    for op in ["First", "Second"] {
+    for op in ["First", "First", "Second", "Second"] {
         let resp = server.execute(Request::new(multi).operation_name(op)).await;
         assert!(resp.is_ok(), "{:?}", resp.errors);
     }
 
     let spans = exporter.get_finished_spans().unwrap();
-    let roots: Vec<&SpanData> = spans.iter().filter(|s| s.name == "query").collect();
-    assert_eq!(roots.len(), 6, "expected 6 root spans: {roots:?}");
-
-    let attr_str = |span: &SpanData, key: &str| -> Option<String> {
-        span.attributes
-            .iter()
-            .find_map(|kv| (kv.key.as_str() == key).then(|| kv.value.as_str().into_owned()))
-    };
+    let roots: Vec<&SpanData> = spans
+        .iter()
+        .filter(|s| s.span_kind == opentelemetry::trace::SpanKind::Server)
+        .collect();
+    assert_eq!(roots.len(), 8, "expected 8 root spans: {roots:?}");
 
     // Unnamed sole op: no operation name, sanitized literal redacted.
     for root in &roots[0..2] {
+        assert_eq!(root.name, "query");
         assert_eq!(
-            attr_str(root, semconv::GRAPHQL_OPERATION_TYPE).as_deref(),
+            attr_str(root, semconv::GRAPHQL_OPERATION_TYPE),
             Some("query")
         );
         assert_eq!(attr_str(root, semconv::GRAPHQL_OPERATION_NAME), None);
@@ -1493,31 +1409,34 @@ async fn cached_doc_sole_operation_metadata_is_consistent_across_requests() {
     }
     // Named sole op: operation name == GetA on both miss and cache hit.
     for root in &roots[2..4] {
+        assert_eq!(root.name, "query GetA");
         assert_eq!(
-            attr_str(root, semconv::GRAPHQL_OPERATION_TYPE).as_deref(),
+            attr_str(root, semconv::GRAPHQL_OPERATION_TYPE),
             Some("query")
         );
         assert_eq!(
-            attr_str(root, semconv::GRAPHQL_OPERATION_NAME).as_deref(),
+            attr_str(root, semconv::GRAPHQL_OPERATION_NAME),
             Some("GetA")
         );
         let doc = attr_str(root, semconv::GRAPHQL_DOCUMENT).expect("sanitized doc");
         assert!(doc.contains("GetA"), "wrong document: {doc}");
         assert!(!doc.contains("secret"), "literal not redacted: {doc}");
     }
-    // Multi-op document: each request records its selected operation name.
-    assert_eq!(
-        attr_str(roots[4], semconv::GRAPHQL_OPERATION_NAME).as_deref(),
-        Some("First")
-    );
-    assert_eq!(
-        attr_str(roots[5], semconv::GRAPHQL_OPERATION_NAME).as_deref(),
-        Some("Second")
-    );
-    for root in &roots[4..6] {
+    // Multi-op document: each request records its selected operation name and span name.
+    for (root, expected_op, expected_span) in [
+        (roots[4], "First", "query First"),
+        (roots[5], "First", "query First"),
+        (roots[6], "Second", "query Second"),
+        (roots[7], "Second", "query Second"),
+    ] {
+        assert_eq!(root.name, expected_span);
         assert_eq!(
-            attr_str(root, semconv::GRAPHQL_OPERATION_TYPE).as_deref(),
+            attr_str(root, semconv::GRAPHQL_OPERATION_TYPE),
             Some("query")
+        );
+        assert_eq!(
+            attr_str(root, semconv::GRAPHQL_OPERATION_NAME),
+            Some(expected_op)
         );
         let doc = attr_str(root, semconv::GRAPHQL_DOCUMENT).expect("sanitized doc");
         assert!(

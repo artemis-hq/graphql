@@ -1,5 +1,53 @@
 # Instrumentation and limits
 
+Custom instrumentations, `MaxDepthInstrumentation`, and
+`MaxComplexityInstrumentation` live in `artemis-core`; HTTP and WebSocket
+transport limits live in `artemis-axum`:
+
+```toml
+[dependencies]
+artemis-server = "0.2.0"
+artemis-core = "0.2.0"
+artemis-axum = "0.2.0"
+```
+
+## Parser limits
+
+Every `Server` and `ExecutionRequest` parses incoming documents with
+`DEFAULT_PARSE_OPTIONS`, which bounds source length, tokens (excluding
+comments and EOF), comments, and parser nesting (defaults in the
+[summary](#summary-of-limits)).
+Configure these with `ServerBuilder::parse_options` (or
+`ExecutionRequest::parse_options`). Start from `DEFAULT_PARSE_OPTIONS` to
+adjust individual fields, or pass `ParseOptions::default()` to lift the
+source, token, and comment caps:
+
+```rust
+use artemis_server::{DEFAULT_PARSE_OPTIONS, ParseOptions, Server};
+use artemis_test::{ExpectedError, Tester};
+
+let server = Server::builder()
+    .sdl("type Query { a: Int b: Int c: Int }")
+    .query("a", |_| Ok(1))
+    .query("b", |_| Ok(2))
+    .query("c", |_| Ok(3))
+    .parse_options(ParseOptions {
+        max_tokens: Some(4),
+        ..DEFAULT_PARSE_OPTIONS
+    })
+    .build()
+    .unwrap();
+let tester = Tester::new(server);
+
+tester.execute_blocking("{ a }").assert_ok();
+tester
+    .execute_blocking("{ a b c }")
+    .assert_request_error()
+    .assert_error(ExpectedError::message(
+        "document contains more than 4 tokens; parsing aborted",
+    ));
+```
+
 ## Default depth limit
 
 Every `Server` and `ExecutionRequest` enforces a default selection-set depth
@@ -93,20 +141,30 @@ it scores the operation exactly as `MaxComplexityInstrumentation` does.
 
 ## Transport limits
 
-`artemis-axum` limits what reaches the server:
-
-| Setting | Default | On excess |
-|---|---|---|
-| `GraphQL::body_limit` | `DEFAULT_BODY_LIMIT` (2 MiB) | `413` |
-| `GraphQL::timeout` | inherits `Server::timeout` (`None`) | `408` (body read) or `504` (context / execution) |
-| `GraphQLWs::max_message_size` | the same | close `1009` |
-| `GraphQLWs::max_operations` | 256 per connection | an `error` message for that operation |
-| `GraphQLWs::connection_init_timeout` | 3 s | close `4408` |
-
-Request bodies and variables are decoded by `artemis_core::json`, which
-limits nesting to `json::DEFAULT_MAX_NESTING` (128). A context hook
+`artemis-axum` limits what reaches the server (see the
+[summary](#summary-of-limits)). `GraphQL::timeout` inherits `Server::timeout`
+unless set. Request bodies and variables are decoded by `artemis_core::json`,
+which limits nesting. A context hook
 (`GraphQL::context`, `GraphQLWs::on_operation`) can reject any request before it
 executes, for example a query that is too long.
+
+## Summary of limits
+
+| Limit | Default | Setter | Resulting error |
+|---|---|---|---|
+| Source length | `DEFAULT_MAX_SOURCE_LENGTH` (`1 MiB`) | `ServerBuilder::parse_options` (`max_source_bytes`) | GraphQL parse error (`source contains more than N bytes; parsing aborted`) |
+| Token count | `DEFAULT_MAX_TOKENS` (`15,000`) | `ServerBuilder::parse_options` (`max_tokens`) | GraphQL parse error (`document contains more than N tokens; parsing aborted`) |
+| Comment count | `DEFAULT_MAX_COMMENTS` (`1,000`) | `ServerBuilder::parse_options` (`max_comments`) | GraphQL parse error (`document contains more than N comments; parsing aborted`) |
+| Parser nesting | `256` | `ServerBuilder::parse_options` (`max_nesting_depth`) | GraphQL parse error (`maximum parser nesting depth of N exceeded`) |
+| Selection depth (built-in) | `DEFAULT_MAX_DEPTH` (`50`) | `ServerBuilder::max_depth` | GraphQL request error (`Query depth M exceeds maximum allowed depth of N.`) |
+| Selection depth (instrumentation) | off | `MaxDepthInstrumentation::new` | GraphQL request error (stricter of built-in and instrumentation wins) |
+| Query complexity | off | `MaxComplexityInstrumentation::new` | GraphQL request error (`Query complexity M exceeds maximum allowed complexity of N.`) |
+| JSON nesting | `json::DEFAULT_MAX_NESTING` (`128`) | built-in | HTTP `400` / JSON decode error |
+| HTTP body size | `DEFAULT_BODY_LIMIT` (`2 MiB`) | `GraphQL::body_limit` | HTTP `413` |
+| WS message size | `DEFAULT_BODY_LIMIT` (`2 MiB`) | `GraphQLWs::max_message_size` | WS close `1009` |
+| WS concurrent operations | `256` per connection | `GraphQLWs::max_operations` | WS `error` message for that operation |
+| WS `connection_init` timeout | `3 s` | `GraphQLWs::connection_init_timeout` | WS close `4408` |
+| Request timeout | `None` | `ServerBuilder::timeout` / `GraphQL::timeout` / `Request::timeout` | HTTP `408` (body read) or `504` (`extensions.code = "REQUEST_TIMEOUT"`) |
 
 ## Request timeouts and work abortion
 
@@ -237,12 +295,26 @@ without a global map keyed by `ExecutionId`:
 
 ### Composition order and guarantees
 
-- **Onion order.** Multiple instrumentations compose in registration order:
-  the first registered is outermost and the last is innermost (closest to
-  the parser, validator, subscribe resolver, executor, or field resolver).
+- **Five rings (outermost to innermost).** `Server` assembles built-in and
+  user instrumentations into five fixed rings:
+  1. `outer_instrumentation` / `optional_outer_instrumentation` (in registration order)
+  2. `federated_tracing` (if enabled)
+  3. persisted operations (`apq`, `trusted_operations`, or `persisted_operations`, if enabled)
+  4. `document_cache` (enabled by default)
+  5. `instrumentation` / `optional_instrumentation` (in registration order) and `cache_control` (if enabled)
+
   Entering a phase (`on_*_start`, code before `next`) runs outer-to-inner;
   exiting (`on_*_end`, `on_*_cancelled`, code after `next`) runs
-  inner-to-outer.
+  inner-to-outer. Use `outer_instrumentation` for observers (such as
+  telemetry or latency timers) that need `wrap_parse` to run on
+  `DocumentCache` hits as well as misses. `optional_instrumentation`
+  and `optional_outer_instrumentation` accept `Option<I>` and are zero-cost
+  no-ops on `None`, preserving the uninstrumented fast path.
+- **HTTP response serialization hooks.** To measure or inspect single-response
+  JSON encoding in `artemis-axum`, attach `GraphQL::on_response_serialized`
+  (or `and_on_response_serialized`), which receives `ResponseSerializeMetrics`
+  (`duration`, `encoded_bytes`, `status`) immediately after encoding and
+  before `GraphQL::on_response` (see [HTTP and context](http-and-context.md)).
 - **Short-circuiting.** Returning `RequestAction::Respond`, skipping
   `next` in `wrap_*`, or returning `ExecuteAction::Respond` skips all
   inner instrumentations and the core phase while still closing outer
@@ -265,46 +337,28 @@ without a global map keyed by `ExecutionId`:
   without constructing `ResolveContext` for default fields or boxing execution
   futures.
 
-The example below combines per-request state, `on_request_start`
-short-circuiting, `wrap_parse`/`wrap_validate` caching, and a
-`FieldWrapper`:
+The first example uses per-request state (`set_state` / `state`),
+`on_request_start` short-circuiting, and `on_request_end` to time requests
+and reject empty queries:
 
 ```rust
-use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use artemis_core::{
-    ExecutionResponse, FieldError, FieldWrapContext, FieldWrapper, GraphQLError,
-    Instrumentation, NextField, NextParse, NextValidate, ParseContext, ParseResult,
-    RequestAction, RequestContext, RequestEndContext, ResolveFuture, ValidateContext,
-    ValidateResult, Value,
+    ExecutionResponse, GraphQLError, Instrumentation, InstrumentationPhases, RequestAction,
+    RequestContext, RequestEndContext, Value,
 };
-use artemis_parser::Document;
 use artemis_server::Server;
 use artemis_test::{ExpectedError, Tester};
 
 struct RequestStart(Instant);
+struct RequestTimer;
 
-#[derive(Default)]
-struct CacheAndGuard {
-    docs: RwLock<HashMap<String, Arc<Document>>>,
-}
-
-impl FieldWrapper for CacheAndGuard {
-    fn wrap_field<'a>(
-        &'a self,
-        ctx: FieldWrapContext<'a>,
-        next: NextField<'a>,
-    ) -> ResolveFuture<'a> {
-        if ctx.resolve.field_def.name == "secret" {
-            return ResolveFuture::err(FieldError::new("forbidden"));
-        }
-        next.resolve(ctx)
+impl Instrumentation for RequestTimer {
+    fn phases(&self) -> InstrumentationPhases {
+        InstrumentationPhases::REQUEST
     }
-}
 
-impl Instrumentation for CacheAndGuard {
     fn on_request_start(&self, ctx: &mut RequestContext<'_>) -> RequestAction {
         if ctx.query().trim().is_empty() {
             return RequestAction::Respond(ExecutionResponse::from_errors(vec![
@@ -315,31 +369,6 @@ impl Instrumentation for CacheAndGuard {
         RequestAction::Continue
     }
 
-    fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
-        if let Some(doc) = self.docs.read().unwrap().get(ctx.source) {
-            return ParseResult::Validated(Arc::clone(doc));
-        }
-        next.run(ctx)
-    }
-
-    fn wrap_validate<'a>(
-        &'a self,
-        ctx: ValidateContext<'a>,
-        next: NextValidate<'a>,
-    ) -> ValidateResult {
-        let res = next.run(ctx);
-        if res.is_ok() {
-            if let (Some(src), Some(doc)) = (ctx.source, ctx.document_arc()) {
-                self.docs.write().unwrap().insert(src.to_owned(), Arc::clone(doc));
-            }
-        }
-        res
-    }
-
-    fn field_wrapper(&self) -> Option<&dyn FieldWrapper> {
-        Some(self)
-    }
-
     fn on_request_end(
         &self,
         ctx: &RequestEndContext<'_>,
@@ -347,16 +376,16 @@ impl Instrumentation for CacheAndGuard {
     ) {
         if let (Some(started), Some(resp)) = (ctx.state::<RequestStart>(), response) {
             let elapsed_ns = i64::try_from(started.0.elapsed().as_nanos()).unwrap_or(i64::MAX);
-            resp.extensions.insert("elapsedNs".to_owned(), Value::Int(elapsed_ns));
+            resp.extensions
+                .insert("elapsedNs".to_owned(), Value::Int(elapsed_ns));
         }
     }
 }
 
 let server = Server::builder()
-    .sdl("type Query { hello: String! secret: String }")
+    .sdl("type Query { hello: String! }")
     .query("hello", |_| Ok("world"))
-    .query("secret", |_| Ok(Some("hidden")))
-    .instrumentation(CacheAndGuard::default())
+    .outer_instrumentation(RequestTimer)
     .build()
     .unwrap();
 let tester = Tester::new(server);
@@ -369,6 +398,54 @@ tester
     .execute_blocking("")
     .assert_request_error()
     .assert_error(ExpectedError::message("empty query"));
+```
+
+The second example installs a `FieldWrapper` to guard a field before its
+resolver runs:
+
+```rust
+use artemis_core::{
+    FieldError, FieldWrapContext, FieldWrapper, Instrumentation, InstrumentationPhases,
+    NextField, ResolveFuture,
+};
+use artemis_server::Server;
+use artemis_test::{ExpectedError, Tester};
+
+struct BlockSecret;
+
+impl FieldWrapper for BlockSecret {
+    fn wrap_field<'a>(
+        &'a self,
+        ctx: FieldWrapContext<'a>,
+        next: NextField<'a>,
+    ) -> ResolveFuture<'a> {
+        if ctx.resolve.field_def.name == "secret" {
+            return ResolveFuture::err(FieldError::new("forbidden"));
+        }
+        next.resolve(ctx)
+    }
+}
+
+impl Instrumentation for BlockSecret {
+    fn phases(&self) -> InstrumentationPhases {
+        InstrumentationPhases::FIELD
+    }
+
+    fn field_wrapper(&self) -> Option<&dyn FieldWrapper> {
+        Some(self)
+    }
+}
+
+let server = Server::builder()
+    .sdl("type Query { hello: String! secret: String }")
+    .query("hello", |_| Ok("world"))
+    .query("secret", |_| Ok(Some("hidden")))
+    .instrumentation(BlockSecret)
+    .build()
+    .unwrap();
+let tester = Tester::new(server);
+
+tester.execute_blocking("{ hello }").assert_data(r#"{"hello":"world"}"#);
 tester
     .execute_blocking("{ secret }")
     .assert_error(ExpectedError::message("forbidden"));

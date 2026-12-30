@@ -1,6 +1,6 @@
 ---------------------------- MODULE PendingQueue ----------------------------
 \* Model of LoaderState's explicit pending-queue state machine (`PendingQueue`
-\* + `PendingTx` in `crates/artemis-dataloader/src/loader.rs`), governed by
+\* + `PendingTx` in `crates/artemis-dataloader/src/loader/state.rs`), governed by
 \* `pending_queue_transition` in `crates/artemis-dataloader/src/lifecycle.rs`.
 \*
 \* `PendingQueueTransition(p, ev)` below is the exact 12-pair transition table

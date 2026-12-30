@@ -66,10 +66,24 @@ payloads from anywhere, for example a multipart HTTP body.
 
 ## Over HTTP
 
+For HTTP delivery you also need `artemis-axum` (and `artemis-test` with the
+`http` feature for transport tests):
+
+```toml
+[dependencies]
+artemis-server = "0.2.0"
+artemis-axum = "0.2.0"
+
+[dev-dependencies]
+artemis-test = { version = "0.2.0", features = ["http"] }
+```
+
 `artemis-axum` answers a query or mutation whose `Accept` lists
 `multipart/mixed` with a `multipart/mixed; boundary="-"` body, one part
 per payload. This is on by default; turn it off with
 `GraphQL::multipart(false)`. Over SSE, each payload is one `next` event.
+Open `multipart/mixed` streams are tracked by `artemis_axum::Shutdown` (see
+[graceful shutdown](http-and-context.md#graceful-shutdown)).
 `artemis_test::http::HttpRequest::multipart` parses and merges such a
 body:
 
@@ -87,7 +101,7 @@ let server = Server::builder()
     .unwrap();
 let http = HttpTester::new(GraphQL::new(server));
 
-tokio::runtime::Runtime::new().unwrap().block_on(async {
+artemis_test::block_on(async {
     let incremental = http.post("{ fast ... @defer { slow } }").multipart().await;
     assert_eq!(incremental.payloads().len(), 2);
     incremental.merged().assert_data(r#"{"fast":"now","slow":"later"}"#);

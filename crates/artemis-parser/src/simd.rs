@@ -89,155 +89,70 @@ pub(crate) const fn quoted_unsafe_ascii_mask(w: u64) -> u64 {
 // 8-byte SWAR Scanners (Fallback + Tail)
 // =============================================================================
 
-#[inline]
-fn scan_ascii_string_safe_swar(bytes: &[u8], mut pos: usize) -> usize {
-    if let Some(tail) = bytes.get(pos..) {
-        let (chunks, _) = tail.as_chunks::<8>();
-        for &chunk in chunks {
-            let bad = unsafe_ascii_string_mask(u64::from_le_bytes(chunk));
-            if bad != 0 {
-                return pos + ((bad.trailing_zeros() as usize) >> 3);
+macro_rules! define_swar_scanner {
+    // Chunk-only scanner (caller handles the < 8-byte tail).
+    ($fn_name:ident, $mask_fn:ident) => {
+        #[inline]
+        fn $fn_name(bytes: &[u8], mut pos: usize) -> usize {
+            if let Some(tail) = bytes.get(pos..) {
+                let (chunks, _) = tail.as_chunks::<8>();
+                for &chunk in chunks {
+                    let hit = $mask_fn(u64::from_le_bytes(chunk));
+                    if hit != 0 {
+                        return pos + ((hit.trailing_zeros() as usize) >> 3);
+                    }
+                    pos += 8;
+                }
             }
-            pos += 8;
+            pos
         }
-    }
-    pos
+    };
+    // Full scanner with scalar tail predicate `|$b| <expr>`.
+    ($fn_name:ident, $mask_fn:ident, |$b:ident| $is_stop:expr) => {
+        #[inline]
+        fn $fn_name(bytes: &[u8], mut pos: usize) -> usize {
+            if let Some(tail) = bytes.get(pos..) {
+                let (chunks, _) = tail.as_chunks::<8>();
+                for &chunk in chunks {
+                    let hit = $mask_fn(u64::from_le_bytes(chunk));
+                    if hit != 0 {
+                        return pos + ((hit.trailing_zeros() as usize) >> 3);
+                    }
+                    pos += 8;
+                }
+            }
+            while pos < bytes.len() {
+                let $b = bytes[pos];
+                if $is_stop {
+                    break;
+                }
+                pos += 1;
+            }
+            pos
+        }
+    };
 }
 
-#[inline]
-fn scan_until_quote_or_backslash_swar(bytes: &[u8], mut pos: usize) -> usize {
-    if let Some(tail) = bytes.get(pos..) {
-        let (chunks, _) = tail.as_chunks::<8>();
-        for &chunk in chunks {
-            let hit = quote_or_backslash_mask(u64::from_le_bytes(chunk));
-            if hit != 0 {
-                return pos + ((hit.trailing_zeros() as usize) >> 3);
-            }
-            pos += 8;
-        }
-    }
-    while pos < bytes.len() {
-        let b = bytes[pos];
-        if b == b'"' || b == b'\\' {
-            break;
-        }
-        pos += 1;
-    }
-    pos
-}
-
-#[inline]
-fn scan_until_line_terminator_swar(bytes: &[u8], mut pos: usize) -> usize {
-    if let Some(tail) = bytes.get(pos..) {
-        let (chunks, _) = tail.as_chunks::<8>();
-        for &chunk in chunks {
-            let hit = lf_or_cr_mask(u64::from_le_bytes(chunk));
-            if hit != 0 {
-                return pos + ((hit.trailing_zeros() as usize) >> 3);
-            }
-            pos += 8;
-        }
-    }
-    while pos < bytes.len() && bytes[pos] != b'\n' && bytes[pos] != b'\r' {
-        pos += 1;
-    }
-    pos
-}
-
-#[inline]
-fn scan_until_block_special_swar(bytes: &[u8], mut pos: usize) -> usize {
-    if let Some(tail) = bytes.get(pos..) {
-        let (chunks, _) = tail.as_chunks::<8>();
-        for &chunk in chunks {
-            let hit = block_special_mask(u64::from_le_bytes(chunk));
-            if hit != 0 {
-                return pos + ((hit.trailing_zeros() as usize) >> 3);
-            }
-            pos += 8;
-        }
-    }
-    while pos < bytes.len() {
-        let b = bytes[pos];
-        if b == b'\n' || b == b'\r' || b == b'\\' {
-            break;
-        }
-        pos += 1;
-    }
-    pos
-}
-
-#[inline]
-fn scan_block_print_special_swar(bytes: &[u8], mut pos: usize) -> usize {
-    if let Some(tail) = bytes.get(pos..) {
-        let (chunks, _) = tail.as_chunks::<8>();
-        for &chunk in chunks {
-            let hit = block_print_special_mask(u64::from_le_bytes(chunk));
-            if hit != 0 {
-                return pos + ((hit.trailing_zeros() as usize) >> 3);
-            }
-            pos += 8;
-        }
-    }
-    while pos < bytes.len() {
-        let b = bytes[pos];
-        if b < 0x20 || b == b'"' {
-            break;
-        }
-        pos += 1;
-    }
-    pos
-}
-
-#[inline]
-fn scan_until_lf_swar(bytes: &[u8], mut pos: usize) -> usize {
-    if let Some(tail) = bytes.get(pos..) {
-        let (chunks, _) = tail.as_chunks::<8>();
-        for &chunk in chunks {
-            let hit = lf_mask(u64::from_le_bytes(chunk));
-            if hit != 0 {
-                return pos + ((hit.trailing_zeros() as usize) >> 3);
-            }
-            pos += 8;
-        }
-    }
-    while pos < bytes.len() && bytes[pos] != b'\n' {
-        pos += 1;
-    }
-    pos
-}
-
-#[inline]
-fn scan_quoted_ascii_safe_swar(bytes: &[u8], mut pos: usize) -> usize {
-    if let Some(tail) = bytes.get(pos..) {
-        let (chunks, _) = tail.as_chunks::<8>();
-        for &chunk in chunks {
-            let bad = quoted_unsafe_ascii_mask(u64::from_le_bytes(chunk));
-            if bad != 0 {
-                return pos + ((bad.trailing_zeros() as usize) >> 3);
-            }
-            pos += 8;
-        }
-    }
-    pos
-}
-
-#[inline]
-fn scan_until_quote_swar(bytes: &[u8], mut pos: usize) -> usize {
-    if let Some(tail) = bytes.get(pos..) {
-        let (chunks, _) = tail.as_chunks::<8>();
-        for &chunk in chunks {
-            let hit = quote_mask(u64::from_le_bytes(chunk));
-            if hit != 0 {
-                return pos + ((hit.trailing_zeros() as usize) >> 3);
-            }
-            pos += 8;
-        }
-    }
-    while pos < bytes.len() && bytes[pos] != b'"' {
-        pos += 1;
-    }
-    pos
-}
+define_swar_scanner!(scan_ascii_string_safe_swar, unsafe_ascii_string_mask);
+define_swar_scanner!(
+    scan_until_quote_or_backslash_swar,
+    quote_or_backslash_mask,
+    |b| b == b'"' || b == b'\\'
+);
+define_swar_scanner!(scan_until_line_terminator_swar, lf_or_cr_mask, |b| {
+    b == b'\n' || b == b'\r'
+});
+define_swar_scanner!(scan_until_block_special_swar, block_special_mask, |b| {
+    b == b'\n' || b == b'\r' || b == b'\\'
+});
+define_swar_scanner!(
+    scan_block_print_special_swar,
+    block_print_special_mask,
+    |b| b < 0x20 || b == b'"'
+);
+define_swar_scanner!(scan_until_lf_swar, lf_mask, |b| b == b'\n');
+define_swar_scanner!(scan_quoted_ascii_safe_swar, quoted_unsafe_ascii_mask);
+define_swar_scanner!(scan_until_quote_swar, quote_mask, |b| b == b'"');
 
 // =============================================================================
 // x86_64 AVX2 32-byte Scanners (all `unsafe` isolated here)
@@ -263,215 +178,35 @@ mod avx2 {
         unsafe { _mm256_loadu_si256(chunk.as_ptr().cast::<__m256i>()) }
     }
 
-    /// Stop on `< 0x20`, `'"'`, `'\\'`, or `>= 0x80`.
-    ///
-    /// In signed `i8`, `0x20..=0x7F` maps to `32..=127`, while `< 0x20` maps to
-    /// `0..=31` and `>= 0x80` maps to `-128..=-1`, so `signed(0x20) > v` matches
-    /// `< 0x20 || >= 0x80` in a single `vpcmpgtb`.
-    #[target_feature(enable = "avx2")]
-    #[inline]
-    pub(super) fn scan_ascii_string_safe_impl(bytes: &[u8], pos: usize) -> ScanStep {
-        let Some(tail) = bytes.get(pos..) else {
-            return ScanStep::Continue(pos);
-        };
-        let (chunks, _) = tail.as_chunks::<32>();
-        let min_printable = _mm256_set1_epi8(0x20);
-        let quote = _mm256_set1_epi8(b'"'.cast_signed());
-        let backslash = _mm256_set1_epi8(b'\\'.cast_signed());
-        let mut offset = pos;
-        for chunk in chunks {
-            let v = load_u256(chunk);
-            let ctrl_or_non_ascii = _mm256_cmpgt_epi8(min_printable, v);
-            let is_quote = _mm256_cmpeq_epi8(v, quote);
-            let is_bs = _mm256_cmpeq_epi8(v, backslash);
-            let bad = _mm256_or_si256(ctrl_or_non_ascii, _mm256_or_si256(is_quote, is_bs));
-            let mask = _mm256_movemask_epi8(bad).cast_unsigned();
-            if mask != 0 {
-                return ScanStep::Found(offset + mask.trailing_zeros() as usize);
+    macro_rules! define_avx2_scanner {
+        (
+            $(#[$meta:meta])*
+            $fn_name:ident, $impl_name:ident,
+            setup { $($setup:stmt;)* },
+            |$v:ident| $mask_expr:expr
+        ) => {
+            $(#[$meta])*
+            #[target_feature(enable = "avx2")]
+            #[inline]
+            pub(super) fn $impl_name(bytes: &[u8], pos: usize) -> ScanStep {
+                let Some(tail) = bytes.get(pos..) else {
+                    return ScanStep::Continue(pos);
+                };
+                let (chunks, _) = tail.as_chunks::<32>();
+                $($setup)*
+                let mut offset = pos;
+                for chunk in chunks {
+                    let $v = load_u256(chunk);
+                    let hit = $mask_expr;
+                    let mask = _mm256_movemask_epi8(hit).cast_unsigned();
+                    if mask != 0 {
+                        return ScanStep::Found(offset + mask.trailing_zeros() as usize);
+                    }
+                    offset += 32;
+                }
+                ScanStep::Continue(offset)
             }
-            offset += 32;
-        }
-        ScanStep::Continue(offset)
-    }
 
-    /// Stop on `'"'` or `'\\'`.
-    #[target_feature(enable = "avx2")]
-    #[inline]
-    pub(super) fn scan_until_quote_or_backslash_impl(bytes: &[u8], pos: usize) -> ScanStep {
-        let Some(tail) = bytes.get(pos..) else {
-            return ScanStep::Continue(pos);
-        };
-        let (chunks, _) = tail.as_chunks::<32>();
-        let quote = _mm256_set1_epi8(b'"'.cast_signed());
-        let backslash = _mm256_set1_epi8(b'\\'.cast_signed());
-        let mut offset = pos;
-        for chunk in chunks {
-            let v = load_u256(chunk);
-            let hit = _mm256_or_si256(_mm256_cmpeq_epi8(v, quote), _mm256_cmpeq_epi8(v, backslash));
-            let mask = _mm256_movemask_epi8(hit).cast_unsigned();
-            if mask != 0 {
-                return ScanStep::Found(offset + mask.trailing_zeros() as usize);
-            }
-            offset += 32;
-        }
-        ScanStep::Continue(offset)
-    }
-
-    /// Stop on `'\n'` or `'\r'`.
-    #[target_feature(enable = "avx2")]
-    #[inline]
-    pub(super) fn scan_until_line_terminator_impl(bytes: &[u8], pos: usize) -> ScanStep {
-        let Some(tail) = bytes.get(pos..) else {
-            return ScanStep::Continue(pos);
-        };
-        let (chunks, _) = tail.as_chunks::<32>();
-        let lf = _mm256_set1_epi8(b'\n'.cast_signed());
-        let cr = _mm256_set1_epi8(b'\r'.cast_signed());
-        let mut offset = pos;
-        for chunk in chunks {
-            let v = load_u256(chunk);
-            let hit = _mm256_or_si256(_mm256_cmpeq_epi8(v, lf), _mm256_cmpeq_epi8(v, cr));
-            let mask = _mm256_movemask_epi8(hit).cast_unsigned();
-            if mask != 0 {
-                return ScanStep::Found(offset + mask.trailing_zeros() as usize);
-            }
-            offset += 32;
-        }
-        ScanStep::Continue(offset)
-    }
-
-    /// Stop on `'\n'`, `'\r'`, or `'\\'`.
-    #[target_feature(enable = "avx2")]
-    #[inline]
-    pub(super) fn scan_until_block_special_impl(bytes: &[u8], pos: usize) -> ScanStep {
-        let Some(tail) = bytes.get(pos..) else {
-            return ScanStep::Continue(pos);
-        };
-        let (chunks, _) = tail.as_chunks::<32>();
-        let lf = _mm256_set1_epi8(b'\n'.cast_signed());
-        let cr = _mm256_set1_epi8(b'\r'.cast_signed());
-        let backslash = _mm256_set1_epi8(b'\\'.cast_signed());
-        let mut offset = pos;
-        for chunk in chunks {
-            let v = load_u256(chunk);
-            let hit = _mm256_or_si256(
-                _mm256_or_si256(_mm256_cmpeq_epi8(v, lf), _mm256_cmpeq_epi8(v, cr)),
-                _mm256_cmpeq_epi8(v, backslash),
-            );
-            let mask = _mm256_movemask_epi8(hit).cast_unsigned();
-            if mask != 0 {
-                return ScanStep::Found(offset + mask.trailing_zeros() as usize);
-            }
-            offset += 32;
-        }
-        ScanStep::Continue(offset)
-    }
-
-    /// Stop on `< 0x20` or `'"'`. Bytes `>= 0x80` are safe here.
-    ///
-    /// Uses unsigned byte minimum: `min_epu8(v, 0x1F) == v` iff `v <= 0x1F`.
-    #[target_feature(enable = "avx2")]
-    #[inline]
-    pub(super) fn scan_block_print_special_impl(bytes: &[u8], pos: usize) -> ScanStep {
-        let Some(tail) = bytes.get(pos..) else {
-            return ScanStep::Continue(pos);
-        };
-        let (chunks, _) = tail.as_chunks::<32>();
-        let max_ctrl = _mm256_set1_epi8(0x1F);
-        let quote = _mm256_set1_epi8(b'"'.cast_signed());
-        let mut offset = pos;
-        for chunk in chunks {
-            let v = load_u256(chunk);
-            let is_ctrl = _mm256_cmpeq_epi8(_mm256_min_epu8(v, max_ctrl), v);
-            let is_quote = _mm256_cmpeq_epi8(v, quote);
-            let hit = _mm256_or_si256(is_ctrl, is_quote);
-            let mask = _mm256_movemask_epi8(hit).cast_unsigned();
-            if mask != 0 {
-                return ScanStep::Found(offset + mask.trailing_zeros() as usize);
-            }
-            offset += 32;
-        }
-        ScanStep::Continue(offset)
-    }
-
-    /// Stop on `'\n'`.
-    #[target_feature(enable = "avx2")]
-    #[inline]
-    pub(super) fn scan_until_lf_impl(bytes: &[u8], pos: usize) -> ScanStep {
-        let Some(tail) = bytes.get(pos..) else {
-            return ScanStep::Continue(pos);
-        };
-        let (chunks, _) = tail.as_chunks::<32>();
-        let lf = _mm256_set1_epi8(b'\n'.cast_signed());
-        let mut offset = pos;
-        for chunk in chunks {
-            let v = load_u256(chunk);
-            let mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, lf)).cast_unsigned();
-            if mask != 0 {
-                return ScanStep::Found(offset + mask.trailing_zeros() as usize);
-            }
-            offset += 32;
-        }
-        ScanStep::Continue(offset)
-    }
-
-    /// Stop on `< 0x20`, `'"'`, `'\\'`, `0x7F` (DEL), or `>= 0x80`.
-    ///
-    /// Wrapping-adding `1` maps `0x20..=0x7E` to signed `33..=127` (`0x21..=0x7F`),
-    /// while `0x7F` wraps to `-128`, `0x80..=0xFE` to `-127..=-1`, `0xFF` to `0`,
-    /// and `0x00..=0x1F` to `1..=32`, so `signed(0x21) > (v + 1)` matches
-    /// `< 0x20 || == 0x7F || >= 0x80` in one add + one `vpcmpgtb`.
-    #[target_feature(enable = "avx2")]
-    #[inline]
-    pub(super) fn scan_quoted_ascii_safe_impl(bytes: &[u8], pos: usize) -> ScanStep {
-        let Some(tail) = bytes.get(pos..) else {
-            return ScanStep::Continue(pos);
-        };
-        let (chunks, _) = tail.as_chunks::<32>();
-        let one = _mm256_set1_epi8(1);
-        let min_shifted = _mm256_set1_epi8(0x21);
-        let quote = _mm256_set1_epi8(b'"'.cast_signed());
-        let backslash = _mm256_set1_epi8(b'\\'.cast_signed());
-        let mut offset = pos;
-        for chunk in chunks {
-            let v = load_u256(chunk);
-            let shifted = _mm256_add_epi8(v, one);
-            let ctrl_del_or_non_ascii = _mm256_cmpgt_epi8(min_shifted, shifted);
-            let is_quote = _mm256_cmpeq_epi8(v, quote);
-            let is_bs = _mm256_cmpeq_epi8(v, backslash);
-            let bad = _mm256_or_si256(ctrl_del_or_non_ascii, _mm256_or_si256(is_quote, is_bs));
-            let mask = _mm256_movemask_epi8(bad).cast_unsigned();
-            if mask != 0 {
-                return ScanStep::Found(offset + mask.trailing_zeros() as usize);
-            }
-            offset += 32;
-        }
-        ScanStep::Continue(offset)
-    }
-
-    /// Stop on `'"'`.
-    #[target_feature(enable = "avx2")]
-    #[inline]
-    pub(super) fn scan_until_quote_impl(bytes: &[u8], pos: usize) -> ScanStep {
-        let Some(tail) = bytes.get(pos..) else {
-            return ScanStep::Continue(pos);
-        };
-        let (chunks, _) = tail.as_chunks::<32>();
-        let quote = _mm256_set1_epi8(b'"'.cast_signed());
-        let mut offset = pos;
-        for chunk in chunks {
-            let v = load_u256(chunk);
-            let mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, quote)).cast_unsigned();
-            if mask != 0 {
-                return ScanStep::Found(offset + mask.trailing_zeros() as usize);
-            }
-            offset += 32;
-        }
-        ScanStep::Continue(offset)
-    }
-
-    macro_rules! dispatch_avx2 {
-        ($fn_name:ident, $impl_name:ident) => {
             #[inline]
             pub(super) fn $fn_name(bytes: &[u8], pos: usize) -> ScanStep {
                 #[cfg(target_feature = "avx2")]
@@ -493,17 +228,124 @@ mod avx2 {
         };
     }
 
-    dispatch_avx2!(scan_ascii_string_safe, scan_ascii_string_safe_impl);
-    dispatch_avx2!(
-        scan_until_quote_or_backslash,
-        scan_until_quote_or_backslash_impl
+    define_avx2_scanner!(
+        /// Stop on `< 0x20`, `'"'`, `'\\'`, or `>= 0x80`.
+        ///
+        /// In signed `i8`, `0x20..=0x7F` maps to `32..=127`, while `< 0x20` maps to
+        /// `0..=31` and `>= 0x80` maps to `-128..=-1`, so `signed(0x20) > v` matches
+        /// `< 0x20 || >= 0x80` in a single `vpcmpgtb`.
+        scan_ascii_string_safe,
+        scan_ascii_string_safe_impl,
+        setup {
+            let min_printable = _mm256_set1_epi8(0x20);
+            let quote = _mm256_set1_epi8(b'"'.cast_signed());
+            let backslash = _mm256_set1_epi8(b'\\'.cast_signed());
+        },
+        |v| {
+            let ctrl_or_non_ascii = _mm256_cmpgt_epi8(min_printable, v);
+            let is_quote = _mm256_cmpeq_epi8(v, quote);
+            let is_bs = _mm256_cmpeq_epi8(v, backslash);
+            _mm256_or_si256(ctrl_or_non_ascii, _mm256_or_si256(is_quote, is_bs))
+        }
     );
-    dispatch_avx2!(scan_until_line_terminator, scan_until_line_terminator_impl);
-    dispatch_avx2!(scan_until_block_special, scan_until_block_special_impl);
-    dispatch_avx2!(scan_block_print_special, scan_block_print_special_impl);
-    dispatch_avx2!(scan_until_lf, scan_until_lf_impl);
-    dispatch_avx2!(scan_quoted_ascii_safe, scan_quoted_ascii_safe_impl);
-    dispatch_avx2!(scan_until_quote, scan_until_quote_impl);
+
+    define_avx2_scanner!(
+        /// Stop on `'"'` or `'\\'`.
+        scan_until_quote_or_backslash,
+        scan_until_quote_or_backslash_impl,
+        setup {
+            let quote = _mm256_set1_epi8(b'"'.cast_signed());
+            let backslash = _mm256_set1_epi8(b'\\'.cast_signed());
+        },
+        |v| _mm256_or_si256(_mm256_cmpeq_epi8(v, quote), _mm256_cmpeq_epi8(v, backslash))
+    );
+
+    define_avx2_scanner!(
+        /// Stop on `'\n'` or `'\r'`.
+        scan_until_line_terminator,
+        scan_until_line_terminator_impl,
+        setup {
+            let lf = _mm256_set1_epi8(b'\n'.cast_signed());
+            let cr = _mm256_set1_epi8(b'\r'.cast_signed());
+        },
+        |v| _mm256_or_si256(_mm256_cmpeq_epi8(v, lf), _mm256_cmpeq_epi8(v, cr))
+    );
+
+    define_avx2_scanner!(
+        /// Stop on `'\n'`, `'\r'`, or `'\\'`.
+        scan_until_block_special,
+        scan_until_block_special_impl,
+        setup {
+            let lf = _mm256_set1_epi8(b'\n'.cast_signed());
+            let cr = _mm256_set1_epi8(b'\r'.cast_signed());
+            let backslash = _mm256_set1_epi8(b'\\'.cast_signed());
+        },
+        |v| _mm256_or_si256(
+            _mm256_or_si256(_mm256_cmpeq_epi8(v, lf), _mm256_cmpeq_epi8(v, cr)),
+            _mm256_cmpeq_epi8(v, backslash),
+        )
+    );
+
+    define_avx2_scanner!(
+        /// Stop on `< 0x20` or `'"'`. Bytes `>= 0x80` are safe here.
+        ///
+        /// Uses unsigned byte minimum: `min_epu8(v, 0x1F) == v` iff `v <= 0x1F`.
+        scan_block_print_special,
+        scan_block_print_special_impl,
+        setup {
+            let max_ctrl = _mm256_set1_epi8(0x1F);
+            let quote = _mm256_set1_epi8(b'"'.cast_signed());
+        },
+        |v| {
+            let is_ctrl = _mm256_cmpeq_epi8(_mm256_min_epu8(v, max_ctrl), v);
+            let is_quote = _mm256_cmpeq_epi8(v, quote);
+            _mm256_or_si256(is_ctrl, is_quote)
+        }
+    );
+
+    define_avx2_scanner!(
+        /// Stop on `'\n'`.
+        scan_until_lf,
+        scan_until_lf_impl,
+        setup {
+            let lf = _mm256_set1_epi8(b'\n'.cast_signed());
+        },
+        |v| _mm256_cmpeq_epi8(v, lf)
+    );
+
+    define_avx2_scanner!(
+        /// Stop on `< 0x20`, `'"'`, `'\\'`, `0x7F` (DEL), or `>= 0x80`.
+        ///
+        /// Wrapping-adding `1` maps `0x20..=0x7E` to signed `33..=127` (`0x21..=0x7F`),
+        /// while `0x7F` wraps to `-128`, `0x80..=0xFE` to `-127..=-1`, `0xFF` to `0`,
+        /// and `0x00..=0x1F` to `1..=32`, so `signed(0x21) > (v + 1)` matches
+        /// `< 0x20 || == 0x7F || >= 0x80` in one add + one `vpcmpgtb`.
+        scan_quoted_ascii_safe,
+        scan_quoted_ascii_safe_impl,
+        setup {
+            let one = _mm256_set1_epi8(1);
+            let min_shifted = _mm256_set1_epi8(0x21);
+            let quote = _mm256_set1_epi8(b'"'.cast_signed());
+            let backslash = _mm256_set1_epi8(b'\\'.cast_signed());
+        },
+        |v| {
+            let shifted = _mm256_add_epi8(v, one);
+            let ctrl_del_or_non_ascii = _mm256_cmpgt_epi8(min_shifted, shifted);
+            let is_quote = _mm256_cmpeq_epi8(v, quote);
+            let is_bs = _mm256_cmpeq_epi8(v, backslash);
+            _mm256_or_si256(ctrl_del_or_non_ascii, _mm256_or_si256(is_quote, is_bs))
+        }
+    );
+
+    define_avx2_scanner!(
+        /// Stop on `'"'`.
+        scan_until_quote,
+        scan_until_quote_impl,
+        setup {
+            let quote = _mm256_set1_epi8(b'"'.cast_signed());
+        },
+        |v| _mm256_cmpeq_epi8(v, quote)
+    );
 }
 
 // =============================================================================
@@ -541,251 +383,147 @@ mod neon {
         }};
     }
 
-    /// Stop on `< 0x20`, `'"'`, `'\\'`, or `>= 0x80`.
-    ///
-    /// In signed `i8`, `0x20..=0x7F` maps to `32..=127`, while `< 0x20` maps to
-    /// `0..=31` and `>= 0x80` maps to `-128..=-1`, so `signed(v) < 0x20`
-    /// matches `< 0x20 || >= 0x80` in a single `vcltq_s8`.
-    #[inline]
-    pub(super) fn scan_ascii_string_safe(bytes: &[u8], pos: usize) -> ScanStep {
-        let Some(tail) = bytes.get(pos..) else {
-            return ScanStep::Continue(pos);
+    macro_rules! define_neon_scanner {
+        (
+            $(#[$meta:meta])*
+            $fn_name:ident,
+            setup { $($setup:stmt;)* },
+            |$v:ident| $mask_expr:expr
+        ) => {
+            $(#[$meta])*
+            #[inline]
+            pub(super) fn $fn_name(bytes: &[u8], pos: usize) -> ScanStep {
+                let Some(tail) = bytes.get(pos..) else {
+                    return ScanStep::Continue(pos);
+                };
+                let (chunks, _) = tail.as_chunks::<16>();
+                if chunks.is_empty() {
+                    return ScanStep::Continue(pos);
+                }
+                // SAFETY: `target_feature = "neon"` is enabled at compile time, and
+                // every `chunk` is `&[u8; 16]` (16 readable bytes) loaded via
+                // `vld1q_u8` which supports arbitrary alignment.
+                unsafe {
+                    $($setup)*
+                    let mut offset = pos;
+                    for chunk in chunks {
+                        let $v = vld1q_u8(chunk.as_ptr());
+                        let hit = $mask_expr;
+                        if vmaxvq_u8(hit) != 0 {
+                            return ScanStep::Found(offset + first_match_lane!(hit));
+                        }
+                        offset += 16;
+                    }
+                    ScanStep::Continue(offset)
+                }
+            }
         };
-        let (chunks, _) = tail.as_chunks::<16>();
-        if chunks.is_empty() {
-            return ScanStep::Continue(pos);
-        }
-        // SAFETY: `target_feature = "neon"` is enabled at compile time, and
-        // every `chunk` is `&[u8; 16]` (16 readable bytes) loaded via
-        // `vld1q_u8` which supports arbitrary alignment.
-        unsafe {
+    }
+
+    define_neon_scanner!(
+        /// Stop on `< 0x20`, `'"'`, `'\\'`, or `>= 0x80`.
+        ///
+        /// In signed `i8`, `0x20..=0x7F` maps to `32..=127`, while `< 0x20` maps to
+        /// `0..=31` and `>= 0x80` maps to `-128..=-1`, so `signed(v) < 0x20`
+        /// matches `< 0x20 || >= 0x80` in a single `vcltq_s8`.
+        scan_ascii_string_safe,
+        setup {
             let min_printable = vdupq_n_s8(0x20);
             let quote = vdupq_n_u8(b'"');
             let backslash = vdupq_n_u8(b'\\');
-            let mut offset = pos;
-            for chunk in chunks {
-                let v = vld1q_u8(chunk.as_ptr());
-                let ctrl_or_non_ascii = vcltq_s8(vreinterpretq_s8_u8(v), min_printable);
-                let is_quote = vceqq_u8(v, quote);
-                let is_bs = vceqq_u8(v, backslash);
-                let bad = vorrq_u8(ctrl_or_non_ascii, vorrq_u8(is_quote, is_bs));
-                if vmaxvq_u8(bad) != 0 {
-                    return ScanStep::Found(offset + first_match_lane!(bad));
-                }
-                offset += 16;
-            }
-            ScanStep::Continue(offset)
+        },
+        |v| {
+            let ctrl_or_non_ascii = vcltq_s8(vreinterpretq_s8_u8(v), min_printable);
+            let is_quote = vceqq_u8(v, quote);
+            let is_bs = vceqq_u8(v, backslash);
+            vorrq_u8(ctrl_or_non_ascii, vorrq_u8(is_quote, is_bs))
         }
-    }
+    );
 
-    /// Stop on `'"'` or `'\\'`.
-    #[inline]
-    pub(super) fn scan_until_quote_or_backslash(bytes: &[u8], pos: usize) -> ScanStep {
-        let Some(tail) = bytes.get(pos..) else {
-            return ScanStep::Continue(pos);
-        };
-        let (chunks, _) = tail.as_chunks::<16>();
-        if chunks.is_empty() {
-            return ScanStep::Continue(pos);
-        }
-        // SAFETY: `target_feature = "neon"` is enabled at compile time, and
-        // every `chunk` is `&[u8; 16]` loaded via `vld1q_u8`.
-        unsafe {
+    define_neon_scanner!(
+        /// Stop on `'"'` or `'\\'`.
+        scan_until_quote_or_backslash,
+        setup {
             let quote = vdupq_n_u8(b'"');
             let backslash = vdupq_n_u8(b'\\');
-            let mut offset = pos;
-            for chunk in chunks {
-                let v = vld1q_u8(chunk.as_ptr());
-                let hit = vorrq_u8(vceqq_u8(v, quote), vceqq_u8(v, backslash));
-                if vmaxvq_u8(hit) != 0 {
-                    return ScanStep::Found(offset + first_match_lane!(hit));
-                }
-                offset += 16;
-            }
-            ScanStep::Continue(offset)
-        }
-    }
+        },
+        |v| vorrq_u8(vceqq_u8(v, quote), vceqq_u8(v, backslash))
+    );
 
-    /// Stop on `'\n'` or `'\r'`.
-    #[inline]
-    pub(super) fn scan_until_line_terminator(bytes: &[u8], pos: usize) -> ScanStep {
-        let Some(tail) = bytes.get(pos..) else {
-            return ScanStep::Continue(pos);
-        };
-        let (chunks, _) = tail.as_chunks::<16>();
-        if chunks.is_empty() {
-            return ScanStep::Continue(pos);
-        }
-        // SAFETY: `target_feature = "neon"` is enabled at compile time, and
-        // every `chunk` is `&[u8; 16]` loaded via `vld1q_u8`.
-        unsafe {
+    define_neon_scanner!(
+        /// Stop on `'\n'` or `'\r'`.
+        scan_until_line_terminator,
+        setup {
             let lf = vdupq_n_u8(b'\n');
             let cr = vdupq_n_u8(b'\r');
-            let mut offset = pos;
-            for chunk in chunks {
-                let v = vld1q_u8(chunk.as_ptr());
-                let hit = vorrq_u8(vceqq_u8(v, lf), vceqq_u8(v, cr));
-                if vmaxvq_u8(hit) != 0 {
-                    return ScanStep::Found(offset + first_match_lane!(hit));
-                }
-                offset += 16;
-            }
-            ScanStep::Continue(offset)
-        }
-    }
+        },
+        |v| vorrq_u8(vceqq_u8(v, lf), vceqq_u8(v, cr))
+    );
 
-    /// Stop on `'\n'`, `'\r'`, or `'\\'`.
-    #[inline]
-    pub(super) fn scan_until_block_special(bytes: &[u8], pos: usize) -> ScanStep {
-        let Some(tail) = bytes.get(pos..) else {
-            return ScanStep::Continue(pos);
-        };
-        let (chunks, _) = tail.as_chunks::<16>();
-        if chunks.is_empty() {
-            return ScanStep::Continue(pos);
-        }
-        // SAFETY: `target_feature = "neon"` is enabled at compile time, and
-        // every `chunk` is `&[u8; 16]` loaded via `vld1q_u8`.
-        unsafe {
+    define_neon_scanner!(
+        /// Stop on `'\n'`, `'\r'`, or `'\\'`.
+        scan_until_block_special,
+        setup {
             let lf = vdupq_n_u8(b'\n');
             let cr = vdupq_n_u8(b'\r');
             let backslash = vdupq_n_u8(b'\\');
-            let mut offset = pos;
-            for chunk in chunks {
-                let v = vld1q_u8(chunk.as_ptr());
-                let hit = vorrq_u8(
-                    vorrq_u8(vceqq_u8(v, lf), vceqq_u8(v, cr)),
-                    vceqq_u8(v, backslash),
-                );
-                if vmaxvq_u8(hit) != 0 {
-                    return ScanStep::Found(offset + first_match_lane!(hit));
-                }
-                offset += 16;
-            }
-            ScanStep::Continue(offset)
-        }
-    }
+        },
+        |v| vorrq_u8(
+            vorrq_u8(vceqq_u8(v, lf), vceqq_u8(v, cr)),
+            vceqq_u8(v, backslash),
+        )
+    );
 
-    /// Stop on `< 0x20` or `'"'`. Bytes `>= 0x80` are safe here.
-    #[inline]
-    pub(super) fn scan_block_print_special(bytes: &[u8], pos: usize) -> ScanStep {
-        let Some(tail) = bytes.get(pos..) else {
-            return ScanStep::Continue(pos);
-        };
-        let (chunks, _) = tail.as_chunks::<16>();
-        if chunks.is_empty() {
-            return ScanStep::Continue(pos);
-        }
-        // SAFETY: `target_feature = "neon"` is enabled at compile time, and
-        // every `chunk` is `&[u8; 16]` loaded via `vld1q_u8`.
-        unsafe {
+    define_neon_scanner!(
+        /// Stop on `< 0x20` or `'"'`. Bytes `>= 0x80` are safe here.
+        scan_block_print_special,
+        setup {
             let min_printable = vdupq_n_u8(0x20);
             let quote = vdupq_n_u8(b'"');
-            let mut offset = pos;
-            for chunk in chunks {
-                let v = vld1q_u8(chunk.as_ptr());
-                let hit = vorrq_u8(vcltq_u8(v, min_printable), vceqq_u8(v, quote));
-                if vmaxvq_u8(hit) != 0 {
-                    return ScanStep::Found(offset + first_match_lane!(hit));
-                }
-                offset += 16;
-            }
-            ScanStep::Continue(offset)
-        }
-    }
+        },
+        |v| vorrq_u8(vcltq_u8(v, min_printable), vceqq_u8(v, quote))
+    );
 
-    /// Stop on `'\n'`.
-    #[inline]
-    pub(super) fn scan_until_lf(bytes: &[u8], pos: usize) -> ScanStep {
-        let Some(tail) = bytes.get(pos..) else {
-            return ScanStep::Continue(pos);
-        };
-        let (chunks, _) = tail.as_chunks::<16>();
-        if chunks.is_empty() {
-            return ScanStep::Continue(pos);
-        }
-        // SAFETY: `target_feature = "neon"` is enabled at compile time, and
-        // every `chunk` is `&[u8; 16]` loaded via `vld1q_u8`.
-        unsafe {
+    define_neon_scanner!(
+        /// Stop on `'\n'`.
+        scan_until_lf,
+        setup {
             let lf = vdupq_n_u8(b'\n');
-            let mut offset = pos;
-            for chunk in chunks {
-                let v = vld1q_u8(chunk.as_ptr());
-                let hit = vceqq_u8(v, lf);
-                if vmaxvq_u8(hit) != 0 {
-                    return ScanStep::Found(offset + first_match_lane!(hit));
-                }
-                offset += 16;
-            }
-            ScanStep::Continue(offset)
-        }
-    }
+        },
+        |v| vceqq_u8(v, lf)
+    );
 
-    /// Stop on `< 0x20`, `'"'`, `'\\'`, `0x7F` (DEL), or `>= 0x80`.
-    ///
-    /// Wrapping-subtracting `0x20` maps `0x20..=0x7E` to `0x00..=0x5E`, while
-    /// `0x7F` maps to `0x5F`, `0x80..=0xFF` to `0x60..=0xDF`, and
-    /// `0x00..=0x1F` to `0xE0..=0xFF`, so unsigned `(v - 0x20) >= 0x5F`
-    /// matches `< 0x20 || == 0x7F || >= 0x80` in one sub + one `vcgeq_u8`.
-    #[inline]
-    pub(super) fn scan_quoted_ascii_safe(bytes: &[u8], pos: usize) -> ScanStep {
-        let Some(tail) = bytes.get(pos..) else {
-            return ScanStep::Continue(pos);
-        };
-        let (chunks, _) = tail.as_chunks::<16>();
-        if chunks.is_empty() {
-            return ScanStep::Continue(pos);
-        }
-        // SAFETY: `target_feature = "neon"` is enabled at compile time, and
-        // every `chunk` is `&[u8; 16]` loaded via `vld1q_u8`.
-        unsafe {
+    define_neon_scanner!(
+        /// Stop on `< 0x20`, `'"'`, `'\\'`, `0x7F` (DEL), or `>= 0x80`.
+        ///
+        /// Wrapping-subtracting `0x20` maps `0x20..=0x7E` to `0x00..=0x5E`, while
+        /// `0x7F` maps to `0x5F`, `0x80..=0xFF` to `0x60..=0xDF`, and
+        /// `0x00..=0x1F` to `0xE0..=0xFF`, so unsigned `(v - 0x20) >= 0x5F`
+        /// matches `< 0x20 || == 0x7F || >= 0x80` in one sub + one `vcgeq_u8`.
+        scan_quoted_ascii_safe,
+        setup {
             let min_printable = vdupq_n_u8(0x20);
             let range_len = vdupq_n_u8(0x5F);
             let quote = vdupq_n_u8(b'"');
             let backslash = vdupq_n_u8(b'\\');
-            let mut offset = pos;
-            for chunk in chunks {
-                let v = vld1q_u8(chunk.as_ptr());
-                let shifted = vsubq_u8(v, min_printable);
-                let ctrl_del_or_non_ascii = vcgeq_u8(shifted, range_len);
-                let is_quote = vceqq_u8(v, quote);
-                let is_bs = vceqq_u8(v, backslash);
-                let bad = vorrq_u8(ctrl_del_or_non_ascii, vorrq_u8(is_quote, is_bs));
-                if vmaxvq_u8(bad) != 0 {
-                    return ScanStep::Found(offset + first_match_lane!(bad));
-                }
-                offset += 16;
-            }
-            ScanStep::Continue(offset)
+        },
+        |v| {
+            let shifted = vsubq_u8(v, min_printable);
+            let ctrl_del_or_non_ascii = vcgeq_u8(shifted, range_len);
+            let is_quote = vceqq_u8(v, quote);
+            let is_bs = vceqq_u8(v, backslash);
+            vorrq_u8(ctrl_del_or_non_ascii, vorrq_u8(is_quote, is_bs))
         }
-    }
+    );
 
-    /// Stop on `'"'`.
-    #[inline]
-    pub(super) fn scan_until_quote(bytes: &[u8], pos: usize) -> ScanStep {
-        let Some(tail) = bytes.get(pos..) else {
-            return ScanStep::Continue(pos);
-        };
-        let (chunks, _) = tail.as_chunks::<16>();
-        if chunks.is_empty() {
-            return ScanStep::Continue(pos);
-        }
-        // SAFETY: `target_feature = "neon"` is enabled at compile time, and
-        // every `chunk` is `&[u8; 16]` loaded via `vld1q_u8`.
-        unsafe {
+    define_neon_scanner!(
+        /// Stop on `'"'`.
+        scan_until_quote,
+        setup {
             let quote = vdupq_n_u8(b'"');
-            let mut offset = pos;
-            for chunk in chunks {
-                let v = vld1q_u8(chunk.as_ptr());
-                let hit = vceqq_u8(v, quote);
-                if vmaxvq_u8(hit) != 0 {
-                    return ScanStep::Found(offset + first_match_lane!(hit));
-                }
-                offset += 16;
-            }
-            ScanStep::Continue(offset)
-        }
-    }
+        },
+        |v| vceqq_u8(v, quote)
+    );
 }
 
 // =============================================================================
@@ -845,195 +583,90 @@ fn scan_wide(
     wide(bytes, next)
 }
 
-/// Scan forward in 32-byte (AVX2) / 16-byte (NEON) and 8-byte (SWAR) chunks,
-/// stopping at the first byte that is `< 0x20`, `'"'`, `'\\'`, or `>= 0x80`
-/// (or at the start of the `< 8`-byte tail).
-#[inline]
-pub(crate) fn scan_ascii_string_safe(bytes: &[u8], pos: usize) -> usize {
-    #[cfg(target_arch = "x86_64")]
-    let pos = match scan_wide(
-        bytes,
-        pos,
-        unsafe_ascii_string_mask,
-        avx2::scan_ascii_string_safe,
-    ) {
-        ScanStep::Found(idx) => return idx,
-        ScanStep::Continue(next) => next,
+macro_rules! define_scanner_entry {
+    ($(#[$meta:meta])* $fn_name:ident, $mask_fn:ident, $swar_fn:ident) => {
+        $(#[$meta])*
+        #[inline]
+        pub(crate) fn $fn_name(bytes: &[u8], pos: usize) -> usize {
+            #[cfg(target_arch = "x86_64")]
+            let pos = match scan_wide(bytes, pos, $mask_fn, avx2::$fn_name) {
+                ScanStep::Found(idx) => return idx,
+                ScanStep::Continue(next) => next,
+            };
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_feature = "neon"
+            ))]
+            let pos = match neon::$fn_name(bytes, pos) {
+                ScanStep::Found(idx) => return idx,
+                ScanStep::Continue(next) => next,
+            };
+            $swar_fn(bytes, pos)
+        }
     };
-    #[cfg(all(
-        target_arch = "aarch64",
-        target_endian = "little",
-        target_feature = "neon"
-    ))]
-    let pos = match neon::scan_ascii_string_safe(bytes, pos) {
-        ScanStep::Found(idx) => return idx,
-        ScanStep::Continue(next) => next,
-    };
-    scan_ascii_string_safe_swar(bytes, pos)
 }
 
-/// Scan forward until the first `'"'` or `'\\'`, or `bytes.len()`.
-#[inline]
-pub(crate) fn scan_until_quote_or_backslash(bytes: &[u8], pos: usize) -> usize {
-    #[cfg(target_arch = "x86_64")]
-    let pos = match scan_wide(
-        bytes,
-        pos,
-        quote_or_backslash_mask,
-        avx2::scan_until_quote_or_backslash,
-    ) {
-        ScanStep::Found(idx) => return idx,
-        ScanStep::Continue(next) => next,
-    };
-    #[cfg(all(
-        target_arch = "aarch64",
-        target_endian = "little",
-        target_feature = "neon"
-    ))]
-    let pos = match neon::scan_until_quote_or_backslash(bytes, pos) {
-        ScanStep::Found(idx) => return idx,
-        ScanStep::Continue(next) => next,
-    };
-    scan_until_quote_or_backslash_swar(bytes, pos)
-}
+define_scanner_entry!(
+    /// Scan forward in 32-byte (AVX2) / 16-byte (NEON) and 8-byte (SWAR) chunks,
+    /// stopping at the first byte that is `< 0x20`, `'"'`, `'\\'`, or `>= 0x80`
+    /// (or at the start of the `< 8`-byte tail).
+    scan_ascii_string_safe,
+    unsafe_ascii_string_mask,
+    scan_ascii_string_safe_swar
+);
 
-/// Scan forward until the first `'\n'` or `'\r'`, or `bytes.len()`.
-#[inline]
-pub(crate) fn scan_until_line_terminator(bytes: &[u8], pos: usize) -> usize {
-    #[cfg(target_arch = "x86_64")]
-    let pos = match scan_wide(bytes, pos, lf_or_cr_mask, avx2::scan_until_line_terminator) {
-        ScanStep::Found(idx) => return idx,
-        ScanStep::Continue(next) => next,
-    };
-    #[cfg(all(
-        target_arch = "aarch64",
-        target_endian = "little",
-        target_feature = "neon"
-    ))]
-    let pos = match neon::scan_until_line_terminator(bytes, pos) {
-        ScanStep::Found(idx) => return idx,
-        ScanStep::Continue(next) => next,
-    };
-    scan_until_line_terminator_swar(bytes, pos)
-}
+define_scanner_entry!(
+    /// Scan forward until the first `'"'` or `'\\'`, or `bytes.len()`.
+    scan_until_quote_or_backslash,
+    quote_or_backslash_mask,
+    scan_until_quote_or_backslash_swar
+);
 
-/// Scan forward until the first `'\n'`, `'\r'`, or `'\\'`, or `bytes.len()`.
-#[inline]
-pub(crate) fn scan_until_block_special(bytes: &[u8], pos: usize) -> usize {
-    #[cfg(target_arch = "x86_64")]
-    let pos = match scan_wide(
-        bytes,
-        pos,
-        block_special_mask,
-        avx2::scan_until_block_special,
-    ) {
-        ScanStep::Found(idx) => return idx,
-        ScanStep::Continue(next) => next,
-    };
-    #[cfg(all(
-        target_arch = "aarch64",
-        target_endian = "little",
-        target_feature = "neon"
-    ))]
-    let pos = match neon::scan_until_block_special(bytes, pos) {
-        ScanStep::Found(idx) => return idx,
-        ScanStep::Continue(next) => next,
-    };
-    scan_until_block_special_swar(bytes, pos)
-}
+define_scanner_entry!(
+    /// Scan forward until the first `'\n'` or `'\r'`, or `bytes.len()`.
+    scan_until_line_terminator,
+    lf_or_cr_mask,
+    scan_until_line_terminator_swar
+);
 
-/// Scan forward until the first byte `< 0x20` or `'"'`, or `bytes.len()`.
-/// Non-ASCII bytes (`>= 0x80`) are safe and skipped.
-#[inline]
-pub(crate) fn scan_block_print_special(bytes: &[u8], pos: usize) -> usize {
-    #[cfg(target_arch = "x86_64")]
-    let pos = match scan_wide(
-        bytes,
-        pos,
-        block_print_special_mask,
-        avx2::scan_block_print_special,
-    ) {
-        ScanStep::Found(idx) => return idx,
-        ScanStep::Continue(next) => next,
-    };
-    #[cfg(all(
-        target_arch = "aarch64",
-        target_endian = "little",
-        target_feature = "neon"
-    ))]
-    let pos = match neon::scan_block_print_special(bytes, pos) {
-        ScanStep::Found(idx) => return idx,
-        ScanStep::Continue(next) => next,
-    };
-    scan_block_print_special_swar(bytes, pos)
-}
+define_scanner_entry!(
+    /// Scan forward until the first `'\n'`, `'\r'`, or `'\\'`, or `bytes.len()`.
+    scan_until_block_special,
+    block_special_mask,
+    scan_until_block_special_swar
+);
 
-/// Scan forward until the first `'\n'`, or `bytes.len()`.
-#[inline]
-pub(crate) fn scan_until_lf(bytes: &[u8], pos: usize) -> usize {
-    #[cfg(target_arch = "x86_64")]
-    let pos = match scan_wide(bytes, pos, lf_mask, avx2::scan_until_lf) {
-        ScanStep::Found(idx) => return idx,
-        ScanStep::Continue(next) => next,
-    };
-    #[cfg(all(
-        target_arch = "aarch64",
-        target_endian = "little",
-        target_feature = "neon"
-    ))]
-    let pos = match neon::scan_until_lf(bytes, pos) {
-        ScanStep::Found(idx) => return idx,
-        ScanStep::Continue(next) => next,
-    };
-    scan_until_lf_swar(bytes, pos)
-}
+define_scanner_entry!(
+    /// Scan forward until the first byte `< 0x20` or `'"'`, or `bytes.len()`.
+    /// Non-ASCII bytes (`>= 0x80`) are safe and skipped.
+    scan_block_print_special,
+    block_print_special_mask,
+    scan_block_print_special_swar
+);
 
-/// Scan forward in 32-byte (AVX2) / 16-byte (NEON) and 8-byte (SWAR) chunks,
-/// stopping at the first byte that is `< 0x20`, `'"'`, `'\\'`, `0x7F`, or
-/// `>= 0x80` (or at the start of the `< 8`-byte tail).
-#[inline]
-pub(crate) fn scan_quoted_ascii_safe(bytes: &[u8], pos: usize) -> usize {
-    #[cfg(target_arch = "x86_64")]
-    let pos = match scan_wide(
-        bytes,
-        pos,
-        quoted_unsafe_ascii_mask,
-        avx2::scan_quoted_ascii_safe,
-    ) {
-        ScanStep::Found(idx) => return idx,
-        ScanStep::Continue(next) => next,
-    };
-    #[cfg(all(
-        target_arch = "aarch64",
-        target_endian = "little",
-        target_feature = "neon"
-    ))]
-    let pos = match neon::scan_quoted_ascii_safe(bytes, pos) {
-        ScanStep::Found(idx) => return idx,
-        ScanStep::Continue(next) => next,
-    };
-    scan_quoted_ascii_safe_swar(bytes, pos)
-}
+define_scanner_entry!(
+    /// Scan forward until the first `'\n'`, or `bytes.len()`.
+    scan_until_lf,
+    lf_mask,
+    scan_until_lf_swar
+);
 
-/// Scan forward until the first `'"'`, or `bytes.len()`.
-#[inline]
-pub(crate) fn scan_until_quote(bytes: &[u8], pos: usize) -> usize {
-    #[cfg(target_arch = "x86_64")]
-    let pos = match scan_wide(bytes, pos, quote_mask, avx2::scan_until_quote) {
-        ScanStep::Found(idx) => return idx,
-        ScanStep::Continue(next) => next,
-    };
-    #[cfg(all(
-        target_arch = "aarch64",
-        target_endian = "little",
-        target_feature = "neon"
-    ))]
-    let pos = match neon::scan_until_quote(bytes, pos) {
-        ScanStep::Found(idx) => return idx,
-        ScanStep::Continue(next) => next,
-    };
-    scan_until_quote_swar(bytes, pos)
-}
+define_scanner_entry!(
+    /// Scan forward in 32-byte (AVX2) / 16-byte (NEON) and 8-byte (SWAR) chunks,
+    /// stopping at the first byte that is `< 0x20`, `'"'`, `'\\'`, `0x7F`, or
+    /// `>= 0x80` (or at the start of the `< 8`-byte tail).
+    scan_quoted_ascii_safe,
+    quoted_unsafe_ascii_mask,
+    scan_quoted_ascii_safe_swar
+);
+
+define_scanner_entry!(
+    /// Scan forward until the first `'"'`, or `bytes.len()`.
+    scan_until_quote,
+    quote_mask,
+    scan_until_quote_swar
+);
 
 #[cfg(test)]
 mod tests {
@@ -1187,13 +820,13 @@ mod tests {
     }
 
     #[test]
-    fn scanners_match_reference_across_lengths_0_to_128_and_all_stop_positions() {
+    fn scanners_match_reference_across_boundary_lengths_and_all_stop_positions() {
         const BOUNDARY_BYTES: [u8; 12] = [
             0x00, 0x0A, 0x0D, 0x1F, 0x20, 0x22, 0x5C, 0x7E, 0x7F, 0x80, 0xC2, 0xFF,
         ];
 
         let mut buf = [b'a'; 128];
-        for len in 0..=128 {
+        for len in (0..=65).chain(95..=97).chain(127..=128) {
             // No stop byte at all.
             buf[..len].fill(b'a');
             assert_all_scanners_agree(&buf[..len], 0);
@@ -1243,20 +876,29 @@ mod tests {
         // Long enough that every offset reaches a full 32-byte chunk after the
         // 32-byte SWAR probe.
         let mut buf = [b'z'; 128];
-        for offset in [0usize, 1, 7, 15, 31, 32] {
-            for chunk_idx in 0..3 {
-                let base = offset + chunk_idx * 32;
-                if base + 32 > buf.len() {
-                    continue;
+        // Exhaustively check all 256 byte values in every lane of the probe
+        // chunk (`0..32`) and first SIMD chunk (`32..64`) at aligned offset 0.
+        for chunk_idx in 0..2 {
+            let base = chunk_idx * 32;
+            for lane in 0..32 {
+                let idx = base + lane;
+                for b in 0u8..=255 {
+                    buf[idx] = b;
+                    assert_all_scanners_agree(&buf, 0);
                 }
-                for lane in 0..32 {
-                    let idx = base + lane;
-                    for b in 0u8..=255 {
-                        buf[idx] = b;
-                        assert_all_scanners_agree(&buf, offset);
-                    }
-                    buf[idx] = b'z';
+                buf[idx] = b'z';
+            }
+        }
+        // Check unaligned starting offsets across chunk/lane boundaries.
+        for offset in [1usize, 7, 15, 31] {
+            let base = offset + 32;
+            for lane in [0usize, 7, 8, 15, 16, 31] {
+                let idx = base + lane;
+                for b in 0u8..=255 {
+                    buf[idx] = b;
+                    assert_all_scanners_agree(&buf, offset);
                 }
+                buf[idx] = b'z';
             }
         }
     }

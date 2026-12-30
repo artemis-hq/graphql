@@ -95,15 +95,20 @@ impl Hasher for FastHasher {
         let state_len = self.state ^ (len as u64).wrapping_mul(FALLBACK_MIX);
 
         if len <= 16 {
-            if len > 8 {
-                let head = u64::from_ne_bytes(bytes[..8].try_into().expect("head 8 bytes"));
-                let tail = u64::from_ne_bytes(bytes[len - 8..].try_into().expect("tail 8 bytes"));
+            if len > 8
+                && let (Some(head), Some(tail)) =
+                    (bytes.first_chunk::<8>(), bytes.last_chunk::<8>())
+            {
+                let head = u64::from_ne_bytes(*head);
+                let tail = u64::from_ne_bytes(*tail);
                 let a = folded_mul(state_len ^ head, MULT);
                 let b = folded_mul(tail, self.secret);
                 self.state = a ^ b;
-            } else if len >= 4 {
-                let head = u32::from_ne_bytes(bytes[..4].try_into().expect("head 4 bytes"));
-                let tail = u32::from_ne_bytes(bytes[len - 4..].try_into().expect("tail 4 bytes"));
+            } else if let (Some(head), Some(tail)) =
+                (bytes.first_chunk::<4>(), bytes.last_chunk::<4>())
+            {
+                let head = u32::from_ne_bytes(*head);
+                let tail = u32::from_ne_bytes(*tail);
                 let word = u64::from(head) | (u64::from(tail) << 32);
                 self.state = folded_mul(state_len ^ word, self.secret);
             } else if len > 0 {
@@ -123,9 +128,10 @@ impl Hasher for FastHasher {
             let word = u64::from_ne_bytes(word);
             self.state = folded_mul(self.state ^ word, MULT);
         }
-        if !rest.is_empty() {
-            let tail = u64::from_ne_bytes(bytes[len - 8..].try_into().expect("tail 8 bytes"));
-            self.mix_u64(tail);
+        if !rest.is_empty()
+            && let Some(tail) = bytes.last_chunk::<8>()
+        {
+            self.mix_u64(u64::from_ne_bytes(*tail));
         }
     }
 

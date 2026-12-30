@@ -11,6 +11,7 @@ use artemis_parser as ast;
 
 use crate::map::OrderedMap;
 use crate::types::{Schema, TypeDef, TypeRef};
+use crate::validation::ValidationErrors;
 use crate::validation::rules_values::{
     check_directives_and_vars, check_unique_input_field_names, check_value_of_correct_type,
 };
@@ -30,7 +31,7 @@ pub(crate) struct VarUsage<'a> {
 pub(crate) fn check_operation_var_defs(
     schema: &Schema,
     op: &ast::OperationDefinition,
-    errors: &mut Vec<(String, ast::Span)>,
+    errors: &mut ValidationErrors,
 ) {
     let vds = &op.variable_definitions;
     let mut seen_small = [""; 8];
@@ -46,17 +47,17 @@ pub(crate) fn check_operation_var_defs(
         // 5.8.1 UniqueVariableNames
         if let Some(set) = &mut seen_large {
             if !set.insert(vname) {
-                errors.push((
+                errors.push(
                     format!("There can be only one variable named \"${vname}\"."),
                     vd.name.span,
-                ));
+                );
             }
         } else {
             if seen_small[..i].contains(&vname) {
-                errors.push((
+                errors.push(
                     format!("There can be only one variable named \"${vname}\"."),
                     vd.name.span,
-                ));
+                );
             }
             seen_small[i] = vname;
         }
@@ -66,15 +67,15 @@ pub(crate) fn check_operation_var_defs(
         let named_str = named_node.as_str();
         let is_valid_input = match schema.type_def(named_str) {
             None => {
-                errors.push((format!("Unknown type \"{named_str}\"."), named_node.span));
+                errors.push(format!("Unknown type \"{named_str}\"."), named_node.span);
                 false
             }
             Some(td) if !td.is_input_type() => {
                 let ty = TypeRef::from_ast(&vd.ty);
-                errors.push((
+                errors.push(
                     format!("Variable \"${vname}\" cannot be non-input type \"{ty}\"."),
                     vd.ty.span(),
-                ));
+                );
                 false
             }
             Some(_) => true,
@@ -107,7 +108,7 @@ pub(crate) fn check_operation_var_usages(
     schema: &Schema,
     op: &ast::OperationDefinition,
     all_usages: &[VarUsage<'_>],
-    errors: &mut Vec<(String, ast::Span)>,
+    errors: &mut ValidationErrors,
 ) {
     let vds = &op.variable_definitions;
     let mut var_defs: OrderedMap<&str, (&ast::VariableDefinition, bool)> =
@@ -125,10 +126,10 @@ pub(crate) fn check_operation_var_usages(
                 .name
                 .as_ref()
                 .map_or_else(String::new, |n| format!(" by operation \"{}\"", n.as_str()));
-            errors.push((
+            errors.push(
                 format!("Variable \"${}\" is not defined{op_suffix}.", usage.name),
                 usage.span,
-            ));
+            );
             continue;
         };
         var_defs.as_mut_slice()[idx].1.1 = true;
@@ -138,13 +139,13 @@ pub(crate) fn check_operation_var_usages(
             let var_ty = TypeRef::from_ast(&var_def.ty);
             if schema.is_input_type(&var_ty) {
                 if usage.is_one_of_field && !var_ty.is_non_null() {
-                    errors.push((
+                    errors.push(
                         format!(
                             "Variable \"${}\" is of type \"{var_ty}\" but must be non-nullable to be used for OneOf Input Object field.",
                             usage.name
                         ),
                         usage.span,
-                    ));
+                    );
                 } else if !is_variable_usage_allowed(
                     schema,
                     &var_ty,
@@ -152,13 +153,13 @@ pub(crate) fn check_operation_var_usages(
                     location_ty,
                     usage.has_location_default,
                 ) {
-                    errors.push((
+                    errors.push(
                         format!(
                             "Variable \"${}\" of type \"{var_ty}\" used in position expecting type \"{location_ty}\".",
                             usage.name
                         ),
                         usage.span,
-                    ));
+                    );
                 }
             }
         }
@@ -173,10 +174,10 @@ pub(crate) fn check_operation_var_usages(
                 .name
                 .as_ref()
                 .map_or_else(String::new, |n| format!(" in operation \"{}\"", n.as_str()));
-            errors.push((
+            errors.push(
                 format!("Variable \"${vname}\" is never used{op_suffix}."),
                 vd.span,
-            ));
+            );
         }
     }
 }

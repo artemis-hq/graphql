@@ -11,12 +11,12 @@ unit test that pins them, or the tests that cover the behaviour.
 | `KeyCache.tla` | a key's cache entry, the pending queue, dispatches in flight | `transition` (`NextPhase`, `EvictionEffects`) | not pinned |
 | `BatchWaiters.tla` | a batch from queued to settled; each future's entry in the batch's waiter list | `batch_transition` (`BatchNext`, `BatchFx`), `waiter_transition` (`WaiterNext`, `WaiterFx`) | regression tests in `tests/suite/implicit_states.rs` |
 | `WakerDrop.tla` | a waker displaced from the waiter list: re-entrant locking when its drop frees another future on the batch | none (lock discipline of `Waiter::park` and `Batch::unregister`) | `dropping_a_displaced_waker_may_reenter_the_batch` in `tests/suite/implicit_states.rs` |
-| `ChunkedDispatch.tla` | chunked `dispatch_chunked()` storage mode (`Unified` vs `Chunked` vs `Settled`), prefix flush across chunk groups, and `MultiGroupState` move-out-before-poll / re-poll trap | `chunk_dispatch_transition` (`ChunkDispatchNext`, `ChunkDispatchFx`) + `MultiGroupState::poll_with` | unit tests in `src/loader.rs` + regression tests in `tests/suite/implicit_states.rs` |
-| `BatchTable.tla` | `BatchTable<V, E>` (`Empty { base_id }` vs `NonEmpty { base_id, first, extra }`) across `push`, `get`, `pop_last`, `clear_keeping`, and `u32` overflow bounds | `BatchTable::{push, get, pop_last, clear_keeping}` in `src/loader.rs` | unit tests in `src/loader.rs` |
+| `ChunkedDispatch.tla` | chunked `dispatch_chunked()` storage mode (`Unified` vs `Chunked` vs `Settled`), prefix flush across chunk groups, and `MultiGroupState` move-out-before-poll / re-poll trap | `chunk_dispatch_transition` (`ChunkDispatchNext`, `ChunkDispatchFx`) + `MultiGroupState::poll_with` | unit tests in `src/loader/dispatch.rs` + regression tests in `tests/suite/implicit_states.rs` |
+| `BatchTable.tla` | `BatchTable<V, E>` (`Empty { base_id }` vs `NonEmpty { base_id, first, extra }`) across `push`, `get`, `pop_last`, `clear_keeping`, and `u32` overflow bounds | `BatchTable::{push, get, pop_last, clear_keeping}` in `src/loader/state.rs` | unit tests in `src/loader/state.rs` |
 | `LoadManyFuture.tla` | single-enum lifecycle of `LoadFuture` (`LoadFutureInner`), `LoadManyFuture` (`LoadManyState`), and `LoadManyOrderedFuture` (`LoadManyOrderedState`), including cached errors, `aborted()` unwinds, and move-out-before-drain user-panic settlement unwinds | single-enum state (`Ready`, pending variants, `Completed`) + move-out settlement in `src/slot.rs` | regression tests in `tests/suite/implicit_states.rs` |
 | `WaveDispatch.tla` | chained / re-entrant wave-driver loop shared by `DataLoader::dispatch` (`LoaderWaves`) and `LoaderRegistry::dispatch_all` (`DispatchAllFuture` + `ActiveDispatches`) | `wave_transition` (`WaveTransition`) | regression tests in `tests/suite/implicit_states.rs` |
 | `PendingQueue.tla` | `LoaderState` pending queue (`PendingQueue::{Empty, Open}` + `PendingTx` rollback guard) across cached, uncached-dedup, and uncached-no-dedup modes and unwinds | `pending_queue_transition` (`PendingQueueTransition`) | regression tests in `tests/suite/implicit_states.rs` |
-| `RunDriver.tla` | standalone `run_with_dispatch` concurrent wave driver (`RunStorage` + `poll_run_with_dispatch`) shared by `DataLoader::run_with_dispatch` and `LoaderRegistry::run_with_dispatch` | `run_driver_transition` (`RunDriverTransition`) | `run_driver_transition_invariants_and_zero_dead_rows` in `src/lifecycle.rs` + hostile-sequence tests in `src/join.rs` and `tests/suite/implicit_states.rs` |
+| `RunDriver.tla` | standalone `run_with_dispatch` concurrent wave driver (`RunStorage` + `poll_run_with_dispatch`) shared by `DataLoader::run_with_dispatch` and `LoaderRegistry::run_with_dispatch` | `run_driver_transition` (`RunDriverTransition`) | hostile-sequence tests in `src/join.rs` and `tests/suite/implicit_states.rs` |
 
 `KeyCache.tla` covers callers doing `load`, `prime`, `prime_overwrite`,
 `clear` and `clear_all` in any order (`caching = true`) while up to two
@@ -47,7 +47,7 @@ lock it already holds (`NoSelfDeadlock`), that no waker is dropped inside the
 critical section (`NoWakerDropUnderLock`), and that every call returns
 (`CallsReturn`). `WakerDropPlantDropLocked.cfg` drops the waker before
 unlocking and must violate `NoSelfDeadlock`; run it with
-`npx --yes tla@0.0.11 -deadlock -config WakerDropPlantDropLocked.cfg WakerDrop.tla`.
+`npx --yes tla@0.0.37 -deadlock -config WakerDropPlantDropLocked.cfg WakerDrop.tla`.
 
 `ChunkedDispatch.tla` covers `dispatch_chunked()`, `MultiGroupState::poll_with()`,
 `run_chunk_group()`, and `poll_group_slots()` across two chunk groups (5 chunks:
@@ -60,7 +60,7 @@ owned either by `MultiGroupState::Polling` (`pendingGroups`) or by the running
 `MultiGroupStorageConsistency` fails if a poll starts without moving out first.
 
 `BatchTable.tla` covers the explicit `BatchTable<V, E>` enum (`Empty { base_id }`
-vs `NonEmpty { base_id, first, extra }`) in `src/loader.rs` across `push`, `get`,
+vs `NonEmpty { base_id, first, extra }`) in `src/loader/state.rs` across `push`, `get`,
 `pop_last`, and `clear_keeping` (with or without a retained pending batch),
 including empty/mismatched `pop_last`, empty/stale/out-of-range `get`, monotonic `base_id`
 advancement (`BaseIdMonotonic`), no reuse of released batch IDs
@@ -77,14 +77,14 @@ checked (`UserCodeRunsAfterMoveOut`), as is `Multi` draining some siblings and
 putting the rest back. `LoadManyFuturePlantDrainInPlace.cfg` drains before
 moving out and must violate `UserPanicMarksCompleted`, `PendingHasEntries` and
 `UserCodeRunsAfterMoveOut`; run it from `spec/` with
-`npx --yes tla@0.0.15 -continue -config LoadManyFuturePlantDrainInPlace.cfg LoadManyFuture.tla`.
+`npx --yes tla@0.0.37 -continue -config LoadManyFuturePlantDrainInPlace.cfg LoadManyFuture.tla`.
 Regression tests for the historical batch,
 waiter, chunked-dispatch, and load-many violations are in
 `tests/suite/implicit_states.rs`.
 
 `WaveDispatch.tla` covers the explicit wave-driver loop (`WavePhase`,
 `WaveEvent`, `WaveAction`, `wave_transition` in `src/lifecycle.rs`) shared by
-`DataLoader::dispatch` (`LoaderWaves` in `src/loader.rs`) and
+`DataLoader::dispatch` (`LoaderWaves` in `src/loader/dispatch.rs`) and
 `LoaderRegistry::dispatch_all` (`DispatchAllFuture` in `src/registry.rs` +
 `ActiveDispatches` / `WavePass` in `src/join.rs`), including re-entrant and
 chained wave spawning, inline-to-spilled promotion, empty (`Ready(0)`) waves
@@ -99,7 +99,7 @@ distinct states (depth 27) with `MaxWaves = 3`, `MaxEmptyStalls = 1`,
 `PendingQueue.tla` covers the explicit `LoaderState::pending` state machine
 (`PendingQueuePhase`, `PendingQueueEvent`, `PendingQueueEffect`,
 `pending_queue_transition` in `src/lifecycle.rs`, and `PendingQueue::{Empty,
-Open}` + `PendingTx` in `src/loader.rs`) across all three `KeyIndex` modes
+Open}` + `PendingTx` in `src/loader/state.rs`) across all three `KeyIndex` modes
 (`Cached`, `UncachedDedup`, `Uncached`), panics in user `iter.next()` /
 `K::clone()` / `K::hash()` / `K::eq()` recovered via `PoisonError::into_inner`,
 synchronous cached-error early returns, `clear` / `clear_all` evictions,
@@ -139,7 +139,7 @@ Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched by `npx`
 
 ```bash
 for spec in KeyCache BatchWaiters WakerDrop ChunkedDispatch BatchTable LoadManyFuture WaveDispatch PendingQueue RunDriver; do
-  npx --yes tla@0.0.15 -continue crates/artemis-dataloader/spec/$spec.tla \
+  npx --yes tla@0.0.37 -continue crates/artemis-dataloader/spec/$spec.tla \
     | grep -E "(is|was) violated" | sort | uniq -c
 done
 ```
@@ -164,7 +164,7 @@ see its trace. Specs whose `.cfg` has a `PROPERTIES` section (for example
 - anything new writes `LoaderState::index` (`KeyIndex`), `pending_keys`,
   `pending_batch`, `pending_may_have_dups`, `cache_mutation_epoch` or
   `has_pending`;
-- `extract_batch_values`, `remove_pending_cache_entries`, `DispatchGuard` or
+- `extract_batch_values`, `remove_cache_entries`, `DispatchGuard` or
   `BatchTable::clear_keeping` change.
 
 `BatchWaiters.tla`:
@@ -195,7 +195,7 @@ see its trace. Specs whose `.cfg` has a `PROPERTIES` section (for example
 `BatchTable.tla`:
 
 - `BatchTable` or any of `BatchTable::{new, get, push, pop_last, clear_keeping}`
-  in `src/loader.rs` change;
+  in `src/loader/state.rs` change;
 - a new caller mutates `LoaderState::batches` or `PendingBatch::id`.
 
 `LoadManyFuture.tla`:
@@ -209,7 +209,8 @@ see its trace. Specs whose `.cfg` has a `PROPERTIES` section (for example
 
 - `WavePhase`, `WaveEvent`, `WaveAction`, or `wave_transition` in
   `src/lifecycle.rs` change;
-- `LoaderWaves` or `DataLoader::dispatch` in `src/loader.rs`,
+- `LoaderWaves` (`src/loader/dispatch.rs`) or `DataLoader::dispatch`
+  (`src/loader/mod.rs`),
   `WavePass` or `ActiveDispatches` in `src/join.rs`, or `DispatchAllFuture`
   in `src/registry.rs` change.
 
@@ -219,7 +220,7 @@ see its trace. Specs whose `.cfg` has a `PROPERTIES` section (for example
   `pending_queue_transition` in `src/lifecycle.rs` change;
 - `PendingQueue`, `PendingTx`, `BatchTable::pop_last`, `enqueue_locked`,
   `load_many*`, `load_many_ordered*`, `clear`, `clear_all`, `prime_overwrite`,
-  `dispatch_once`, or `LoaderInner::drop` in `src/loader.rs` change.
+  `dispatch_once`, or `LoaderInner::drop` in `src/loader/` change.
 
 `RunDriver.tla`:
 
@@ -227,7 +228,7 @@ see its trace. Specs whose `.cfg` has a `PROPERTIES` section (for example
   `run_driver_transition` in `src/lifecycle.rs` change;
 - `RunStorage`, `WaveSource`, `run_with_dispatch`, `poll_run_with_dispatch`,
   or `ActiveDispatches::poll_pass` in `src/join.rs` change;
-- `WaveSource` implementations on `DataLoader` (`src/loader.rs`) or
+- `WaveSource` implementations on `DataLoader` (`src/loader/mod.rs`) or
   `LoaderRegistry` (`src/registry.rs`) change.
 
 ## What they do not cover

@@ -371,9 +371,16 @@ impl Generator {
     /// }
     /// ```
     pub fn generate(&self) -> Result<Generated, CodegenError> {
-        let in_build_script = std::env::var_os("OUT_DIR").is_some();
+        let out_dir = std::env::var_os("OUT_DIR").map(PathBuf::from);
+        self.generate_with_out_dir(out_dir.as_deref())
+    }
+
+    pub(crate) fn generate_with_out_dir(
+        &self,
+        out_dir: Option<&Path>,
+    ) -> Result<Generated, CodegenError> {
         let (tracked, rendered) = self.run();
-        if in_build_script {
+        if out_dir.is_some() {
             for path in &tracked.paths {
                 println!("cargo:rerun-if-changed={}", path.display());
             }
@@ -383,14 +390,14 @@ impl Generator {
         let path = match target {
             ResolvedTarget::WriteTo(path) => path.to_path_buf(),
             ResolvedTarget::OutDir(file_name) => {
-                let Some(dir) = std::env::var_os("OUT_DIR") else {
+                let Some(dir) = out_dir else {
                     return Err(CodegenError::new(vec![
                         Diagnostic::config("OUT_DIR is not set").help(
                             "call `generate` from a build script, or write to a path with `Generator::write_to`",
                         ),
                     ]));
                 };
-                PathBuf::from(dir).join(file_name)
+                dir.join(file_name)
             }
         };
         let written = write_if_changed(&path, &code).map_err(|e| write_error(&path, e))?;
@@ -591,119 +598,77 @@ fn relative(base: &Path, target: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    /// Table-driven conformance test pinning `OutputTarget::transition` to
-    /// `spec/Options.tla` (`SetOutFile`, `SetWriteTo`) for every `(state, event)`
-    /// pair and every sequence up to length `MaxSteps = 3`.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static N: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "artemis-codegen-gen-{tag}-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
-    fn output_target_transition_agrees_with_the_model() {
-        fn walk(
-            all_events: &[OutputTargetEvent],
-            depth: usize,
-            state: &OutputTarget,
-            seen_out: bool,
-            seen_write: bool,
-            last_out: Option<&str>,
-            last_write: Option<&Path>,
-        ) {
-            // `OutputTargetMatchesHistory` + `OutputTargetLaterReplacesEarlier`
-            match (seen_out, seen_write) {
-                (false, false) => assert_eq!(*state, OutputTarget::Default),
-                (true, false) => {
-                    assert_eq!(*state, OutputTarget::OutFile(last_out.unwrap().to_owned()));
-                }
-                (false, true) => {
-                    assert_eq!(
-                        *state,
-                        OutputTarget::WriteTo(last_write.unwrap().to_path_buf())
-                    );
-                }
-                (true, true) => assert_eq!(*state, OutputTarget::Both),
-            }
-            if depth == 3 {
-                return;
-            }
-            for ev in all_events {
-                let next = state.clone().transition(ev.clone());
-                // `OutputTargetBothIsAbsorbing`
-                if *state == OutputTarget::Both {
-                    assert_eq!(next, OutputTarget::Both);
-                }
-                match ev {
-                    OutputTargetEvent::SetOutFile(f) => {
-                        walk(
-                            all_events,
-                            depth + 1,
-                            &next,
-                            true,
-                            seen_write,
-                            Some(f),
-                            last_write,
-                        );
-                    }
-                    OutputTargetEvent::SetWriteTo(p) => {
-                        walk(
-                            all_events,
-                            depth + 1,
-                            &next,
-                            seen_out,
-                            true,
-                            last_out,
-                            Some(p),
-                        );
-                    }
-                }
-            }
-        }
-
-        let states = [
-            OutputTarget::Default,
-            OutputTarget::OutFile("f1".into()),
-            OutputTarget::WriteTo(PathBuf::from("p1")),
-            OutputTarget::Both,
-        ];
-        let events = [
-            OutputTargetEvent::SetOutFile("f2".into()),
-            OutputTargetEvent::SetWriteTo(PathBuf::from("p2")),
-        ];
-
-        // Every (state, event) pair matches the TLA+ transition table.
-        for state in &states {
-            for event in &events {
-                let next = state.clone().transition(event.clone());
-                let expected = match (state, event) {
-                    (
-                        OutputTarget::Default | OutputTarget::OutFile(_),
-                        OutputTargetEvent::SetOutFile(f),
-                    ) => OutputTarget::OutFile(f.clone()),
-                    (
-                        OutputTarget::Default | OutputTarget::WriteTo(_),
-                        OutputTargetEvent::SetWriteTo(p),
-                    ) => OutputTarget::WriteTo(p.clone()),
-                    (OutputTarget::OutFile(_), OutputTargetEvent::SetWriteTo(_))
-                    | (OutputTarget::WriteTo(_), OutputTargetEvent::SetOutFile(_))
-                    | (OutputTarget::Both, _) => OutputTarget::Both,
-                };
-                assert_eq!(next, expected, "state={state:?}, event={event:?}");
-            }
-        }
-
-        // Exhaustive exploration of all sequences up to 3 builder calls
-        // (matching `MaxSteps = 3`, `OutFiles = {"f1", "f2"}`, `WritePaths = {"p1", "p2"}`).
-        let all_events = [
-            OutputTargetEvent::SetOutFile("f1".into()),
-            OutputTargetEvent::SetOutFile("f2".into()),
-            OutputTargetEvent::SetWriteTo(PathBuf::from("p1")),
-            OutputTargetEvent::SetWriteTo(PathBuf::from("p2")),
-        ];
-
-        walk(
-            &all_events,
-            0,
-            &OutputTarget::Default,
-            false,
-            false,
-            None,
-            None,
+    fn generate_without_out_dir_reports_config_error() {
+        let err = Generator::new()
+            .schema_str("a.graphql", "type Query { a: Int }")
+            .generate_with_out_dir(None)
+            .unwrap_err();
+        assert_eq!(err.diagnostics[0].location, Location::Config);
+        assert!(
+            err.diagnostics[0]
+                .help
+                .as_deref()
+                .unwrap()
+                .contains("write_to")
         );
+    }
+
+    #[test]
+    fn out_file_writes_inside_out_dir_and_tracks_schema() {
+        let dir = TempDir::new("out-file");
+        let sdl = dir.0.join("schema.graphql");
+        std::fs::write(&sdl, "type Query { a: Int }\n").unwrap();
+
+        let generator = Generator::new().schema(&sdl).out_file("inventory.rs");
+        let first = generator.generate_with_out_dir(Some(&dir.0)).unwrap();
+        assert!(first.written);
+        assert_eq!(first.path, dir.0.join("inventory.rs"));
+        assert!(first.code.contains("pub mod schema {"));
+        assert_eq!(std::fs::read_to_string(&first.path).unwrap(), first.code);
+        assert_eq!(first.tracked, [sdl]);
+
+        let second = generator.generate_with_out_dir(Some(&dir.0)).unwrap();
+        assert!(!second.written);
+        assert_eq!(second.path, first.path);
+    }
+
+    #[test]
+    fn repeated_out_file_replaces_earlier_target() {
+        let dir = TempDir::new("repeated-out-file");
+        let generated = Generator::new()
+            .schema_str("s.graphql", "type Query { a: Int }")
+            .out_file("first.rs")
+            .out_file("second.rs")
+            .generate_with_out_dir(Some(&dir.0))
+            .unwrap();
+        assert!(generated.written);
+        assert_eq!(generated.path, dir.0.join("second.rs"));
+        assert!(generated.code.contains("pub mod schema {"));
+        assert!(!dir.0.join("first.rs").exists());
+        assert!(dir.0.join("second.rs").is_file());
     }
 }

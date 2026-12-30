@@ -4,17 +4,17 @@
 \* `ArgDefault` (`default` vs `default_sdl`), `InputObject` `FieldDefault`
 \* (`default` / `default = <expr>` / `default_sdl` + `skip`), and `Directives`
 \* deprecation tracking:
-\*   - `src/code_first/object.rs` (`ContainerMode`, `ModeFlag`,
-\*     `decide_container`, `decide_method`, `prepare_method`, `ParamMetaTable`)
+\*   - `src/code_first/object/` (`ContainerMode`, `ModeFlag`,
+\*     `validate_container`, `classify_method`, `prepare_method`, `ParamMetaTable`)
 \*   - `src/derive/input_object.rs` (`FieldDefault`, `FieldDefaultEvent`)
 \*   - `src/derive/{union,interface}.rs` (`Union`, `Interface`)
-\*   - `src/func.rs` (`Receiver`, `ReceiverMode`, `decide_receiver`)
+\*   - `src/func/` (`Receiver`, `ReceiverMode`, `decide_receiver`)
 \*   - `src/meta.rs` (`ArgDefault`, `DirectiveMask`, `Directives::add_rust_deprecated`)
 \*
 \* `FieldDefault` is pinned row by row by
 \* `derive::tests::input_object_field_default_table_agrees_with_model`;
-\* `ContainerMode` + `decide_container` are pinned by
-\* `code_first::object::tests::container_mode_table_agrees_with_model`;
+\* `ContainerMode` conflicts are pinned by
+\* `code_first::object::tests::conflicting_object_modes_are_order_independent`;
 \* regression tests live in `code_first::object::tests` and `meta::tests`.
 EXTENDS Integers, FiniteSets
 
@@ -27,11 +27,11 @@ FieldDefaultVals == {"none", "trait", "expr", "sdl"}
 
 VARIABLES
     table,
-    \* Table 1: container (`ContainerMode::apply` + `decide_container` + dup keys + directives)
+    \* Table 1: container (`ContainerMode::apply` + `validate_container` + dup keys + directives)
     cFlag1, cFlag2, cMode, cModeSwapped, cDesc, cImplements, cHasEntity, cDupKey,
     cBadDir, cSubDisallowedDir,
     cErr, cDescEmitted, cEntityRegistered, cImplsEmitted, cBadDirAccepted,
-    \* Table 2: method classification & stripping (`decide_method` + `prepare_method`)
+    \* Table 2: method classification & stripping (`classify_method` + `prepare_method`)
     mObjMode, mEntityCount, mHasSkip, mHasSubAttr, mHasStream, mHasOtherOpts,
     mHasLocalErr, mEntityParseErr, mHasMethodHelper, mHasParamHelper,
     mErr, mKind, mSite, mHelpersStripped, mLocalErrReported, mStreamHonoured,
@@ -67,7 +67,7 @@ vars == <<
 >>
 
 \* ---------------------------------------------------------------------------
-\* Table 1: Container (`ContainerMode::apply` + `decide_container` + DirectiveMask)
+\* Table 1: Container (`ContainerMode::apply` + `validate_container` + DirectiveMask)
 \* ---------------------------------------------------------------------------
 ApplyModeFlag(st, fl) ==
     IF fl = "none" THEN st
@@ -94,7 +94,7 @@ ContainerOut ==
      badDirAccepted |-> FALSE]
 
 \* ---------------------------------------------------------------------------
-\* Table 2: Method classification (`decide_method` + unconditional stripping)
+\* Table 2: Method classification (`classify_method` + unconditional stripping)
 \* ---------------------------------------------------------------------------
 MethodOut ==
     LET isSubMode == mObjMode = "subscription"

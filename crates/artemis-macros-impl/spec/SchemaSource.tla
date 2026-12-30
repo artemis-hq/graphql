@@ -1,5 +1,5 @@
 ---------------------------- MODULE SchemaSource ----------------------------
-\* Where a macro gets its schema, and how long it believes it (src/sdl.rs):
+\* Where a macro gets its schema, and how long it believes it (src/sdl/):
 \* `decide_source` (`Decide` below), `crate_schema` (the
 \* per-process cache of the Cargo.toml config, now stamped like the SDL
 \* cache), `load_cached` (the per-process cache of parsed SDL, stamped

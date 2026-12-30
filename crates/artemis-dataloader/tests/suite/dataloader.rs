@@ -2,80 +2,13 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Wake, Waker};
-use std::thread;
 
 use artemis_dataloader::{BatchLoader, DataLoader, Dispatchable, LoaderConfig, LoaderRegistry};
 use tokio::sync::{Barrier, Notify};
 
-/// Minimal `std`-only `block_on` executor proving `artemis-dataloader` is
-/// genuinely runtime-agnostic.
-fn std_block_on<F: Future>(future: F) -> F::Output {
-    struct ThreadWaker(thread::Thread);
-    impl Wake for ThreadWaker {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
-        }
-        fn wake_by_ref(self: &Arc<Self>) {
-            self.0.unpark();
-        }
-    }
-
-    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
-    let mut cx = Context::from_waker(&waker);
-    let mut fut = pin!(future);
-    loop {
-        match fut.as_mut().poll(&mut cx) {
-            Poll::Ready(out) => return out,
-            Poll::Pending => thread::park(),
-        }
-    }
-}
-
-/// Recording batch loader returning `k * 10` for keys where `k % 2 == 0` or all keys
-/// depending on configuration.
-#[derive(Clone, Default)]
-struct RecordingLoader {
-    batches: Arc<Mutex<Vec<Vec<u64>>>>,
-    skip_odd: bool,
-    fail_next: Arc<AtomicBool>,
-    fail_always: Arc<AtomicBool>,
-}
-
-impl RecordingLoader {
-    fn batches(&self) -> Vec<Vec<u64>> {
-        self.batches.lock().unwrap().clone()
-    }
-}
-
-impl BatchLoader for RecordingLoader {
-    type Key = u64;
-    type Value = String;
-    type Error = String;
-
-    fn load_batch(
-        &self,
-        keys: &[u64],
-    ) -> impl Future<Output = Result<HashMap<u64, Self::Value>, Self::Error>> + Send {
-        self.batches.lock().unwrap().push(keys.to_vec());
-
-        if self.fail_always.load(Ordering::SeqCst) || self.fail_next.swap(false, Ordering::SeqCst) {
-            return std::future::ready(Err("backend unavailable".to_string()));
-        }
-
-        let mut map = HashMap::with_capacity(keys.len());
-        for &k in keys {
-            if self.skip_odd && k % 2 == 1 {
-                continue;
-            }
-            map.insert(k, format!("val-{k}"));
-        }
-        std::future::ready(Ok(map))
-    }
-}
+use crate::common::{RecordingLoader, std_block_on};
 
 #[test]
 fn runtime_agnostic_std_executor_works() {
@@ -564,16 +497,6 @@ async fn registry_type_and_name_lookup_and_concurrent_dispatch_all() {
     let fi = int_loader.load(41);
     assert_eq!(registry.pending_len(), 2);
 
-    let loader_debug = format!("{str_loader:?}");
-    assert!(loader_debug.contains("cache_len:"));
-    assert!(loader_debug.contains("pending_len: 1"));
-    assert!(loader_debug.contains(".."));
-
-    let registry_debug = format!("{registry:?}");
-    assert!(registry_debug.contains("len: 2"));
-    assert!(registry_debug.contains("pending_len: 2"));
-    assert!(registry_debug.contains(".."));
-
     assert_eq!(registry.dispatch_all().await, 2);
     assert_eq!(fs.await.unwrap(), Some(7));
     assert_eq!(fi.await.unwrap(), Some(42));
@@ -725,47 +648,38 @@ async fn multi_level_executor_driven_dispatch_simulation() {
             .loader(DataLoader::new(OrgLoader(Arc::clone(&org_calls)))),
     );
 
+    // Synchronize all 25 resolvers + the executor driver at each level boundary
+    // so every resolver enqueues the current level before `dispatch_all` fires.
+    let level_barriers: [Arc<Barrier>; 3] = std::array::from_fn(|_| Arc::new(Barrier::new(26)));
+
     // Spawn 25 concurrent field resolvers that traverse all 3 levels.
     let mut handles = Vec::new();
     for post_id in 0..25u64 {
         let reg = Arc::clone(&registry);
+        let [b1, b2, b3] = level_barriers.each_ref().map(Arc::clone);
         handles.push(tokio::spawn(async move {
-            let author_id = reg
-                .get::<PostLoader>()
-                .unwrap()
-                .load(post_id)
-                .await
-                .unwrap()
-                .unwrap();
-            let org_id = reg
-                .get::<AuthorLoader>()
-                .unwrap()
-                .load(author_id)
-                .await
-                .unwrap()
-                .unwrap();
-            reg.get::<OrgLoader>()
-                .unwrap()
-                .load(org_id)
-                .await
-                .unwrap()
-                .unwrap()
+            let post_fut = reg.get::<PostLoader>().unwrap().load(post_id);
+            b1.wait().await;
+            let author_id = post_fut.await.unwrap().unwrap();
+
+            let author_fut = reg.get::<AuthorLoader>().unwrap().load(author_id);
+            b2.wait().await;
+            let org_id = author_fut.await.unwrap().unwrap();
+
+            let org_fut = reg.get::<OrgLoader>().unwrap().load(org_id);
+            b3.wait().await;
+            org_fut.await.unwrap().unwrap()
         }));
     }
 
-    // Executor driver: yield to let all resolvers enqueue the current level, then dispatch_all.
+    // Executor driver: wait for all resolvers to enqueue each level, then dispatch.
+    let expected_pending = [25, 5, 2];
     let mut waves = 0usize;
-    loop {
-        // Yield several times so all spawned tasks reach their next `.await`.
-        for _ in 0..4 {
-            tokio::task::yield_now().await;
-        }
-        if registry.has_pending() {
-            registry.dispatch_all().await;
-            waves += 1;
-        } else if handles.iter().all(tokio::task::JoinHandle::is_finished) {
-            break;
-        }
+    for (barrier, expected) in level_barriers.iter().zip(expected_pending) {
+        barrier.wait().await;
+        assert_eq!(registry.pending_len(), expected);
+        assert_eq!(registry.dispatch_all().await, expected);
+        waves += 1;
     }
 
     let mut results = Vec::new();

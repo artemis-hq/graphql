@@ -38,6 +38,8 @@ mod item;
 mod meta;
 pub mod names;
 pub mod sdl;
+#[cfg(test)]
+mod test_util;
 mod types;
 
 use proc_macro2::TokenStream;

@@ -8,6 +8,7 @@ use artemis_parser as ast;
 use crate::coerce::{ast_contains_variable, coerce_scalar_literal};
 use crate::map::OrderedMap;
 use crate::types::{FieldDef, InputValueDef, Schema, TypeDef, TypeRef, is_builtin_scalar};
+use crate::validation::ValidationErrors;
 use crate::validation::rules_variables::{VarUsage, collect_value_var_usages};
 
 /// Check field arguments against schema definitions and collect any embedded
@@ -21,7 +22,7 @@ pub(crate) fn check_field_arguments_and_vars<'a>(
     args: &'a [ast::Argument],
     field_span: ast::Span,
     var_usages: &mut Vec<VarUsage<'a>>,
-    errors: &mut Vec<(String, ast::Span)>,
+    errors: &mut ValidationErrors,
 ) {
     if !args.is_empty() {
         check_unique_argument_names(args, errors);
@@ -59,7 +60,7 @@ pub(crate) fn check_directives_and_vars<'a>(
     directives: &'a [ast::Directive],
     location: ast::DirectiveLocationKind,
     var_usages: &mut Vec<VarUsage<'a>>,
-    errors: &mut Vec<(String, ast::Span)>,
+    errors: &mut ValidationErrors,
 ) {
     if directives.is_empty() {
         return;
@@ -78,7 +79,7 @@ pub(crate) fn check_directives_and_vars<'a>(
         }
 
         let Some(def) = schema.directive(name) else {
-            errors.push((format!("Unknown directive \"@{name}\"."), dir.span));
+            errors.push(format!("Unknown directive \"@{name}\"."), dir.span);
             for arg in &dir.arguments {
                 if matches!(
                     arg.value.kind,
@@ -93,10 +94,10 @@ pub(crate) fn check_directives_and_vars<'a>(
         };
 
         if !def.locations.contains(&location) {
-            errors.push((
+            errors.push(
                 format!("Directive \"@{name}\" may not be used on {location}."),
                 dir.span,
-            ));
+            );
         }
 
         if !def.is_repeatable {
@@ -118,10 +119,10 @@ pub(crate) fn check_directives_and_vars<'a>(
                 false
             };
             if duplicate {
-                errors.push((
+                errors.push(
                     format!("The directive \"@{name}\" can only be used once at this location."),
                     dir.span,
-                ));
+                );
             }
         }
 
@@ -140,7 +141,7 @@ pub(crate) fn check_directives_and_vars<'a>(
 }
 
 /// 5.4.2 `UniqueArgumentNames`
-fn check_unique_argument_names(args: &[ast::Argument], errors: &mut Vec<(String, ast::Span)>) {
+fn check_unique_argument_names(args: &[ast::Argument], errors: &mut ValidationErrors) {
     if args.len() <= 1 {
         return;
     }
@@ -149,10 +150,10 @@ fn check_unique_argument_names(args: &[ast::Argument], errors: &mut Vec<(String,
         for (i, arg) in args.iter().enumerate() {
             let aname = arg.name.as_str();
             if seen[..i].contains(&aname) {
-                errors.push((
+                errors.push(
                     format!("There can be only one argument named \"{aname}\"."),
                     arg.name.span,
-                ));
+                );
             }
             seen[i] = aname;
         }
@@ -162,10 +163,10 @@ fn check_unique_argument_names(args: &[ast::Argument], errors: &mut Vec<(String,
     for arg in args {
         let aname = arg.name.as_str();
         if !seen.insert(aname) {
-            errors.push((
+            errors.push(
                 format!("There can be only one argument named \"{aname}\"."),
                 arg.name.span,
-            ));
+            );
         }
     }
 }
@@ -201,7 +202,7 @@ fn check_arguments_against_defs_and_vars<'a>(
     args: &'a [ast::Argument],
     owner_span: ast::Span,
     var_usages: &mut Vec<VarUsage<'a>>,
-    errors: &mut Vec<(String, ast::Span)>,
+    errors: &mut ValidationErrors,
 ) {
     for arg in args {
         let aname = arg.name.as_str();
@@ -209,10 +210,10 @@ fn check_arguments_against_defs_and_vars<'a>(
         if let Some(d) = def {
             check_value_of_correct_type(schema, &arg.value, &d.ty, errors);
         } else {
-            errors.push((
+            errors.push(
                 format!("Unknown argument \"{aname}\" on {}.", owner.lower_label()),
                 arg.span,
-            ));
+            );
         }
 
         if matches!(
@@ -237,24 +238,21 @@ fn check_arguments_against_defs_and_vars<'a>(
         if def.ty.is_non_null() && def.default_value.is_none() && def.default_value_ast.is_none() {
             let provided = args.iter().any(|a| a.name.as_str() == aname);
             if !provided {
-                errors.push((
+                errors.push(
                     format!(
                         "{} argument \"{aname}\" of type \"{}\" is required, but it was not provided.",
                         owner.upper_label(),
                         def.ty
                     ),
                     owner_span,
-                ));
+                );
             }
         }
     }
 }
 
 /// 5.6.3 `UniqueInputFieldNames`
-pub(crate) fn check_unique_input_field_names(
-    value: &ast::Value,
-    errors: &mut Vec<(String, ast::Span)>,
-) {
+pub(crate) fn check_unique_input_field_names(value: &ast::Value, errors: &mut ValidationErrors) {
     match &value.kind {
         ast::ValueKind::List(items) => {
             for item in items {
@@ -273,10 +271,10 @@ pub(crate) fn check_unique_input_field_names(
                 for (i, f) in fields.iter().enumerate() {
                     let fname = f.name.as_str();
                     if seen[..i].contains(&fname) {
-                        errors.push((
+                        errors.push(
                             format!("There can be only one input field named \"{fname}\"."),
                             f.name.span,
-                        ));
+                        );
                     }
                     seen[i] = fname;
                     check_unique_input_field_names(&f.value, errors);
@@ -287,10 +285,10 @@ pub(crate) fn check_unique_input_field_names(
             for f in fields {
                 let fname = f.name.as_str();
                 if !seen.insert(fname) {
-                    errors.push((
+                    errors.push(
                         format!("There can be only one input field named \"{fname}\"."),
                         f.name.span,
-                    ));
+                    );
                 }
                 check_unique_input_field_names(&f.value, errors);
             }
@@ -305,7 +303,7 @@ pub(crate) fn check_value_of_correct_type(
     schema: &Schema,
     value: &ast::Value,
     expected_ty: &TypeRef,
-    errors: &mut Vec<(String, ast::Span)>,
+    errors: &mut ValidationErrors,
 ) {
     // Variable type checking is handled by VariablesInAllowedPosition (5.8.5).
     if matches!(value.kind, ast::ValueKind::Variable(_)) {
@@ -315,10 +313,10 @@ pub(crate) fn check_value_of_correct_type(
     match expected_ty {
         TypeRef::NonNull(inner) => {
             if matches!(value.kind, ast::ValueKind::Null) {
-                errors.push((
+                errors.push(
                     format!("Expected value of type \"{expected_ty}\", found null."),
                     value.span,
-                ));
+                );
                 return;
             }
             check_value_of_correct_type(schema, value, inner, errors);
@@ -356,36 +354,36 @@ pub(crate) fn check_value_of_correct_type(
                         return;
                     }
                     if let Err(err) = coerce_scalar_literal(scalar, value) {
-                        errors.push((err.message, value.span));
+                        errors.push_field_error(err, value.span);
                     }
                 }
                 TypeDef::Enum(enum_ty) => match &value.kind {
                     ast::ValueKind::Enum(ev) => {
                         let ev_str = ev.as_str();
                         if !enum_ty.values.contains_key(ev_str) {
-                            errors.push((
+                            errors.push(
                                 format!(
                                     "Value \"{ev_str}\" does not exist in \"{}\" enum.",
                                     enum_ty.name
                                 ),
                                 value.span,
-                            ));
+                            );
                         }
                     }
-                    _ => errors.push((
+                    _ => errors.push(
                         format!("Enum \"{}\" cannot represent non-enum value.", enum_ty.name),
                         value.span,
-                    )),
+                    ),
                 },
                 TypeDef::InputObject(input_obj) => {
                     let ast::ValueKind::Object(fields) = &value.kind else {
-                        errors.push((
+                        errors.push(
                             format!(
                                 "Expected value of type \"{}\", found non-object value.",
                                 input_obj.name
                             ),
                             value.span,
-                        ));
+                        );
                         return;
                     };
 
@@ -394,13 +392,13 @@ pub(crate) fn check_value_of_correct_type(
                         if let Some(fdef) = input_obj.fields.get(fname) {
                             check_value_of_correct_type(schema, &f.value, &fdef.ty, errors);
                         } else {
-                            errors.push((
+                            errors.push(
                                 format!(
                                     "Field \"{fname}\" is not defined by type \"{}\".",
                                     input_obj.name
                                 ),
                                 f.span,
-                            ));
+                            );
                         }
                     }
 
@@ -410,36 +408,36 @@ pub(crate) fn check_value_of_correct_type(
                             && fdef.default_value_ast.is_none()
                             && !fields.iter().any(|f| f.name.as_str() == fname)
                         {
-                            errors.push((
+                            errors.push(
                                 format!(
                                     "Field \"{}.{fname}\" of required type \"{}\" was not provided.",
                                     input_obj.name, fdef.ty
                                 ),
                                 value.span,
-                            ));
+                            );
                         }
                     }
 
                     if input_obj.is_one_of {
                         if fields.len() != 1 {
-                            errors.push((
+                            errors.push(
                                 format!(
                                     "OneOf Input Object \"{}\" must specify exactly one key.",
                                     input_obj.name
                                 ),
                                 value.span,
-                            ));
+                            );
                         } else if let Some(only) = fields.first()
                             && matches!(only.value.kind, ast::ValueKind::Null)
                         {
-                            errors.push((
+                            errors.push(
                                 format!(
                                     "Field \"{}.{}\" must be non-null.",
                                     input_obj.name,
                                     only.name.as_str()
                                 ),
                                 only.value.span,
-                            ));
+                            );
                         }
                     }
                 }

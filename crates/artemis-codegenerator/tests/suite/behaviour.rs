@@ -24,11 +24,7 @@ use behaviour::{
 };
 
 fn run(server: &Server, request: Request) -> String {
-    tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap()
-        .block_on(server.execute(request))
-        .to_json_string()
+    crate::block_on(server.execute(request)).to_json_string()
 }
 
 fn query(server: &Server, query: &str) -> String {
@@ -358,15 +354,11 @@ fn parents_are_typed_and_property_fields_need_no_resolver() {
     );
     // The subscription root's methods return event streams and are
     // registered as subscribe resolvers: one response per event.
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    let mut events = rt
-        .block_on(server.subscribe(Request::new(
-            r#"subscription { person(id: "p1") { name } }"#,
-        )))
-        .unwrap();
-    let mut next = || rt.block_on(events.next()).map(|r| r.to_json_string());
+    let mut events = crate::block_on(server.subscribe(Request::new(
+        r#"subscription { person(id: "p1") { name } }"#,
+    )))
+    .unwrap();
+    let mut next = || crate::block_on(events.next()).map(|r| r.to_json_string());
     assert_eq!(next().unwrap(), r#"{"data":{"person":{"name":"Ada"}}}"#);
     assert_eq!(next().unwrap(), r#"{"data":{"person":{"name":"Ada L."}}}"#);
     assert_eq!(next(), None);
@@ -383,10 +375,7 @@ fn parents_are_typed_and_property_fields_need_no_resolver() {
 
 /// Every response of `subscription`, as JSON.
 fn subscribe_all(server: &Server, subscription: &str) -> Vec<String> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    rt.block_on(async {
+    crate::block_on(async {
         let mut stream = server.subscribe(Request::new(subscription)).await.unwrap();
         let mut out = Vec::new();
         while let Some(r) = stream.next().await {
@@ -447,20 +436,17 @@ fn async_lists_stream_their_items() {
         }))
         .build()
         .unwrap();
-    let payloads: Vec<String> = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let mut stream = server
-                .execute_incremental(Request::new("{ numbers(to: 3) @stream(initialCount: 1) }"))
-                .await
-                .unwrap();
-            let mut out = Vec::new();
-            while let Some(payload) = stream.next().await {
-                out.push(payload.to_json_string());
-            }
-            out
-        });
+    let payloads: Vec<String> = crate::block_on(async {
+        let mut stream = server
+            .execute_incremental(Request::new("{ numbers(to: 3) @stream(initialCount: 1) }"))
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        while let Some(payload) = stream.next().await {
+            out.push(payload.to_json_string());
+        }
+        out
+    });
     assert_eq!(
         payloads,
         [

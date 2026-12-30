@@ -3,7 +3,6 @@
 \* resolution (crates/artemis-codegenerator/src/model.rs `FederationMode`,
 \* `RootState`, `RootEvent`, `RootEffect`, `ExtRoot`, `ExplicitRoot`,
 \* `RootSlot`, `detect_federation`, `Model::build`). Pinned by
-\* `model::tests::root_state_transition_table_agrees_with_model`,
 \* `model::tests::model_build_agrees_with_the_model_across_all_orders`,
 \* `model::tests::model_build_duplicate_roots_keep_first_wins_and_diagnose`,
 \* and `tests/suite/implicit_states.rs`.

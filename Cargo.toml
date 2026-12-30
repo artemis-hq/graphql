@@ -62,6 +62,8 @@ artemis-test = { path = "crates/artemis-test" }
 # extractors we do not use; enable only what each crate needs.
 axum = { version = "0.8", default-features = false }
 bytes = "1"
+# Oneshot and unbounded channels (used by conformance/graphql-tla).
+futures-channel = "0.3"
 # The `Stream` trait (artemis-core's subscription streams). No default
 # features: the trait needs neither `std` nor `alloc` extras.
 futures-core = { version = "0.3", default-features = false }

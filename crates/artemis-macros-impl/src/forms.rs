@@ -200,11 +200,12 @@ pub(crate) enum EntityFnKind {
     Batch,
 }
 
-/// How a declarative `#[entity]` on a `#[resolvers]` impl block or unit struct resolves.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum EntityItemKind {
+/// How a declarative `#[entity]` on a `#[resolvers]` impl block or unit struct
+/// resolves, carrying its validated typed payloads so callers never unwrap.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum EntityItemKind<L, N, K> {
     /// `#[entity(T, key = "sku", loader = L)]` or `key = ["a", "b"]`.
-    Loader,
+    Loader { loader: L, name: Option<N>, keys: K },
     /// `#[entity(T, from_representation)]`.
     FromRepresentation,
 }
@@ -283,29 +284,30 @@ impl EntityFnError {
     }
 }
 
-/// Boolean flags passed to the `#[entity]` decision tables.
-#[allow(clippy::struct_excessive_bools)]
-#[derive(Clone, Copy, Default, Debug)]
-pub(crate) struct EntityFlags {
-    pub(crate) loader: bool,
-    pub(crate) loader_name: bool,
-    pub(crate) key: bool,
-    pub(crate) default_type: bool,
+/// Named options passed to the `#[entity]` decision tables.
+/// Carrying typed `Option`s lets `decide_entity_item` return the validated
+/// payloads directly without downstream `.expect()` calls.
+#[derive(Debug)]
+pub(crate) struct EntityOpts<L, N, K> {
+    pub(crate) loader: Option<L>,
+    pub(crate) loader_name: Option<N>,
+    pub(crate) key: Option<K>,
 }
 
 /// Decision table for `#[entity(...)]` on a function (method or free fn).
 /// `pos` has at most two items (`Args::check` rejects more first).
-pub(crate) fn decide_entity_fn(
+pub(crate) fn decide_entity_fn<L, N, K>(
     pos: &[EntitySym],
-    flags: EntityFlags,
+    opts: &EntityOpts<L, N, K>,
+    has_default_type: bool,
 ) -> Result<(EntityType, EntityFnKind), EntityFnError> {
     if pos.contains(&EntitySym::FromRepresentation) {
         return Err(EntityFnError::FromRepresentationOnFn);
     }
-    if flags.loader || flags.loader_name {
+    if opts.loader.is_some() || opts.loader_name.is_some() {
         return Err(EntityFnError::LoaderOnFn);
     }
-    if flags.key {
+    if opts.key.is_some() {
         return Err(EntityFnError::KeyOnFn);
     }
     let (ty, batch) = match pos {
@@ -317,7 +319,7 @@ pub(crate) fn decide_entity_fn(
     };
     let ty = match ty {
         Some(t) => t,
-        None if flags.default_type => EntityType::Default,
+        None if has_default_type => EntityType::Default,
         None => return Err(EntityFnError::NoType),
     };
     let kind = if batch {
@@ -397,10 +399,11 @@ impl EntityItemError {
 
 /// Decision table for declarative `#[entity(...)]` on a `#[resolvers]` impl
 /// block or unit struct. `pos` has at most two items (`Args::check` rejects more).
-pub(crate) fn decide_entity_item(
+pub(crate) fn decide_entity_item<L, N, K>(
     pos: &[EntitySym],
-    flags: EntityFlags,
-) -> Result<(EntityType, EntityItemKind), EntityItemError> {
+    opts: EntityOpts<L, N, K>,
+    has_default_type: bool,
+) -> Result<(EntityType, EntityItemKind<L, N, K>), EntityItemError> {
     if pos.contains(&EntitySym::Batch) {
         return Err(EntityItemError::BatchOnItem);
     }
@@ -413,17 +416,17 @@ pub(crate) fn decide_entity_item(
     };
     let ty = match ty {
         Some(t) => t,
-        None if flags.default_type => EntityType::Default,
+        None if has_default_type => EntityType::Default,
         None => return Err(EntityItemError::NoType),
     };
-    let kind = match (from_rep, flags.loader, flags.loader_name, flags.key) {
-        (true, false, false, false) => EntityItemKind::FromRepresentation,
+    let kind = match (from_rep, opts.loader, opts.loader_name, opts.key) {
+        (true, None, None, None) => EntityItemKind::FromRepresentation,
         (true, _, _, _) => return Err(EntityItemError::FromRepresentationConflict),
-        (false, true, _, true) => EntityItemKind::Loader,
-        (false, true, _, false) => return Err(EntityItemError::LoaderWithoutKey),
-        (false, false, _, true) => return Err(EntityItemError::KeyWithoutLoader),
-        (false, false, true, false) => return Err(EntityItemError::LoaderNameWithoutLoader),
-        (false, false, false, false) => return Err(EntityItemError::MissingMode),
+        (false, Some(loader), name, Some(keys)) => EntityItemKind::Loader { loader, name, keys },
+        (false, Some(_), _, None) => return Err(EntityItemError::LoaderWithoutKey),
+        (false, None, _, Some(_)) => return Err(EntityItemError::KeyWithoutLoader),
+        (false, None, Some(_), None) => return Err(EntityItemError::LoaderNameWithoutLoader),
+        (false, None, None, None) => return Err(EntityItemError::MissingMode),
     };
     Ok((ty, kind))
 }
@@ -458,11 +461,11 @@ impl EntityKeyError {
 
 /// Decision table for `#[entity_key(...)]` on a function. `pos` has at most one
 /// item (`Args::check` rejects more).
-pub(crate) fn decide_entity_key(
+pub(crate) fn decide_entity_key<L>(
     pos: &[EntitySym],
-    loader: bool,
-    default_type: bool,
-) -> Result<EntityType, EntityKeyError> {
+    loader: Option<L>,
+    has_default_type: bool,
+) -> Result<(EntityType, L), EntityKeyError> {
     let ty = match pos {
         [] => None,
         [EntitySym::Ident] => Some(EntityType::Positional),
@@ -470,13 +473,13 @@ pub(crate) fn decide_entity_key(
     };
     let ty = match ty {
         Some(t) => t,
-        None if default_type => EntityType::Default,
+        None if has_default_type => EntityType::Default,
         None => return Err(EntityKeyError::NoType),
     };
-    if !loader {
+    let Some(loader) = loader else {
         return Err(EntityKeyError::MissingLoader);
-    }
-    Ok(ty)
+    };
+    Ok((ty, loader))
 }
 
 #[cfg(test)]
@@ -487,33 +490,36 @@ mod tests {
     /// its own error.
     #[test]
     fn entity_fn_rejects_item_options() {
-        const NONE: EntityFlags = EntityFlags {
-            loader: false,
-            loader_name: false,
-            key: false,
-            default_type: false,
-        };
-        for (flags, expected) in [
+        for (opts, expected) in [
             (
-                EntityFlags {
-                    loader: true,
-                    ..NONE
+                EntityOpts {
+                    loader: Some(()),
+                    loader_name: None,
+                    key: None,
                 },
                 EntityFnError::LoaderOnFn,
             ),
             (
-                EntityFlags {
-                    loader_name: true,
-                    ..NONE
+                EntityOpts {
+                    loader: None,
+                    loader_name: Some(()),
+                    key: None,
                 },
                 EntityFnError::LoaderOnFn,
             ),
-            (EntityFlags { key: true, ..NONE }, EntityFnError::KeyOnFn),
+            (
+                EntityOpts {
+                    loader: None,
+                    loader_name: None,
+                    key: Some(()),
+                },
+                EntityFnError::KeyOnFn,
+            ),
         ] {
             assert_eq!(
-                decide_entity_fn(&[EntitySym::Ident], flags),
+                decide_entity_fn(&[EntitySym::Ident], &opts, false),
                 Err(expected),
-                "{flags:?}"
+                "{opts:?}"
             );
         }
     }

@@ -32,9 +32,9 @@ TLA+ specifications for the state machines in `artemis-federation`.
   a prefix of items; and the caller may drop a pending `ResolveFuture`
   mid-`.await`. Routing builds `Batches::Empty | One | Many` with
   `BatchIndices::Contiguous | Sparse` and buffers routing errors in
-  `routing_errors` (`deferredErrs`). Each batch steps through one explicit
-  dispatch table `entity::dispatch_step(DispatchState, DispatchEvent)`
-  (`DispatchTable`: `Init -> SyncPerItem -> Ready | TryBatchSync -> Ready |
+  `routing_errors` (`deferredErrs`). Each batch follows one dispatch
+  table (`DispatchTable`, the control flow of `dispatch_batch` and
+  `run_sync_per_item`: `Init -> SyncPerItem -> Ready | TryBatchSync -> Ready |
   Pending -> Ready`), so `is_sync_per_item` resolvers always attempt
   `resolve_entity_sync` first (including in mixed sync+async requests) and
   fall back safely on `Err(rep)` at any item position. Neither `group_batches`,
@@ -81,8 +81,7 @@ TLA+ specifications for the state machines in `artemis-federation`.
   Acquire)` on poison) and read lock-free with `Ordering::Acquire`. Every hook routes
   through three pure tables in `lifecycle.rs`: `decide_field_start`
   (`DecideFieldStart`), `classify_field_end` (`ClassifyFieldEnd`), and
-  `transition` (`Step`), pinned row-by-row by
-  `tracing::lifecycle::tests::decision_and_transition_tables_match_spec`.
+  `transition` (`Step`).
   `on_field_start` is modeled as its exact two-step protocol: lock-free
   `Acquire` pre-check -> out-of-lock `should_trace_field` evaluation (which
   may panic without poisoning `Mutex<TraceTree>`) -> locked commit via
@@ -104,7 +103,6 @@ TLA+ specifications for the state machines in `artemis-federation`.
   (`PoisonedNeverEmits`), that a closed request's trace is `Finished` and
   stays so, and that it is always released (`Releases`). 7,408 distinct
   states, `MaxEvents = 2`. Pinned by
-  `tracing::lifecycle::tests::decision_and_transition_tables_match_spec`,
   `tracing::tests::concurrent_transition_during_field_predicate_discards_without_deadlock_or_token`,
   `tracing::tests::predicate_panic_leaves_trace_tree_unpoisoned_and_subsequent_fields_record`,
   `tracing::tests::duplicate_field_start_returns_no_token_and_cannot_end_the_span`,
@@ -176,9 +174,8 @@ TLA+ specifications for the state machines in `artemis-federation`.
   `NoSpuriousConflictDiagnostics`), that payloads only live on their owning
   variants (`DocsOnlyInRaw`, `ParseErrorsOnlyInErrorStates`,
   `TransformedOnlyInTransformed`), and that the build finishes. 70 distinct
-  states. Pinned row-by-row to Rust by
-  `subgraph::tests::schema_source_transition_table_matches_spec`, with
-  regression tests in `tests/federation/implicit_states.rs`.
+  states. Regression
+  tests in `tests/federation/implicit_states.rs`.
 - [`TransformRoots.tla`](TransformRoots.tla) models `TransformedSubgraph`'s
   query-root resolution state machine (`QueryRootState`, `QueryRootEvent`,
   `QueryRootState::transition`, `QueryRootState::finish`, `first_query_root`,
@@ -188,10 +185,9 @@ TLA+ specifications for the state machines in `artemis-federation`.
   (with or without `query:`), and up to two `extend schema { query: ... }`
   bindings. `Transition(s, curBound, ev, evName)` is the exact 15-row
   transition table of `QueryRootState::transition` and `Finish(s, curBound)` is
-  `QueryRootState::finish`, pinned row-for-row by
-  `transform::tests::query_root_transition_agrees_with_spec_on_every_pair`,
-  `transform::tests::query_root_finish_agrees_with_spec`, and
-  `transform::tests::first_query_root_picks_first_query_and_skips_other_ops`.
+  `QueryRootState::finish`. Tested by
+  `transform::tests::first_query_root_picks_first_query_and_skips_other_ops`
+  and `tests/federation/implicit_states.rs`.
   Replacing the last-write-wins `query_type: Option<&str>` with
   `QueryRootState` (`BeforeSchemaUnbound`, `BeforeSchemaFromExt`,
   `AfterSchemaUnbound`, `AfterSchemaFromExt`, `AfterSchemaFromSchema`) aligns
@@ -220,19 +216,19 @@ covering the original violations live in `tests/federation/implicit_states.rs`,
 Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched by `npx`.
 
 ```bash
-npx --yes tla@0.0.15 -continue crates/artemis-federation/spec/LinkResolution.tla \
+npx --yes tla@0.0.37 -continue crates/artemis-federation/spec/LinkResolution.tla \
   | grep "violated" | sort | uniq -c
 
-npx --yes tla@0.0.15 -continue crates/artemis-federation/spec/Entities.tla \
+npx --yes tla@0.0.37 -continue crates/artemis-federation/spec/Entities.tla \
   | grep "violated" | sort | uniq -c
 
 for m in TraceLifecycle TraceTree TraceEncoder SubgraphBuilder TransformRoots; do
-  npx --yes tla@0.0.15 -continue crates/artemis-federation/spec/$m.tla \
+  npx --yes tla@0.0.37 -continue crates/artemis-federation/spec/$m.tla \
     | grep "violated" | sort | uniq -c
 done
 
 # Expected to report NoStaleRead and LengthsRight (see above).
-npx --yes tla@0.0.15 -continue \
+npx --yes tla@0.0.37 -continue \
   -config crates/artemis-federation/spec/TraceEncoderUnordered.cfg \
   crates/artemis-federation/spec/TraceEncoder.tla | grep "violated" | sort | uniq -c
 ```
@@ -253,10 +249,9 @@ Any other name in the list is a bug in the code or in the model; drop the
   `FederationSpec::from_links` / `Linkage` in `src/spec.rs` change, or the
   transform starts using links before checking for diagnostics;
 - `EntitiesResolver::resolve_reps`, `group_batches`, `resolve_one_batch`,
-  `resolve_many_batches`, `dispatch_step`, `dispatch_batch`, `settle`,
+  `resolve_many_batches`, `dispatch_batch`, `run_sync_per_item`, `settle`,
   `BatchEntity::classify`, `AppendSlots`, `DispatchSlots`, `IndexedSlots`,
-  `Dispatched`, `JoinOne`, `JoinBatches`, `JoinEntry`, or `FinishedBatch` in `src/entity.rs` change, a new `DispatchState`, `DispatchEvent`,
-  `SlotEvent`, or `SlotOutcome` is added, or `_Entity` gains members that are
+  `Dispatched`, `JoinOne`, `JoinBatches`, `JoinEntry`, or `FinishedBatch` in `src/entity.rs` change, a new `SlotEvent`, or `SlotOutcome` is added, or `_Entity` gains members that are
   not object entities;
 - `lifecycle::transition`, `decide_field_start`, `classify_field_end`,
   `FieldFilterPolicy`, `TraceState::step` / `step_locked` or any
@@ -266,7 +261,8 @@ Any other name in the list is a bug in the code or in the model; drop the
   `wrap_subscribe` or the field hooks (for example field hooks during
   subscribe, or `on_field_end` after children complete);
 - `TraceTree::start_field`, `end_field`, `record_error`, `ensure_node`,
-  `ensure_child`, `ensure_field_child_id`, `find_node`, `find_child`,
+  `ensure_child`, `ensure_field_child_id`, `find_node`, `lookup_child_index`,
+  `find_child_mut`,
   `push_child`, `index_children`, `node_matches_path`, `resolve_field_meta`,
   or `TraceNode`'s `SpanState` change;
 - `encode_trace`'s passes change, or anything starts creating or reordering

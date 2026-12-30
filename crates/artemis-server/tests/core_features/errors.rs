@@ -534,9 +534,14 @@ fn custom_scalar_errors_flow_through_fallback_and_transformers() {
         .sdl(
             r"
             scalar Custom
+            directive @customTag(v: Custom!) on FIELD
+            input InnerCustom { c: Custom! }
+            input OuterCustom { inner: InnerCustom! }
             type Query {
                 out: Custom
                 inField(x: Custom!): String
+                inList(xs: [Custom!]!): String
+                inNested(input: OuterCustom!): String
             }
             ",
         )
@@ -556,10 +561,30 @@ fn custom_scalar_errors_flow_through_fallback_and_transformers() {
         })
         .query("out", |_| Ok(Value::from("raw")))
         .query("inField", |ctx| ctx.arg::<String>("x"))
+        .query("inList", |_| Ok("ok"))
+        .query("inNested", |_| Ok("ok"))
         .build()
         .unwrap();
 
-    // Serialization errors propagate both message and extensions.
+    let assert_scalar_input_err = |resp: &artemis_core::ExecutionResponse| {
+        assert!(resp.data.is_none(), "{resp:?}");
+        assert_eq!(resp.errors.len(), 1, "{:?}", resp.errors);
+        let err = &resp.errors[0];
+        assert!(err.message.contains("scalar failure"), "{err:?}");
+        assert!(!err.message.contains("secret parse bug"), "{err:?}");
+        assert_eq!(
+            err.extensions.get("errorType"),
+            Some(&Value::from("SCALAR_ERROR")),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.extensions.get("origin"),
+            Some(&Value::from("unmapped")),
+            "{err:?}"
+        );
+    };
+
+    // Output serialization errors propagate both message and extensions.
     let ser = error_of(&server, "out");
     assert_eq!(ser.message, "scalar failure");
     assert_eq!(
@@ -568,21 +593,221 @@ fn custom_scalar_errors_flow_through_fallback_and_transformers() {
     );
     assert_eq!(ser.extensions.get("origin"), Some(&Value::from("unmapped")));
 
-    // Variable coercion propagates the mapped fallback message (without leaking secrets).
-    let parse_resp = run(
+    // Runtime variable coercion.
+    assert_scalar_input_err(&run(
         &server,
         Request::new("query($x: Custom!) { inField(x: $x) }").variable("x", "abc"),
+    ));
+
+    // List-of-scalars fast path.
+    assert_scalar_input_err(&run(
+        &server,
+        Request::new("query($xs: [Custom!]!) { inList(xs: $xs) }")
+            .variable("xs", Value::List(vec![Value::from("abc")])),
+    ));
+
+    // Nested input object containing custom scalar.
+    assert_scalar_input_err(&run(
+        &server,
+        Request::new("query($in: OuterCustom!) { inNested(input: $in) }").variable(
+            "in",
+            Value::object([("inner", Value::object([("c", Value::from("abc"))]))]),
+        ),
+    ));
+
+    // Inline argument literal.
+    assert_scalar_input_err(&run(&server, Request::new(r#"{ inField(x: "abc") }"#)));
+
+    // Directive argument literal.
+    assert_scalar_input_err(&run(
+        &server,
+        Request::new(r#"{ out @customTag(v: "abc") }"#),
+    ));
+
+    // Variable default value.
+    assert_scalar_input_err(&run(
+        &server,
+        Request::new(r#"query($x: Custom = "abc") { inField(x: $x) }"#),
+    ));
+
+    assert_eq!(*seen.lock().unwrap(), ["unmapped"; 7]);
+}
+
+#[test]
+fn custom_scalar_public_and_mapped_input_extensions() {
+    let transformer_hits = Arc::new(Mutex::new(Vec::new()));
+    let hits = Arc::clone(&transformer_hits);
+
+    let server = Server::builder()
+        .sdl(
+            r"
+            scalar Token
+            directive @reqToken(t: Token!) on FIELD
+            type Query {
+                tok(t: Token!): String
+                num(n: Int!): Int
+            }
+            ",
+        )
+        .map_error_impl::<ShopError>()
+        .scalar(
+            "Token",
+            |v| Ok(v.clone()),
+            |v| match v.as_str() {
+                Some("MAPPED") => Err(ShopError::Unauthorized.into()),
+                _ => Err(Error::new("invalid token")
+                    .with_code("BAD_TOKEN")
+                    .with_extension("hint", Value::from("prefix with tok_"))),
+            },
+        )
+        .transform_field_error(move |err, origin| {
+            hits.lock().unwrap().push(origin_name(origin));
+            err.extensions
+                .insert("origin".to_owned(), Value::from(origin_name(origin)));
+        })
+        .query("tok", |ctx| ctx.arg::<String>("t"))
+        .query("num", |ctx| ctx.arg::<i64>("n"))
+        .build()
+        .unwrap();
+
+    // Public error from `ServerBuilder::scalar`: variables, literals, directives, defaults.
+    for req in [
+        Request::new("query($t: Token!) { tok(t: $t) }").variable("t", "bad"),
+        Request::new(r#"{ tok(t: "bad") }"#),
+        Request::new(r#"{ num(n: 1) @reqToken(t: "bad") }"#),
+        Request::new(r#"query($t: Token = "bad") { tok(t: $t) }"#),
+    ] {
+        let resp = run(&server, req);
+        assert_eq!(resp.errors.len(), 1, "{:?}", resp.errors);
+        let e = &resp.errors[0];
+        assert!(e.message.contains("invalid token"), "{e:?}");
+        assert_eq!(e.extensions.get("code"), Some(&Value::from("BAD_TOKEN")));
+        assert_eq!(
+            e.extensions.get("hint"),
+            Some(&Value::from("prefix with tok_"))
+        );
+        assert_eq!(e.extensions.get("origin"), Some(&Value::from("public")));
+    }
+
+    // Mapped domain error from `ServerBuilder::scalar`.
+    for req in [
+        Request::new("query($t: Token!) { tok(t: $t) }").variable("t", "MAPPED"),
+        Request::new(r#"{ tok(t: "MAPPED") }"#),
+    ] {
+        let resp = run(&server, req);
+        assert_eq!(resp.errors.len(), 1, "{:?}", resp.errors);
+        let e = &resp.errors[0];
+        assert!(e.message.contains("Not allowed"), "{e:?}");
+        assert_eq!(
+            e.extensions.get("code"),
+            Some(&Value::from(codes::FORBIDDEN))
+        );
+        assert_eq!(e.extensions.get("origin"), Some(&Value::from("mapped")));
+    }
+
+    assert_eq!(
+        *transformer_hits.lock().unwrap(),
+        ["public", "public", "public", "public", "mapped", "mapped"]
     );
-    assert!(parse_resp.data.is_none());
+}
+
+#[test]
+fn custom_scalar_coercer_input_extensions_skip_policy() {
+    use artemis_server::ScalarCoercer;
+
+    struct StrictCoercer;
+
+    impl ScalarCoercer for StrictCoercer {
+        fn serialize(&self, value: &Value) -> std::result::Result<Value, FieldError> {
+            Ok(value.clone())
+        }
+
+        fn parse_value(&self, value: &Value) -> std::result::Result<Value, FieldError> {
+            match value.as_str() {
+                Some("EMPTY") => Err(FieldError::new("empty ext value")),
+                _ => Err(FieldError::new("coercer rejected value")
+                    .with_extension("code", Value::from("COERCER_VAL"))),
+            }
+        }
+
+        fn parse_literal(
+            &self,
+            literal: &artemis_parser::Value,
+        ) -> std::result::Result<Value, FieldError> {
+            match &literal.kind {
+                artemis_parser::ValueKind::String(s) if s.value.as_str() == "EMPTY" => {
+                    Err(FieldError::new("empty ext literal"))
+                }
+                _ => Err(FieldError::new("coercer rejected literal")
+                    .with_extension("code", Value::from("COERCER_LIT"))),
+            }
+        }
+    }
+
+    let transformer_hits = Arc::new(Mutex::new(0usize));
+    let hits = Arc::clone(&transformer_hits);
+
+    let server = Server::builder()
+        .sdl(
+            r"
+            scalar Strict
+            directive @reqStrict(s: Strict!) on FIELD
+            type Query {
+                strict(s: Strict!): String
+                num(n: Int!): Int
+            }
+            ",
+        )
+        .scalar_impl("Strict", StrictCoercer)
+        .transform_field_error(move |err, origin| {
+            *hits.lock().unwrap() += 1;
+            err.extensions
+                .insert("origin".to_owned(), Value::from(origin_name(origin)));
+        })
+        .query("strict", |ctx| ctx.arg::<String>("s"))
+        .query("num", |ctx| ctx.arg::<i64>("n"))
+        .build()
+        .unwrap();
+
+    // Direct `ScalarCoercer` (`scalar_impl`) preserves its own extensions and skips `ErrorPolicy`.
+    let var_resp = run(
+        &server,
+        Request::new("query($s: Strict!) { strict(s: $s) }").variable("s", "bad"),
+    );
+    assert_eq!(
+        var_resp.errors[0].extensions.get("code"),
+        Some(&Value::from("COERCER_VAL"))
+    );
+    assert_eq!(var_resp.errors[0].extensions.get("origin"), None);
+
+    for src in [
+        r#"{ strict(s: "bad") }"#,
+        r#"{ num(n: 1) @reqStrict(s: "bad") }"#,
+        r#"query($s: Strict = "bad") { strict(s: $s) }"#,
+    ] {
+        let resp = run(&server, Request::new(src));
+        assert_eq!(resp.errors.len(), 1, "{src}: {:?}", resp.errors);
+        assert_eq!(
+            resp.errors[0].extensions.get("code"),
+            Some(&Value::from("COERCER_LIT"))
+        );
+        assert_eq!(resp.errors[0].extensions.get("origin"), None);
+    }
+
+    // Empty-extension `ScalarCoercer` error and built-in scalar error omit `extensions` in JSON.
+    let empty_lit_json = json(&server, r#"{ strict(s: "EMPTY") }"#);
     assert!(
-        parse_resp.errors[0].message.contains("scalar failure"),
-        "{:?}",
-        parse_resp.errors
+        !empty_lit_json.contains("\"extensions\""),
+        "{empty_lit_json}"
     );
-    assert!(
-        !parse_resp.errors[0].message.contains("secret parse bug"),
-        "{:?}",
-        parse_resp.errors
+    let empty_var_resp = run(
+        &server,
+        Request::new("query($s: Strict!) { strict(s: $s) }").variable("s", "EMPTY"),
     );
-    assert_eq!(*seen.lock().unwrap(), ["unmapped", "unmapped"]);
+    assert!(!empty_var_resp.to_json_string().contains("\"extensions\""));
+    let builtin_json = json(&server, r#"{ num(n: "nope") }"#);
+    assert!(!builtin_json.contains("\"extensions\""), "{builtin_json}");
+
+    // Confirm `scalar_impl` and built-in errors never hit `transform_field_error`.
+    assert_eq!(*transformer_hits.lock().unwrap(), 0);
 }

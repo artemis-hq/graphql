@@ -1,16 +1,15 @@
 --------------------------- MODULE SchemaIndex ---------------------------
 \* Explicit state machine for `SchemaIndex` root-operation resolution in
-\* `crates/artemis-macros-impl/src/sdl.rs` (`RootState`, `RootEvent`,
+\* `crates/artemis-macros-impl/src/sdl/index.rs` (`RootState`, `RootEvent`,
 \* `ExtRoot`, `ExplicitRoot`, `PrimaryRootSlot`, `RootSlot`, `PrimaryRoot`,
 \* `ResolvedRoot`, `SchemaIndexBuilder`) and `resolve_sdl_field` in
 \* `crates/artemis-macros-impl/src/item/sdl.rs`.
 \*
 \* Pinned by:
-\*   - `sdl::tests::root_state_transition_table_agrees_with_model`
-\*   - `sdl::tests::schema_index_duplicate_roots_keep_first_wins_and_record_duplicate`
-\*   - `sdl::tests::schema_index_order_independence_agrees_with_model`
-\*   - `sdl::tests::schema_index_definition_wins_over_earlier_mismatched_extension`
-\*   - `sdl::tests::schema_index_ignores_roots_of_a_repeated_schema_definition`
+\*   - `sdl::index::tests::schema_index_duplicate_roots_keep_first_wins_and_record_duplicate`
+\*   - `sdl::index::tests::schema_index_order_independence`
+\*   - `sdl::index::tests::schema_index_definition_wins_over_earlier_mismatched_extension`
+\*   - `sdl::index::tests::schema_index_ignores_roots_of_a_repeated_schema_definition`
 \*   - `item::sdl::tests::resolve_sdl_field_*`
 \*   - `item::sdl::tests::unresolved_root_diagnostics_say_why`
 \*
@@ -324,13 +323,13 @@ MergedKind ==
         IF mutExtBuffered /\ typeKind["Mutation"] = "None" THEN mutExtKind
         ELSE typeKind["Mutation"]]
 
-\* `resolve_primary_slot` (sdl.rs): classify an explicitly declared root name.
+\* `resolve_primary_slot` (sdl/index.rs): classify an explicitly declared root name.
 ResolvePrimaryStatus(name) ==
     IF MergedKind[name] = "Object" THEN "Valid"
     ELSE IF MergedKind[name] = "NonObject" THEN "NotObject"
     ELSE "Missing"
 
-\* `resolve_default_slot` (sdl.rs): bind default root name iff `Kind::Object`.
+\* `resolve_default_slot` (sdl/index.rs): bind default root name iff `Kind::Object`.
 ResolveDefaultStatus(op) ==
     IF MergedKind[op] = "Object" THEN "Valid" ELSE "Unset"
 

@@ -5,15 +5,15 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use artemis_core::{
-    AppliedDirective, FieldDef, OrderedMap, Schema, TypeDef, Value, is_introspection_type,
-};
+use artemis_core::{AppliedDirective, FieldDef, Schema, TypeDef, Value, is_introspection_type};
 use artemis_parser as ast;
 
 use crate::error::{Diagnostic, DiagnosticCode};
-use crate::field_set::{FederationValidationOptions, FieldSet, FieldSetUsage};
+use crate::field_set::{
+    FederationValidationOptions, FieldSet, FieldSetUsage, FieldSetValidationCtx,
+};
 use crate::link::LINK_SPEC_IDENTITY;
-use crate::metadata::{EntityType, SubgraphMetadata};
+use crate::metadata::SubgraphMetadata;
 use crate::spec::{FEDERATION_SPEC_IDENTITY, FederationDirective};
 use crate::transform::FnvBuildHasher;
 
@@ -59,19 +59,19 @@ pub(crate) fn validate_subgraph(
     };
 
     for entity in metadata.entities.values() {
-        let ctx = FieldSetContext::Type(&entity.name);
+        let ctx_display = FieldSetContext::Type(&entity.name);
+        let ctx = FieldSetValidationCtx {
+            schema,
+            parent_type: &entity.name,
+            usage: FieldSetUsage::Key,
+            require_external: false,
+            options,
+            is_external: &is_external,
+            entities: None,
+            context: &ctx_display,
+        };
         for key in &entity.keys {
-            key.fields.validate_into(
-                schema,
-                &entity.name,
-                FieldSetUsage::Key,
-                false,
-                options,
-                &is_external,
-                None,
-                &ctx,
-                &mut out,
-            );
+            key.fields.validate_into(&ctx, &mut out);
         }
     }
 
@@ -91,19 +91,18 @@ pub(crate) fn validate_subgraph(
                 } else {
                     continue;
                 };
-                validate_field_set_directive(
+                let ctx_display = FieldSetContext::Field(type_name, field_name);
+                let ctx = FieldSetValidationCtx {
                     schema,
-                    type_name,
-                    field_name,
-                    field,
-                    dir,
+                    parent_type: type_name,
                     usage,
-                    fed2,
+                    require_external: fed2,
                     options,
-                    &is_external,
-                    &metadata.entities,
-                    &mut out,
-                );
+                    is_external: &is_external,
+                    entities: Some(&metadata.entities),
+                    context: &ctx_display,
+                };
+                validate_field_set_directive(&ctx, field, dir, &mut out);
             }
         }
     }
@@ -114,90 +113,74 @@ pub(crate) fn validate_subgraph(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 fn validate_field_set_directive(
-    schema: &Schema,
-    type_name: &str,
-    field_name: &str,
+    ctx: &FieldSetValidationCtx<'_>,
     field: &FieldDef,
     dir: &AppliedDirective,
-    usage: FieldSetUsage,
-    fed2: bool,
-    options: FederationValidationOptions,
-    is_external: &dyn Fn(&TypeDef, &FieldDef) -> bool,
-    entities: &OrderedMap<String, EntityType>,
     out: &mut Vec<Diagnostic>,
 ) {
-    let ctx = FieldSetContext::Field(type_name, field_name);
     let src = match field_set_argument(dir) {
         Ok(src) => src,
         Err(msg) => {
             out.push(Diagnostic::new(
                 DiagnosticCode::InvalidDirectiveArgument,
-                format!("{ctx}: {msg}"),
+                format!("{}: {msg}", ctx.context),
             ));
             return;
         }
     };
-    let target = if usage == FieldSetUsage::Provides {
+    let target = if ctx.usage == FieldSetUsage::Provides {
         let ret = field.ty.type_name();
-        if !schema.type_def(ret).is_some_and(TypeDef::is_composite_type) {
+        if !ctx
+            .schema
+            .type_def(ret)
+            .is_some_and(TypeDef::is_composite_type)
+        {
             // Preserve exact diagnostic order: parse errors on `fields:`
             // are reported before `ProvidesOnNonObjectField`.
             if let Err(msg) = FieldSet::parse(src) {
                 out.push(Diagnostic::new(
-                    invalid_code(usage),
-                    format!("{ctx}, for @{}: {msg}", dir.name),
+                    invalid_code(ctx.usage),
+                    format!("{}, for @{}: {msg}", ctx.context, dir.name),
                 ));
                 return;
             }
             out.push(Diagnostic::new(
                 DiagnosticCode::ProvidesOnNonObjectField,
                 format!(
-                    "{ctx}: @{} cannot be used on a field of non-composite type \"{}\"",
-                    dir.name, field.ty
+                    "{}: @{} cannot be used on a field of non-composite type \"{}\"",
+                    ctx.context, dir.name, field.ty
                 ),
             ));
             return;
         }
         ret
     } else {
-        type_name
+        ctx.parent_type
     };
-    if FieldSet::try_validate_flat_str_into(
-        src,
-        schema,
-        target,
-        usage,
-        fed2,
-        options,
-        is_external,
-        &ctx,
-        out,
-    ) {
+    let target_ctx = FieldSetValidationCtx {
+        parent_type: target,
+        entities: None,
+        ..*ctx
+    };
+    if FieldSet::try_validate_flat_str_into(src, &target_ctx, out) {
         return;
     }
     let fs = match FieldSet::parse(src) {
         Ok(fs) => fs,
         Err(msg) => {
             out.push(Diagnostic::new(
-                invalid_code(usage),
-                format!("{ctx}, for @{}: {msg}", dir.name),
+                invalid_code(ctx.usage),
+                format!("{}, for @{}: {msg}", ctx.context, dir.name),
             ));
             return;
         }
     };
-    fs.validate_into(
-        schema,
-        target,
-        usage,
-        fed2,
-        options,
-        is_external,
-        Some(entities),
-        &ctx,
-        out,
-    );
+    let full_ctx = FieldSetValidationCtx {
+        parent_type: target,
+        ..*ctx
+    };
+    fs.validate_into(&full_ctx, out);
 }
 
 const fn invalid_code(usage: FieldSetUsage) -> DiagnosticCode {

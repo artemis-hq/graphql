@@ -1,6 +1,6 @@
 -------------------------- MODULE BatchTable --------------------------
 \* Model of the explicit `BatchTable<V, E>` enum (`Empty { base_id } |
-\* NonEmpty { base_id, first, extra }`) in `crates/artemis-dataloader/src/loader.rs`.
+\* NonEmpty { base_id, first, extra }`) in `crates/artemis-dataloader/src/loader/state.rs`.
 \*
 \* Checks every operation (`push`, `get`, `pop_last`, `clear_keeping`) including
 \* hostile calls (empty `pop_last`, mismatched `pop_last`,

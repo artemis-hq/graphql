@@ -50,31 +50,48 @@ in this repository.
 
 ## Detached closures vs. borrowing `async fn` resolvers
 
-The `artemis-server` `allocs` and `server` benches compare the three async
-field-resolver forms on the 2-level dataloader N+1 workload (100 posts, 200
-non-root async field calls) for both dynamic `Value::Object` parents and
-`#[derive(SimpleObject)]` typed parents (`ctx.parent::<T>()`):
+`ServerBuilder` offers several field-resolver forms with different allocation
+profiles:
 
-- **Detached closures** (`resolver("Type", "field", |ctx| { ... Ok(async move { ... }) })`)
-  are the default and lowest-cost form: inputs are extracted synchronously
+- **Synchronous resolvers**: `sync_resolver` (closure taking `Ctx<'_>`) and
+  `sync_resolver_impl` (`SyncFieldResolver` taking `ResolveContext` directly
+  and returning `Result<Value, FieldError>`, bypassing `Ctx` and error mapping)
+  hit the executor's synchronous `resolve_detached` fast path without boxing a
+  future.
+- **Detached async resolvers**: `resolver("Type", "field", |ctx| { ... Ok(async move { ... }) })`
+  (and `DetachedFieldResolver` via `resolver_impl`) extract inputs synchronously
   before boxing a small future on `FieldResolver::resolve_detached_borrowed`.
+  For stateful core-level resolvers that do not need `Ctx` or server error
+  mapping, `detached_resolver_impl` (`DetachedCoreFieldResolver`) runs on the
+  same `resolve_detached_borrowed` fast path and may return
+  `ResolveFuture::ready` on synchronous hits (zero boxing) or
+  `ResolveFuture::pending` for async I/O.
 - **Borrowing `async fn` (`resolver_async_fn`) and `AsyncFieldResolver`
-  (`resolver_impl`)** route through `FieldResolver::resolve_owned`
-  (`OwnedResolveContext`) so the future can borrow `&Ctx<'_>` across
-  `.await`. Both forms allocate the same number of blocks (with
-  `resolver_async_fn` using 8 B less per call because it does not capture
-  `&self`). Compared to detached closures on the 100-post N+1 workload:
-  - **Typed (`SimpleObject`) parents**: `2,380` vs `2,280` allocations
-    (`+100`, `+4.4%`), `250,292` vs `203,042` bytes (`+23.3%`), and
-    `~14%` higher median latency (`94.0 µs` vs `82.5 µs`). The parent clone
-    is an `Arc::clone` (zero allocation), so the remaining cost is: (1)
-    holding that `Arc` across `.await` prevents the executor from moving
-    non-`Copy` sibling default fields out via `Arc::get_mut` (`+100` `String`
-    clones for `Author.name`), and (2) boxing `OwnedResolveContext` + `Ctx`
-    into each future (`+232 B/call`) plus the initial
-    `resolve_detached_borrowed` probe.
-  - **Untyped (`Value::Object`) parents**: `2,649` vs `2,049` allocations
-    (`+600`, `+29.3%`), `271,156` vs `206,306` bytes (`+31.4%`), and
-    `~20%` higher median latency (`107.0 µs` vs `89.0 µs`), because
-    `OwnedResolveContext` must deep-clone each parent `Value::Object` map
-    (`+2` allocs per `Post` and `+4` allocs per `Author`).
+  (`resolver_impl`)**: route through `FieldResolver::resolve_owned`
+  (`OwnedResolveContext`) so the future can borrow `&Ctx<'_>` across `.await`.
+  Both allocate the same number of blocks, with `resolver_async_fn` using
+  `8 B` less per call because it does not capture `&self`.
+
+Deterministic allocation counts from
+`cargo bench -p artemis-server --bench allocs` on the 2-level dataloader N+1
+workload (100 posts, 200 non-root async field calls; measured at commit
+`fe9e63ca`, rustc 1.101.0):
+
+| Workload | Allocs | Bytes | Peak live | vs. detached |
+|---|---:|---:|---:|---|
+| Typed (`SimpleObject`) — detached closure | 1,585 | 165,101 | 128,006 | baseline |
+| Typed (`SimpleObject`) — `resolver_async_fn` | 1,685 | 204,351 | 152,856 | `+100` allocs (`+6.3%`), `+39,250 B` (`+23.8%`) |
+| Typed (`SimpleObject`) — `AsyncFieldResolver` | 1,685 | 205,951 | 153,656 | `+100` allocs (`+6.3%`), `+40,850 B` (`+24.7%`) |
+| Untyped (`Value::Object`) — detached closure | 1,251 | 159,293 | 137,498 | baseline |
+| Untyped (`Value::Object`) — `resolver_async_fn` | 1,254 | 196,365 | 151,170 | `+3` allocs (`+0.2%`), `+37,072 B` (`+23.3%`) |
+| Untyped (`Value::Object`) — `AsyncFieldResolver` | 1,254 | 197,965 | 151,970 | `+3` allocs (`+0.2%`), `+38,672 B` (`+24.3%`) |
+
+For typed parents, cloning the parent is an `Arc::clone` (zero allocation);
+the `+100` allocations come from holding that `Arc` across `.await`, which
+prevents moving non-`Copy` sibling default fields out via `Arc::get_mut`
+(`+100` `String` clones for `Author.name`), while the remaining byte delta is
+boxing `OwnedResolveContext` + `Ctx` into each future. For untyped
+`Value::Object` parents, copy-on-write `OrderedMap` avoids deep-cloning the
+map, leaving mostly the boxed `OwnedResolveContext` + `Ctx` future overhead.
+Re-run `cargo bench -p artemis-server --bench server` for wall-clock latency
+on your hardware.

@@ -83,10 +83,11 @@ whole list in order.
   in-memory socket that checks every frame the server writes against the
   protocol and fails the test on the first violation.
 
-The three examples' tests use all of this. `examples/subgraph/tests`
+The four examples' tests use all of this. `examples/subgraph/tests`
 cover the HTTP, SSE and WebSocket paths in process. The equivalence tests
-in `examples/subgraph-macros` and `examples/subgraph-codegen` compare
-`TestResponse`s across the three implementations.
+in `examples/subgraph-macros`, `examples/subgraph-codegen`, and
+`examples/subgraph-code-first` (`tests/equivalence.rs`) compare
+`TestResponse`s across all four implementations.
 
 ## Typed client queries
 

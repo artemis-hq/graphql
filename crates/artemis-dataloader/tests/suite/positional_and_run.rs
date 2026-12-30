@@ -9,34 +9,46 @@ use std::pin::pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::task::{Context, Poll, Wake, Waker};
-use std::thread;
+use std::task::{Context, Waker};
 
 use artemis_dataloader::{
     BatchLoader, DataLoader, LoaderConfig, LoaderRegistry, Positional, PositionalBatchLoader,
 };
 use tokio::sync::Notify;
 
-/// Minimal `std`-only `block_on` executor proving `run_with_dispatch` is
-/// completely runtime-agnostic.
-fn std_block_on<F: Future>(future: F) -> F::Output {
-    struct ThreadWaker(thread::Thread);
-    impl Wake for ThreadWaker {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
-        }
-        fn wake_by_ref(self: &Arc<Self>) {
-            self.0.unpark();
-        }
+use crate::common::std_block_on;
+
+#[derive(Clone, Debug)]
+struct DropTracked {
+    val: u64,
+    drops: Option<Arc<AtomicUsize>>,
+}
+
+impl DropTracked {
+    fn plain(val: u64) -> Self {
+        Self { val, drops: None }
     }
 
-    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
-    let mut cx = Context::from_waker(&waker);
-    let mut fut = pin!(future);
-    loop {
-        match fut.as_mut().poll(&mut cx) {
-            Poll::Ready(out) => return out,
-            Poll::Pending => thread::park(),
+    fn tracked(val: u64, drops: &Arc<AtomicUsize>) -> Self {
+        Self {
+            val,
+            drops: Some(Arc::clone(drops)),
+        }
+    }
+}
+
+impl PartialEq for DropTracked {
+    fn eq(&self, other: &Self) -> bool {
+        self.val == other.val
+    }
+}
+
+impl Eq for DropTracked {}
+
+impl Drop for DropTracked {
+    fn drop(&mut self) {
+        if let Some(counter) = &self.drops {
+            counter.fetch_add(1, Ordering::SeqCst);
         }
     }
 }
@@ -90,6 +102,28 @@ impl PositionalBatchLoader for RecordingPositionalLoader {
 // ============================================================================
 // PositionalBatchLoader tests
 // ============================================================================
+
+/// Code generic over `BatchLoader` calls `load_batch` directly on the adapter.
+#[tokio::test]
+async fn positional_adapter_load_batch_builds_a_map() {
+    let backend = RecordingPositionalLoader {
+        skip_odd: true,
+        ..Default::default()
+    };
+    let adapter = Positional::new(backend.clone());
+    assert_eq!(
+        adapter.load_batch(&[2, 3, 4]).await,
+        Ok(HashMap::from([
+            (2, "val-2".to_owned()),
+            (4, "val-4".to_owned())
+        ]))
+    );
+    backend.fail_next.store(true, Ordering::SeqCst);
+    assert_eq!(
+        adapter.load_batch(&[2]).await,
+        Err("positional failure".to_owned())
+    );
+}
 
 #[tokio::test]
 async fn positional_basic_load_load_many_ordered_missing_dedup_and_cache() {
@@ -292,178 +326,172 @@ async fn positional_max_batch_size_async_chunked_mode_with_partial_error() {
     assert_eq!(loader.cache_len(), 4);
 }
 
-#[tokio::test]
-#[allow(clippy::too_many_lines)]
-async fn positional_short_and_overlong_vec_normalization_single_and_chunked() {
-    #[derive(Clone)]
-    struct VariableLenLoader {
-        mode: &'static str,
-        dropped_extra: Arc<AtomicUsize>,
-    }
+#[derive(Clone, Copy)]
+enum LenMode {
+    Short,
+    Long,
+    VariedAsync,
+}
 
-    #[derive(Clone, Debug)]
-    struct DropTracked {
-        val: u64,
-        drops: Option<Arc<AtomicUsize>>,
-    }
+struct VariableLenLoader {
+    mode: LenMode,
+    gate: Option<Arc<Notify>>,
+    dropped_extra: Arc<AtomicUsize>,
+}
 
-    impl PartialEq for DropTracked {
-        fn eq(&self, other: &Self) -> bool {
-            self.val == other.val
-        }
-    }
+impl PositionalBatchLoader for VariableLenLoader {
+    type Key = u64;
+    type Value = DropTracked;
+    type Error = std::convert::Infallible;
 
-    impl Eq for DropTracked {}
-
-    impl Drop for DropTracked {
-        fn drop(&mut self) {
-            if let Some(counter) = &self.drops {
-                counter.fetch_add(1, Ordering::SeqCst);
+    fn load_batch_positional(
+        &self,
+        keys: &[u64],
+    ) -> impl Future<Output = Result<Vec<Option<DropTracked>>, Self::Error>> + Send {
+        let keys_owned = keys.to_vec();
+        let mode = self.mode;
+        let gate = self.gate.clone();
+        let drops = Arc::clone(&self.dropped_extra);
+        async move {
+            let first = keys_owned[0];
+            if matches!(mode, LenMode::VariedAsync) && first == 10 {
+                gate.expect("gate set for VariedAsync").notified().await;
             }
-        }
-    }
-
-    impl PositionalBatchLoader for VariableLenLoader {
-        type Key = u64;
-        type Value = DropTracked;
-        type Error = std::convert::Infallible;
-
-        fn load_batch_positional(
-            &self,
-            keys: &[u64],
-        ) -> impl Future<Output = Result<Vec<Option<DropTracked>>, Self::Error>> + Send {
-            let out = match self.mode {
-                "short" => {
-                    // Return only the first element (trailing keys must become Ok(None)).
-                    keys.first()
-                        .map(|&k| {
-                            Some(DropTracked {
-                                val: k * 10,
-                                drops: None,
-                            })
-                        })
-                        .into_iter()
-                        .collect()
-                }
-                "long" => {
-                    // Return all keys plus 2 extra elements (extras must be ignored & dropped).
-                    let mut v: Vec<Option<DropTracked>> = keys
-                        .iter()
-                        .map(|&k| {
-                            Some(DropTracked {
-                                val: k * 10,
-                                drops: None,
-                            })
-                        })
-                        .collect();
-                    v.push(Some(DropTracked {
-                        val: 999,
-                        drops: Some(Arc::clone(&self.dropped_extra)),
-                    }));
-                    v.push(Some(DropTracked {
-                        val: 1000,
-                        drops: Some(Arc::clone(&self.dropped_extra)),
-                    }));
-                    v
-                }
-                _ => unreachable!(),
+            let with_extras = |ks: &[u64]| -> Vec<Option<DropTracked>> {
+                let mut v: Vec<_> = ks
+                    .iter()
+                    .map(|&k| Some(DropTracked::plain(k * 10)))
+                    .collect();
+                v.push(Some(DropTracked::tracked(998, &drops)));
+                v.push(Some(DropTracked::tracked(999, &drops)));
+                v
             };
-            std::future::ready(Ok(out))
+            let out = match mode {
+                LenMode::Short => vec![Some(DropTracked::plain(first * 10))],
+                LenMode::Long => with_extras(&keys_owned),
+                LenMode::VariedAsync => match first {
+                    0 => Vec::new(),
+                    2 | 8 => vec![Some(DropTracked::plain(first * 10))],
+                    4 | 10 => with_extras(&keys_owned),
+                    _ => keys_owned
+                        .iter()
+                        .map(|&k| Some(DropTracked::plain(k * 10)))
+                        .collect(),
+                },
+            };
+            Ok(out)
         }
     }
+}
 
-    // 1. Short Vec, single batch
+#[tokio::test]
+async fn positional_vec_length_normalization_single_sync_and_async_chunked() {
+    // 1. Short Vec: single batch & sync chunked (Unified).
     let short_single = DataLoader::from_positional(VariableLenLoader {
-        mode: "short",
+        mode: LenMode::Short,
+        gate: None,
         dropped_extra: Arc::new(AtomicUsize::new(0)),
     });
-    let res = short_single
-        .run_with_dispatch(short_single.load_many_ordered([1, 2, 3]))
-        .await
-        .unwrap();
     assert_eq!(
-        res,
-        vec![
-            Some(DropTracked {
-                val: 10,
-                drops: None
-            }),
-            None,
-            None,
-        ]
+        short_single
+            .run_with_dispatch(short_single.load_many_ordered([1, 2, 3]))
+            .await
+            .unwrap(),
+        vec![Some(DropTracked::plain(10)), None, None]
     );
 
-    // 2. Short Vec, chunked (Unified path)
     let short_chunked = DataLoader::from_positional_with_config(
         VariableLenLoader {
-            mode: "short",
+            mode: LenMode::Short,
+            gate: None,
             dropped_extra: Arc::new(AtomicUsize::new(0)),
         },
         LoaderConfig::new().max_batch_size(2),
     );
-    let res = short_chunked
-        .run_with_dispatch(short_chunked.load_many_ordered([1, 2, 3, 4]))
-        .await
-        .unwrap();
     assert_eq!(
-        res,
+        short_chunked
+            .run_with_dispatch(short_chunked.load_many_ordered([1, 2, 3, 4]))
+            .await
+            .unwrap(),
         vec![
-            Some(DropTracked {
-                val: 10,
-                drops: None
-            }),
+            Some(DropTracked::plain(10)),
             None,
-            Some(DropTracked {
-                val: 30,
-                drops: None
-            }),
+            Some(DropTracked::plain(30)),
             None,
         ]
     );
 
-    // 3. Over-long Vec, single batch: extra elements dropped immediately on settlement
-    let dropped_single = Arc::new(AtomicUsize::new(0));
-    let long_single = DataLoader::from_positional(VariableLenLoader {
-        mode: "long",
-        dropped_extra: Arc::clone(&dropped_single),
-    });
-    let res = long_single
-        .run_with_dispatch(long_single.load_many_ordered([1, 2]))
-        .await
-        .unwrap();
-    assert_eq!(res.len(), 2);
-    assert_eq!(res[0].as_ref().unwrap().val, 10);
-    assert_eq!(res[1].as_ref().unwrap().val, 20);
-    assert_eq!(
-        dropped_single.load(Ordering::SeqCst),
-        2,
-        "over-long trailing elements should be dropped immediately"
-    );
+    // 2. Over-long Vec: single batch & sync chunked drop extras immediately.
+    for (max_batch_size, keys, expected_drops) in
+        [(None, vec![1, 2], 2usize), (Some(2), vec![1, 2, 3, 4], 4)]
+    {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut cfg = LoaderConfig::new();
+        if let Some(limit) = max_batch_size {
+            cfg = cfg.max_batch_size(limit);
+        }
+        let loader = DataLoader::from_positional_with_config(
+            VariableLenLoader {
+                mode: LenMode::Long,
+                gate: None,
+                dropped_extra: Arc::clone(&drops),
+            },
+            cfg,
+        );
+        let res = loader
+            .run_with_dispatch(loader.load_many_ordered(keys.clone()))
+            .await
+            .unwrap();
+        assert_eq!(
+            res.into_iter().map(|v| v.unwrap().val).collect::<Vec<_>>(),
+            keys.iter().map(|&k| k * 10).collect::<Vec<_>>()
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), expected_drops);
+    }
 
-    // 4. Over-long Vec, chunked (Unified path): extra elements per chunk dropped
-    let dropped_chunked = Arc::new(AtomicUsize::new(0));
-    let long_chunked = DataLoader::from_positional_with_config(
+    // 3. Async multi-group chunked (empty + short + over-long across Unified
+    // prefix, flush_group_outputs, and async resolve_batch).
+    let gate = Arc::new(Notify::new());
+    let extra_drops = Arc::new(AtomicUsize::new(0));
+    let loader = DataLoader::from_positional_with_config(
         VariableLenLoader {
-            mode: "long",
-            dropped_extra: Arc::clone(&dropped_chunked),
+            mode: LenMode::VariedAsync,
+            gate: Some(Arc::clone(&gate)),
+            dropped_extra: Arc::clone(&extra_drops),
         },
         LoaderConfig::new().max_batch_size(2),
     );
-    let res = long_chunked
-        .run_with_dispatch(long_chunked.load_many_ordered([1, 2, 3, 4]))
-        .await
-        .unwrap();
+    let (res, ()) = loader
+        .run_with_dispatch(async {
+            tokio::join!(loader.load_many_ordered(0..12), async {
+                tokio::task::yield_now().await;
+                gate.notify_one();
+            })
+        })
+        .await;
+    let got: Vec<Option<u64>> = res
+        .unwrap()
+        .into_iter()
+        .map(|opt| opt.map(|t| t.val))
+        .collect();
     assert_eq!(
-        res.iter()
-            .map(|v| v.as_ref().unwrap().val)
-            .collect::<Vec<_>>(),
-        vec![10, 20, 30, 40]
+        got,
+        vec![
+            None,
+            None,
+            Some(20),
+            None,
+            Some(40),
+            Some(50),
+            Some(60),
+            Some(70),
+            Some(80),
+            None,
+            Some(100),
+            Some(110),
+        ]
     );
-    assert_eq!(
-        dropped_chunked.load(Ordering::SeqCst),
-        4,
-        "2 extra elements per chunk across 2 chunks should be dropped"
-    );
+    assert_eq!(extra_drops.load(Ordering::SeqCst), 4);
 }
 
 #[tokio::test]
@@ -554,7 +582,9 @@ async fn positional_zero_hashing_during_dispatch() {
         }
     }
 
-    struct EchoPositional;
+    struct EchoPositional {
+        yield_on_key_4: bool,
+    }
 
     impl PositionalBatchLoader for EchoPositional {
         type Key = HashCountingKey;
@@ -565,20 +595,32 @@ async fn positional_zero_hashing_during_dispatch() {
             &self,
             keys: &[HashCountingKey],
         ) -> impl Future<Output = Result<Vec<Option<u64>>, Self::Error>> + Send {
-            std::future::ready(Ok(keys.iter().map(|k| Some(k.id * 3)).collect()))
+            let ids: Vec<u64> = keys.iter().map(|k| k.id).collect();
+            let delay = self.yield_on_key_4 && ids.contains(&4);
+            async move {
+                if delay {
+                    tokio::task::yield_now().await;
+                }
+                Ok(ids.into_iter().map(|id| Some(id * 3)).collect())
+            }
         }
     }
 
-    // Test both single-batch and chunked (Unified) paths!
-    for max_batch_size in [None, Some(4)] {
+    // Cover single-batch, sync chunked (Unified), and async chunked modes.
+    for (max_batch_size, yield_on_key_4, count) in [
+        (None, false, 16u64),
+        (Some(4), false, 16),
+        (Some(2), true, 10),
+    ] {
         let hashes = Arc::new(AtomicUsize::new(0));
         let mut config = LoaderConfig::new();
         if let Some(limit) = max_batch_size {
             config = config.max_batch_size(limit);
         }
-        let loader = DataLoader::from_positional_with_config(EchoPositional, config);
+        let loader =
+            DataLoader::from_positional_with_config(EchoPositional { yield_on_key_4 }, config);
 
-        let keys: Vec<HashCountingKey> = (0..16)
+        let keys: Vec<HashCountingKey> = (0..count)
             .map(|id| HashCountingKey {
                 id,
                 hashes: Arc::clone(&hashes),
@@ -587,33 +629,20 @@ async fn positional_zero_hashing_during_dispatch() {
         let fut = loader.load_many_ordered(keys);
 
         let hashes_before_dispatch = hashes.load(Ordering::SeqCst);
-        assert_eq!(loader.dispatch().await, 16);
+        assert_eq!(loader.dispatch().await, usize::try_from(count).unwrap());
         let hashes_after_dispatch = hashes.load(Ordering::SeqCst);
 
         assert_eq!(
             hashes_after_dispatch, hashes_before_dispatch,
-            "PositionalBatchLoader dispatch must perform ZERO key hashes (max_batch_size={max_batch_size:?})"
+            "PositionalBatchLoader dispatch must perform ZERO key hashes \
+             (max_batch_size={max_batch_size:?}, async={yield_on_key_4})"
         );
         let values = fut.await.unwrap();
-        assert_eq!(values, (0..16).map(|id| Some(id * 3)).collect::<Vec<_>>());
+        assert_eq!(
+            values,
+            (0..count).map(|id| Some(id * 3)).collect::<Vec<_>>()
+        );
     }
-}
-
-#[tokio::test]
-async fn positional_wrapper_methods_and_batch_loader_fallback() {
-    let backend = RecordingPositionalLoader::default();
-    let wrapped = Positional::new(backend.clone());
-    assert_eq!(wrapped.inner().batches().len(), 0);
-
-    // Calling BatchLoader::load_batch directly on Positional<L> works as fallback.
-    let map = wrapped.load_batch(&[1, 2, 1]).await.unwrap();
-    assert_eq!(
-        map,
-        HashMap::from([(1, "val-1".to_owned()), (2, "val-2".to_owned())])
-    );
-
-    let unwrapped = wrapped.into_inner();
-    assert_eq!(unwrapped.batches(), vec![vec![1, 2, 1]]);
 }
 
 #[tokio::test]
@@ -1212,222 +1241,6 @@ async fn registry_run_with_dispatch_fast_branch_advances_while_slow_in_flight() 
 
     assert_eq!(slow_res.unwrap(), Some(105));
     assert_eq!(fast_chain_res, 21);
-}
-
-#[tokio::test]
-#[allow(clippy::too_many_lines)]
-async fn positional_short_overlong_and_empty_vec_in_async_chunked_mode() {
-    #[derive(Clone, Debug)]
-    struct Tracked {
-        val: u64,
-        drops: Option<Arc<AtomicUsize>>,
-    }
-
-    impl PartialEq for Tracked {
-        fn eq(&self, other: &Self) -> bool {
-            self.val == other.val
-        }
-    }
-
-    impl Eq for Tracked {}
-
-    impl Drop for Tracked {
-        fn drop(&mut self) {
-            if let Some(counter) = &self.drops {
-                counter.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-    }
-
-    struct AsyncVariedChunkLoader {
-        gate: Arc<Notify>,
-        extra_drops: Arc<AtomicUsize>,
-    }
-
-    impl PositionalBatchLoader for AsyncVariedChunkLoader {
-        type Key = u64;
-        type Value = Tracked;
-        type Error = std::convert::Infallible;
-
-        fn load_batch_positional(
-            &self,
-            keys: &[u64],
-        ) -> impl Future<Output = Result<Vec<Option<Tracked>>, Self::Error>> + Send {
-            let keys_owned = keys.to_vec();
-            let first = keys_owned[0];
-            let gate = Arc::clone(&self.gate);
-            let extra_drops = Arc::clone(&self.extra_drops);
-            async move {
-                // Group 0 (chunks 0..4, keys 0..8) settles synchronously into
-                // Unified prefix buffer; Group 1 chunk 4 (keys [8, 9]) settles
-                // sync into outputs[0], then chunk 5 (keys [10, 11]) parks on
-                // `gate` so `transition_to_chunked` exercises BOTH
-                // `flush_unified_prefix` AND `flush_group_outputs`, and chunk 5
-                // exercises async `resolve_chunk`.
-                if first == 10 {
-                    gate.notified().await;
-                }
-                let out = match first {
-                    // Empty vec -> all None
-                    0 => Vec::new(),
-                    // Short vec (len 1 for 2 keys) -> trailing None
-                    2 | 8 => vec![Some(Tracked {
-                        val: first * 10,
-                        drops: None,
-                    })],
-                    // Over-long vec (len 4 for 2 keys) -> 2 extra elements dropped
-                    4 | 10 => {
-                        let mut v: Vec<Option<Tracked>> = keys_owned
-                            .iter()
-                            .map(|&k| {
-                                Some(Tracked {
-                                    val: k * 10,
-                                    drops: None,
-                                })
-                            })
-                            .collect();
-                        for extra in [998, 999] {
-                            v.push(Some(Tracked {
-                                val: extra,
-                                drops: Some(Arc::clone(&extra_drops)),
-                            }));
-                        }
-                        v
-                    }
-                    // Exact vec
-                    _ => keys_owned
-                        .iter()
-                        .map(|&k| {
-                            Some(Tracked {
-                                val: k * 10,
-                                drops: None,
-                            })
-                        })
-                        .collect(),
-                };
-                Ok(out)
-            }
-        }
-    }
-
-    let gate = Arc::new(Notify::new());
-    let extra_drops = Arc::new(AtomicUsize::new(0));
-    let loader = DataLoader::from_positional_with_config(
-        AsyncVariedChunkLoader {
-            gate: Arc::clone(&gate),
-            extra_drops: Arc::clone(&extra_drops),
-        },
-        LoaderConfig::new().max_batch_size(2),
-    );
-
-    let (res, ()) = loader
-        .run_with_dispatch(async {
-            tokio::join!(loader.load_many_ordered(0..12), async {
-                tokio::task::yield_now().await;
-                gate.notify_one();
-            })
-        })
-        .await;
-
-    let got: Vec<Option<u64>> = res
-        .unwrap()
-        .into_iter()
-        .map(|opt| opt.map(|t| t.val))
-        .collect();
-    assert_eq!(
-        got,
-        vec![
-            None,
-            None, // chunk 0 (empty vec)
-            Some(20),
-            None, // chunk 1 (short vec in unified prefix)
-            Some(40),
-            Some(50), // chunk 2 (over-long vec in unified prefix)
-            Some(60),
-            Some(70), // chunk 3 (exact vec in unified prefix)
-            Some(80),
-            None, // chunk 4 (short vec via flush_group_outputs)
-            Some(100),
-            Some(110), // chunk 5 (over-long vec via async resolve_chunk)
-        ]
-    );
-    assert_eq!(
-        extra_drops.load(Ordering::SeqCst),
-        4,
-        "over-long trailing elements must be dropped in both Unified prefix and async Chunked paths"
-    );
-}
-
-#[tokio::test]
-async fn positional_zero_hashing_in_async_chunked_mode() {
-    #[derive(Clone)]
-    struct CountingKey {
-        id: u64,
-        hashes: Arc<AtomicUsize>,
-    }
-
-    impl PartialEq for CountingKey {
-        fn eq(&self, other: &Self) -> bool {
-            self.id == other.id
-        }
-    }
-
-    impl Eq for CountingKey {}
-
-    impl Hash for CountingKey {
-        fn hash<H: Hasher>(&self, state: &mut H) {
-            self.hashes.fetch_add(1, Ordering::SeqCst);
-            self.id.hash(state);
-        }
-    }
-
-    struct AsyncEchoPositional;
-
-    impl PositionalBatchLoader for AsyncEchoPositional {
-        type Key = CountingKey;
-        type Value = u64;
-        type Error = std::convert::Infallible;
-
-        fn load_batch_positional(
-            &self,
-            keys: &[CountingKey],
-        ) -> impl Future<Output = Result<Vec<Option<u64>>, Self::Error>> + Send {
-            let ids: Vec<u64> = keys.iter().map(|k| k.id).collect();
-            let delay = ids.contains(&4);
-            async move {
-                if delay {
-                    tokio::task::yield_now().await;
-                }
-                Ok(ids.into_iter().map(|id| Some(id * 7)).collect())
-            }
-        }
-    }
-
-    let hashes = Arc::new(AtomicUsize::new(0));
-    let loader = DataLoader::from_positional_with_config(
-        AsyncEchoPositional,
-        LoaderConfig::new().max_batch_size(2),
-    );
-    let keys: Vec<CountingKey> = (0..10)
-        .map(|id| CountingKey {
-            id,
-            hashes: Arc::clone(&hashes),
-        })
-        .collect();
-    let fut = loader.load_many_ordered(keys);
-
-    let hashes_before_dispatch = hashes.load(Ordering::SeqCst);
-    assert_eq!(loader.dispatch().await, 10);
-    let hashes_after_dispatch = hashes.load(Ordering::SeqCst);
-
-    assert_eq!(
-        hashes_after_dispatch, hashes_before_dispatch,
-        "async Chunked PositionalBatchLoader dispatch must perform ZERO key hashes"
-    );
-    assert_eq!(
-        fut.await.unwrap(),
-        (0..10).map(|id| Some(id * 7)).collect::<Vec<_>>()
-    );
 }
 
 #[tokio::test]

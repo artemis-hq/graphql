@@ -107,6 +107,18 @@ impl FieldSetUsage {
     }
 }
 
+/// Bundled context for validating a [`FieldSet`] against a [`Schema`].
+pub(crate) struct FieldSetValidationCtx<'a> {
+    pub(crate) schema: &'a Schema,
+    pub(crate) parent_type: &'a str,
+    pub(crate) usage: FieldSetUsage,
+    pub(crate) require_external: bool,
+    pub(crate) options: FederationValidationOptions,
+    pub(crate) is_external: &'a dyn Fn(&TypeDef, &FieldDef) -> bool,
+    pub(crate) entities: Option<&'a OrderedMap<String, EntityType>>,
+    pub(crate) context: &'a dyn fmt::Display,
+}
+
 impl FieldSet {
     /// Parse a field set (a selection set without the outer braces).
     pub fn parse(source: &str) -> Result<Self, String> {
@@ -197,17 +209,17 @@ impl FieldSet {
         context: &str,
     ) -> Vec<Diagnostic> {
         let mut out = Vec::new();
-        self.validate_into(
+        let ctx = FieldSetValidationCtx {
             schema,
             parent_type,
             usage,
             require_external,
             options,
             is_external,
-            None,
-            &context,
-            &mut out,
-        );
+            entities: None,
+            context: &context,
+        };
+        self.validate_into(&ctx, &mut out);
         out
     }
 
@@ -215,87 +227,39 @@ impl FieldSet {
     /// without allocating a [`FieldSet`] AST. Returns `true` if `source` was a
     /// flat field set and has been validated; returns `false` if the caller
     /// should fall back to [`FieldSet::parse`] + [`FieldSet::validate_into`].
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_validate_flat_str_into(
         source: &str,
-        schema: &Schema,
-        parent_type: &str,
-        usage: FieldSetUsage,
-        require_external: bool,
-        options: FederationValidationOptions,
-        is_external: &dyn Fn(&TypeDef, &FieldDef) -> bool,
-        context: &dyn fmt::Display,
+        ctx: &FieldSetValidationCtx<'_>,
         out: &mut Vec<Diagnostic>,
     ) -> bool {
-        if count_flat_field_names(source) == 0 {
+        let Some((_, iter)) = flat_field_names(source) else {
             return false;
-        }
-        let Some(parent) = schema.type_def(parent_type) else {
+        };
+        let Some(parent) = ctx.schema.type_def(ctx.parent_type) else {
             out.push(Diagnostic::new(
-                usage.invalid_code(),
-                format!("{context}: unknown type \"{parent_type}\""),
+                ctx.usage.invalid_code(),
+                format!("{}: unknown type \"{}\"", ctx.context, ctx.parent_type),
             ));
             return true;
         };
-        let v = Validator {
-            schema,
-            usage,
-            options,
-            is_external,
-            entities: None,
-            context,
-            source,
-        };
-        let ext = ExternalCheck::initial(usage, require_external);
-        let bytes = source.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
-                i += 1;
-            }
-            if i == bytes.len() {
-                break;
-            }
-            let start = i;
-            i += 1;
-            while i < bytes.len() && (bytes[i] == b'_' || bytes[i].is_ascii_alphanumeric()) {
-                i += 1;
-            }
-            v.field(parent, &source[start..i], false, &[], ext, out);
+        let v = Validator::new(ctx, source);
+        let ext = ExternalCheck::initial(ctx.usage, ctx.require_external);
+        for name in iter {
+            v.field(parent, name, false, &[], ext, out);
         }
         true
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn validate_into(
-        &self,
-        schema: &Schema,
-        parent_type: &str,
-        usage: FieldSetUsage,
-        require_external: bool,
-        options: FederationValidationOptions,
-        is_external: &dyn Fn(&TypeDef, &FieldDef) -> bool,
-        entities: Option<&OrderedMap<String, EntityType>>,
-        context: &dyn fmt::Display,
-        out: &mut Vec<Diagnostic>,
-    ) {
-        let Some(parent) = schema.type_def(parent_type) else {
+    pub(crate) fn validate_into(&self, ctx: &FieldSetValidationCtx<'_>, out: &mut Vec<Diagnostic>) {
+        let Some(parent) = ctx.schema.type_def(ctx.parent_type) else {
             out.push(Diagnostic::new(
-                usage.invalid_code(),
-                format!("{context}: unknown type \"{parent_type}\""),
+                ctx.usage.invalid_code(),
+                format!("{}: unknown type \"{}\"", ctx.context, ctx.parent_type),
             ));
             return;
         };
-        let v = Validator {
-            schema,
-            usage,
-            options,
-            is_external,
-            entities,
-            context,
-            source: &self.source,
-        };
-        let ext = ExternalCheck::initial(usage, require_external);
+        let v = Validator::new(ctx, &self.source);
+        let ext = ExternalCheck::initial(ctx.usage, ctx.require_external);
         v.selections(parent, &self.selections, ext, out);
     }
 
@@ -322,33 +286,59 @@ impl fmt::Display for FieldSet {
     }
 }
 
-/// Return the number of whitespace-separated GraphQL field names in `source`
-/// if it is a flat field set (no punctuation, comments, sub-selections,
-/// fragments, directives, or syntax errors), or `0` otherwise.
-fn count_flat_field_names(source: &str) -> usize {
+#[inline]
+const fn is_ascii_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+/// Scan the next whitespace-delimited ASCII identifier in `bytes` starting at `*pos`.
+#[inline]
+fn next_ascii_ident(bytes: &[u8], pos: &mut usize) -> Option<(usize, usize)> {
+    while *pos < bytes.len() && is_ascii_ws(bytes[*pos]) {
+        *pos += 1;
+    }
+    if *pos == bytes.len() {
+        return None;
+    }
+    let start = *pos;
+    *pos += 1;
+    while *pos < bytes.len() && (bytes[*pos] == b'_' || bytes[*pos].is_ascii_alphanumeric()) {
+        *pos += 1;
+    }
+    Some((start, *pos))
+}
+
+struct FlatFieldIter<'a> {
+    source: &'a str,
+    pos: usize,
+}
+
+impl<'a> Iterator for FlatFieldIter<'a> {
+    type Item = &'a str;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let (start, end) = next_ascii_ident(self.source.as_bytes(), &mut self.pos)?;
+        Some(&self.source[start..end])
+    }
+}
+
+/// Validate that `source` is a non-empty whitespace-separated list of GraphQL
+/// field names (no punctuation, comments, sub-selections, fragments,
+/// directives, or syntax errors), returning `(count, iterator)` when valid.
+fn flat_field_names(source: &str) -> Option<(usize, FlatFieldIter<'_>)> {
     let bytes = source.as_bytes();
-    let mut i = 0;
+    let mut pos = 0;
     let mut count = 0usize;
-    while i < bytes.len() {
-        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
-            i += 1;
-        }
-        if i == bytes.len() {
-            break;
-        }
-        if !matches!(bytes[i], b'_' | b'a'..=b'z' | b'A'..=b'Z') {
-            return 0;
-        }
-        i += 1;
-        while i < bytes.len() && (bytes[i] == b'_' || bytes[i].is_ascii_alphanumeric()) {
-            i += 1;
-        }
-        if i < bytes.len() && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
-            return 0;
+    while let Some((start, end)) = next_ascii_ident(bytes, &mut pos) {
+        if !matches!(bytes[start], b'_' | b'a'..=b'z' | b'A'..=b'Z')
+            || (end < bytes.len() && !is_ascii_ws(bytes[end]))
+        {
+            return None;
         }
         count += 1;
     }
-    count
+    (count > 0).then_some((count, FlatFieldIter { source, pos: 0 }))
 }
 
 /// Fast path for flat whitespace-separated GraphQL field names (e.g. `"id"`,
@@ -357,27 +347,11 @@ fn count_flat_field_names(source: &str) -> usize {
 /// sub-selections, fragments, directives, or syntax errors return `None` to
 /// fall back to `ast::parse_executable`.
 fn try_parse_flat_field_set(source: &str) -> Option<Vec<FieldSetSelection>> {
-    let count = count_flat_field_names(source);
-    if count == 0 {
-        return None;
-    }
-    let bytes = source.as_bytes();
+    let (count, iter) = flat_field_names(source)?;
     let mut selections = Vec::with_capacity(count);
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
-            i += 1;
-        }
-        if i == bytes.len() {
-            break;
-        }
-        let start = i;
-        i += 1;
-        while i < bytes.len() && (bytes[i] == b'_' || bytes[i].is_ascii_alphanumeric()) {
-            i += 1;
-        }
+    for name in iter {
         selections.push(FieldSetSelection::Field {
-            name: source[start..i].to_owned(),
+            name: name.to_owned(),
             has_arguments: false,
             selections: Vec::new(),
         });
@@ -700,6 +674,18 @@ struct Validator<'a> {
 }
 
 impl<'a> Validator<'a> {
+    const fn new(ctx: &FieldSetValidationCtx<'a>, source: &'a str) -> Self {
+        Self {
+            schema: ctx.schema,
+            usage: ctx.usage,
+            options: ctx.options,
+            is_external: ctx.is_external,
+            entities: ctx.entities,
+            context: ctx.context,
+            source,
+        }
+    }
+
     fn err(&self, out: &mut Vec<Diagnostic>, code: DiagnosticCode, msg: impl fmt::Display) {
         out.push(Diagnostic::new(
             code,
@@ -1007,263 +993,5 @@ impl<'a> Validator<'a> {
                 ),
             );
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use artemis_core::SchemaBuilder;
-
-    use super::{
-        DiagnosticCode, ExternalCheck, ExternalCheckEffect, FederationValidationOptions,
-        FieldExternalEvent, FieldSet, FieldSetSelection, FieldSetUsage,
-    };
-
-    #[test]
-    fn federation_validation_options_defaults_and_const_builders() {
-        const DEFAULT_OPTS: FederationValidationOptions = FederationValidationOptions::new();
-        const OPT_IN: FederationValidationOptions =
-            FederationValidationOptions::new().allow_nested_external_requires(true);
-
-        const {
-            assert!(!DEFAULT_OPTS.allow_nested_external_requires);
-            assert!(!DEFAULT_OPTS.allows_nested_external_requires());
-            assert!(OPT_IN.allow_nested_external_requires);
-            assert!(OPT_IN.allows_nested_external_requires());
-        }
-        assert_eq!(DEFAULT_OPTS, FederationValidationOptions::default());
-        assert_eq!(
-            OPT_IN.allow_nested_external_requires(false),
-            FederationValidationOptions::default()
-        );
-    }
-
-    #[test]
-    fn external_check_initial_states() {
-        assert_eq!(
-            ExternalCheck::initial(FieldSetUsage::Key, false),
-            ExternalCheck::NotRequired
-        );
-        assert_eq!(
-            ExternalCheck::initial(FieldSetUsage::Key, true),
-            ExternalCheck::NotRequired
-        );
-        assert_eq!(
-            ExternalCheck::initial(FieldSetUsage::Requires, false),
-            ExternalCheck::NotRequired
-        );
-        assert_eq!(
-            ExternalCheck::initial(FieldSetUsage::Provides, false),
-            ExternalCheck::NotRequired
-        );
-        assert_eq!(
-            ExternalCheck::initial(FieldSetUsage::Requires, true),
-            ExternalCheck::RequiresPending { key_paths: &[] }
-        );
-        assert_eq!(
-            ExternalCheck::initial(FieldSetUsage::Provides, true),
-            ExternalCheck::ProvidesTopLevel
-        );
-    }
-
-    #[test]
-    fn external_check_transition_table() {
-        let leaf = [FieldSetSelection::Field {
-            name: "id".to_owned(),
-            has_arguments: false,
-            selections: Vec::new(),
-        }];
-        let next_paths: [&[FieldSetSelection]; 1] = [leaf.as_slice()];
-
-        let events = [
-            FieldExternalEvent::External,
-            FieldExternalEvent::CompositeKeyPath(&next_paths),
-            FieldExternalEvent::NestedCompositePath,
-            FieldExternalEvent::Local,
-            FieldExternalEvent::EnterFragment(&next_paths),
-        ];
-
-        for event in events {
-            assert_eq!(
-                ExternalCheck::NotRequired.transition(event),
-                (ExternalCheck::NotRequired, ExternalCheckEffect::Ok)
-            );
-            assert_eq!(
-                ExternalCheck::Satisfied.transition(event),
-                (ExternalCheck::Satisfied, ExternalCheckEffect::Ok)
-            );
-        }
-
-        assert_eq!(
-            ExternalCheck::ProvidesTopLevel.transition(FieldExternalEvent::External),
-            (ExternalCheck::Satisfied, ExternalCheckEffect::Ok)
-        );
-        for event in [
-            FieldExternalEvent::CompositeKeyPath(&next_paths),
-            FieldExternalEvent::NestedCompositePath,
-            FieldExternalEvent::Local,
-        ] {
-            assert_eq!(
-                ExternalCheck::ProvidesTopLevel.transition(event),
-                (
-                    ExternalCheck::Satisfied,
-                    ExternalCheckEffect::EmitMissingExternal(
-                        DiagnosticCode::ProvidesFieldsMissingExternal
-                    )
-                )
-            );
-        }
-
-        assert_eq!(
-            ExternalCheck::ProvidesTopLevel
-                .transition(FieldExternalEvent::EnterFragment(&next_paths)),
-            (ExternalCheck::ProvidesTopLevel, ExternalCheckEffect::Ok)
-        );
-
-        let pending = ExternalCheck::RequiresPending {
-            key_paths: &next_paths,
-        };
-        assert_eq!(
-            pending.transition(FieldExternalEvent::External),
-            (ExternalCheck::Satisfied, ExternalCheckEffect::Ok)
-        );
-        for event in [
-            FieldExternalEvent::CompositeKeyPath(&next_paths),
-            FieldExternalEvent::EnterFragment(&next_paths),
-        ] {
-            assert_eq!(
-                pending.transition(event),
-                (
-                    ExternalCheck::RequiresPending {
-                        key_paths: &next_paths
-                    },
-                    ExternalCheckEffect::Ok
-                )
-            );
-        }
-        assert_eq!(
-            pending.transition(FieldExternalEvent::NestedCompositePath),
-            (
-                ExternalCheck::RequiresPending { key_paths: &[] },
-                ExternalCheckEffect::Ok
-            )
-        );
-        assert_eq!(
-            pending.transition(FieldExternalEvent::Local),
-            (
-                ExternalCheck::Satisfied,
-                ExternalCheckEffect::EmitMissingExternal(
-                    DiagnosticCode::RequiresFieldsMissingExternal
-                )
-            )
-        );
-    }
-
-    #[test]
-    fn field_set_validate_with_options_nested_external_requires() {
-        let schema = SchemaBuilder::new()
-            .add_sdl(
-                r"
-                type Query { protection: Protection }
-                type Protection {
-                    serviceId: ID!
-                    listingVariant: ListingVariant
-                }
-                type ListingVariant {
-                    id: ID!
-                    listing: Listing
-                }
-                type Listing {
-                    classId: Int!
-                    localCode: String
-                }
-                ",
-            )
-            .build()
-            .expect("valid schema");
-
-        let is_external = |parent: &artemis_core::TypeDef, field: &artemis_core::FieldDef| {
-            parent.name() == "Listing" && field.name == "classId"
-        };
-
-        let fs = FieldSet::parse("listingVariant { listing { classId } }").expect("valid");
-        let strict = fs.validate(
-            &schema,
-            "Protection",
-            FieldSetUsage::Requires,
-            true,
-            &is_external,
-            "On field \"Protection.pricing\"",
-        );
-        assert_eq!(strict.len(), 1);
-        assert_eq!(
-            strict[0].code,
-            DiagnosticCode::RequiresFieldsMissingExternal
-        );
-        assert!(strict[0].message.contains("Protection.listingVariant"));
-
-        let opt_in = FederationValidationOptions {
-            allow_nested_external_requires: true,
-        };
-        let relaxed = fs.validate_with_options(
-            &schema,
-            "Protection",
-            FieldSetUsage::Requires,
-            true,
-            opt_in,
-            &is_external,
-            "On field \"Protection.pricing\"",
-        );
-        assert!(relaxed.is_empty(), "{relaxed:?}");
-
-        // Non-@external leaf still fails on the offending leaf.
-        let bad_leaf =
-            FieldSet::parse("listingVariant { listing { classId localCode } }").expect("valid");
-        let diags = bad_leaf.validate_with_options(
-            &schema,
-            "Protection",
-            FieldSetUsage::Requires,
-            true,
-            opt_in,
-            &is_external,
-            "On field \"Protection.pricing\"",
-        );
-        assert_eq!(diags.len(), 1, "{diags:?}");
-        assert_eq!(diags[0].code, DiagnosticCode::RequiresFieldsMissingExternal);
-        assert!(diags[0].message.contains("Listing.localCode"), "{diags:?}");
-
-        // `__typename`-only selection still fails.
-        let typename_only = FieldSet::parse("listingVariant { __typename }").expect("valid");
-        let diags = typename_only.validate_with_options(
-            &schema,
-            "Protection",
-            FieldSetUsage::Requires,
-            true,
-            opt_in,
-            &is_external,
-            "On field \"Protection.pricing\"",
-        );
-        assert_eq!(diags.len(), 1, "{diags:?}");
-        assert_eq!(diags[0].code, DiagnosticCode::RequiresFieldsMissingExternal);
-        assert!(
-            diags[0].message.contains("Protection.listingVariant"),
-            "{diags:?}"
-        );
-
-        // `@provides` is never relaxed by `allow_nested_external_requires`.
-        let provides_diags = fs.validate_with_options(
-            &schema,
-            "Protection",
-            FieldSetUsage::Provides,
-            true,
-            opt_in,
-            &is_external,
-            "On field \"Query.protection\"",
-        );
-        assert_eq!(provides_diags.len(), 1, "{provides_diags:?}");
-        assert_eq!(
-            provides_diags[0].code,
-            DiagnosticCode::ProvidesFieldsMissingExternal
-        );
     }
 }
