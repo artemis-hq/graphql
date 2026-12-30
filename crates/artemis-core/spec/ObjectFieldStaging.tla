@@ -138,7 +138,7 @@ vars == <<
     invalidTrans, producedErrs, bufferedErrs, emittedErrs
 >>
 
-\* `ObjectResult` / `ObjectEntries` `push_value` and `reserve_slot`: both append
+\* `ObjectResult` / `ObjectBuilder` `push_value` and `reserve_slot`: both append
 \* one map entry while Building and are no-ops once Bubbled.
 MapPush(obj, len) == IF obj = "Building" THEN len + 1 ELSE len
 

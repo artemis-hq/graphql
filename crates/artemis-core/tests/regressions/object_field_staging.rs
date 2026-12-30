@@ -1,7 +1,7 @@
 //! Regression and state-machine tests for object field staging in
 //! `src/executor/fields.rs` (`FieldStep`, `PendingObjectFields`,
 //! `HybridCustomQueue`, `HybridPhase1`, `Phase1Errors`, `ObjectResult`,
-//! `ResultSlot`, and `ObjectEntries`).
+//! `ResultSlot`, and `ObjectBuilder`).
 
 use std::any::Any;
 use std::sync::Arc;
@@ -11,8 +11,8 @@ use std::time::Duration;
 use artemis_core::resolver::{FieldResolver, OwnedResolveContext, ResolveContext, ResolveFuture};
 use artemis_core::{
     ExecutionRequest, FieldError, FieldInstrumentationContext, GraphQLError, Instrumentation,
-    InstrumentationPhases, ObjectField, OrderedMap, ScalarCoercer, SchemaBuilder, TypedObject,
-    Value, execute, is_timeout_response,
+    InstrumentationPhases, ObjectField, OrderedMap, PathSegment, ScalarCoercer, SchemaBuilder,
+    TypedObject, Value, execute, is_timeout_response,
 };
 
 type ValueFn = Arc<dyn Fn(&Value) -> Result<Value, FieldError> + Send + Sync>;
@@ -1214,5 +1214,74 @@ async fn hybrid_multi_custom_fields_inline_and_heap_spill_order_and_errors() {
         .await;
         let msgs: Vec<&str> = r.errors.iter().map(|e| e.message.as_str()).collect();
         assert_eq!(msgs, vec!["e1", "e4"], "root={root}: {:?}", r.errors);
+    }
+}
+
+/// Detached fields of deep list items complete through one path buffer reused
+/// across siblings (parent path beyond the inline `SavedPath` capacity). Every
+/// error raised below them must still carry its own item index and aliased
+/// response name.
+#[tokio::test]
+async fn deep_list_detached_fields_report_exact_error_paths() {
+    let detached_child = || DetachedAsyncResolver {
+        delay_yields: 1,
+        value_fn: Arc::new(|_| Ok(Value::Object(OrderedMap::new()))),
+        calls: None,
+    };
+    let schema = SchemaBuilder::new()
+        .add_sdl(
+            r"
+            type Query { outer: Outer }
+            type Outer { items: [Item] }
+            type Item { id: Int child: Child }
+            type Child { fail: String nested: Child }
+            ",
+        )
+        .sync_resolver("Query", "outer", |_| {
+            let items = (0..3)
+                .map(|i| {
+                    let mut m = OrderedMap::new();
+                    m.insert("id".to_owned(), Value::Int(i));
+                    Value::Object(m)
+                })
+                .collect::<Vec<_>>();
+            let mut outer = OrderedMap::new();
+            outer.insert("items".to_owned(), Value::from(items));
+            Ok(Value::Object(outer))
+        })
+        .resolver_impl("Item", "child", detached_child())
+        .sync_resolver("Child", "nested", |_| Ok(Value::Object(OrderedMap::new())))
+        .sync_resolver("Child", "fail", |_| Err(FieldError::new("boom")))
+        .build()
+        .expect("valid schema");
+
+    let resp = execute(
+        &schema,
+        ExecutionRequest::new(
+            "{ outer { items { id kid: child { fail nested { bad: fail } } } } }",
+        ),
+    )
+    .await;
+
+    let field = |name: &str| PathSegment::Field(name.to_owned());
+    let mut expected = Vec::new();
+    for i in 0..3 {
+        let kid = [
+            field("outer"),
+            field("items"),
+            PathSegment::Index(i),
+            field("kid"),
+        ];
+        expected.push([&kid[..], &[field("fail")]].concat());
+        expected.push([&kid[..], &[field("nested"), field("bad")]].concat());
+    }
+    assert_eq!(resp.errors.len(), expected.len(), "{:?}", resp.errors);
+    for path in &expected {
+        assert_eq!(
+            resp.errors.iter().filter(|e| e.path == *path).count(),
+            1,
+            "missing {path:?} in {:?}",
+            resp.errors
+        );
     }
 }
