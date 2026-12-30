@@ -43,6 +43,7 @@ pub(crate) enum Disposition {
 /// `spec/Diagnostics.tla`). `fills_last_slot` is whether keeping this error
 /// fills the list.
 #[inline]
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn on_raise(phase: Phase, fills_last_slot: bool) -> (Phase, Disposition) {
     match phase {
         Phase::Clean | Phase::Collecting => {

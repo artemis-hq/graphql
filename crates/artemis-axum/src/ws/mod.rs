@@ -179,10 +179,10 @@ pub mod close_code {
     pub const INTERNAL_SERVER_ERROR: u16 = 4500;
 }
 
-type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
+pub(crate) type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 type SyncInitFn =
     dyn Fn(ConnectionInit) -> Result<ConnectionData, ConnectionRejection> + Send + Sync;
-type AsyncInitFn =
+pub(crate) type AsyncInitFn =
     dyn Fn(ConnectionInit) -> BoxFuture<Result<ConnectionData, ConnectionRejection>> + Send + Sync;
 pub(crate) type OperationFn =
     dyn Fn(&Parts, Request) -> Result<Request, Vec<GraphQLError>> + Send + Sync;

@@ -438,7 +438,7 @@ streaming transports. "§" is the
   `should_self_wake` (`src/ws/connection.rs`) one level below `WsDriver.tla`:
   the per-poll `BUDGET` loop (`Budget = 2` in the model for `BUDGET`'s 64),
   Tokio's waker/timer registration (each `Sleep`, `Interval`, and async
-  `HookFuture` can fire only after `poll_signals` has polled it at least
+  `InitHookFuture` can fire only after `poll_signals` has polled it at least
   once), task scheduling (`taskWoken`, `readWait`, `writeWait`), the
   unified `ConnState` / `CloseFrameState` (`StateConsistent`), and a peer
   that may stop reading permanently (deliberately no `WF(StartReading)`).
@@ -588,6 +588,9 @@ npx --yes tla@0.0.11 -continue WsFrameBuf.tla | grep "is violated" | sort | uniq
 npx --yes tla@0.0.11 -continue ConnWake.tla | grep "violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue -deadlock -config ConnWakePlantWakeLocked.cfg ConnWake.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue -deadlock -config ConnWakePlantDropLocked.cfg ConnWake.tla | grep "is violated" | sort | uniq -c
+npx --yes tla@0.0.11 -continue WsInitHook.tla | grep "violated" | sort | uniq -c
+npx --yes tla@0.0.11 -continue -config WsInitHookPlantCatchUnwind.cfg WsInitHook.tla | grep "is violated" | sort | uniq -c
+npx --yes tla@0.0.11 -continue -config WsInitHookPlantMoveBeforeCatch.cfg WsInitHook.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue ShutdownWait.tla | grep "violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue ShutdownDrain.tla | grep "violated" | sort | uniq -c
 # WsOpTable: rules (no violation), liveness (none), shared-waker socket
@@ -607,10 +610,13 @@ listed: each proves the model reaches that outcome (all 35 in
 `HttpRequestProbes.cfg`, one run each, all 10 in `Negotiation.cfg`, all 4 in `SseResponse.cfg`,
 all 13 in `WsConnection.cfg`, all 7 in `WsDriver.cfg`, all 9 in
 `MultipartBody.cfg`, all 16 in `ExtractorResponse.cfg`, all 16 in
-`RequestTimeout.cfg`, all 14 in `ContextHookChain.cfg`, all 6 in `ResponseBuf.cfg`, all 12 in `WsFrameBuf.cfg`, all 9 in `ConnWake.cfg`, all 8 in `ShutdownWait.cfg`, all 11 in `ShutdownDrain.cfg`). `MultipartBodyNoRefCheck.cfg`
+`RequestTimeout.cfg`, all 14 in `ContextHookChain.cfg`, all 6 in `ResponseBuf.cfg`, all 12 in `WsFrameBuf.cfg`, all 9 in `ConnWake.cfg`, all 9 in `WsInitHook.cfg`, all 8 in `ShutdownWait.cfg`, all 11 in `ShutdownDrain.cfg`). `MultipartBodyNoRefCheck.cfg`
 is expected to list `FramesIntact`, `ConnWakePlantWakeLocked.cfg` is expected to
 list both `NoWakeUnderLock` and `NoSelfDeadlock`, and `ConnWakePlantDropLocked.cfg` is
-expected to list both `NoDropUnderLock` and `NoSelfDeadlock`. The checker reports
+expected to list both `NoDropUnderLock` and `NoSelfDeadlock`.
+`WsInitHookPlantCatchUnwind.cfg` is expected to list both `NoUncaughtPanic` and
+`NoRepollAfterDone`, and `WsInitHookPlantMoveBeforeCatch.cfg` to list
+`NoDoublePanicAbort`. The checker reports
 only the first invariant a state violates, in `.cfg` order, so rules come
 before probes there. Any other name is a bug in
 the code or in the model; drop the `grep` to see its shortest
@@ -623,7 +629,7 @@ would stop the run before the rules are checked), `Negotiation.tla` 262,144,
 (`MaxCalls = 2`; 133 at `MaxCalls = 3`), `WsFrameBuf.tla` 411 (`MaxFrames = 2`;
 863 at `MaxFrames = 3`), `ExtractorResponse.tla` 13,448, `WsConnection.tla`
 4,693, `WsDriver.tla` 150,236 (a few seconds, with 4 client messages and 3
-keep-alive ticks), `ConnWake.tla` 15,844 (depth 28, temporal properties included), `ShutdownWait.tla` 133, `ShutdownDrain.tla` 2,046, `WsOpTable.tla` 92,761,600 with
+keep-alive ticks), `ConnWake.tla` 15,844 (depth 28, temporal properties included), `WsInitHook.tla` 495, `ShutdownWait.tla` 133, `ShutdownDrain.tla` 2,046, `WsOpTable.tla` 92,761,600 with
 `WsOpTable.cfg` (about 10 minutes and a few GB of heap, hence
 `NODE_OPTIONS`), 173,155 with `WsOpTableLiveness.cfg` (20 s, temporal
 properties included) and 37,545 with `WsOpTableSharedWaker.cfg`; each probe
@@ -690,6 +696,9 @@ run stops at its probe. The others take seconds.
   `wake_task`, `close_task`, `push_ready`, `drain_ready`, `clear_ready`), or
   `Connection::{poll_conn, enter_closed, drop}` waker registration/teardown
   change.
+- `WsInitHook.tla`: `InitHookState`, `InitHookFuture` (`poll`, `poll_inner`,
+  `drop`), `OpState`, `poll_op_parts`, `poll_op_inner`, `impl Drop for OpSlot`,
+  or `drop_isolated` change.
 - `ShutdownWait.tla`: `Shutdown::trigger` or `StreamShutdown`
   (`poll_triggered`, `register_waiter`, `reregister_waiter`, `poll_and_rearm`,
   `release_wait`, `release_all`) change, or tokio's `Notify` changes how
@@ -810,7 +819,16 @@ run stops at its probe. The others take seconds.
   `complete`, and a panic in a `multipart/mixed` stream or its serialization
   ends it with an error part, then the close delimiter. `FrameBuf`'s RAII
   `FrameWriteGuard` clears partial bytes on unwind so no dirty prefix leaks
-  into a subsequent frame.
+  into a subsequent frame. [`WsInitHook.tla`](WsInitHook.tla) models
+  `InitHookFuture` (`NotStarted | Polling | Done`) and `OpState`
+  (`ImmediateError | Subscribing | Streaming | Done`) in
+  `src/ws/connection.rs`, verifying terminal `Done` monotonicity, eager
+  `drop_isolated` cleanup on completion/panic/mid-`.await` drop, and
+  double-panic avoidance when a future panics in both `poll` and `Drop`, or
+  a response panics while it is serialized and its stream panics in `Drop`
+  (a source that panics in `poll_next` *and* in `Drop` still aborts, see P-1
+  above). Connection data and upgrade parts, application values too, are
+  dropped isolated by `teardown_state` and `complete_hook`.
 
 ## What they do not cover
 
