@@ -516,7 +516,6 @@ where
                 field_mask: masks.field,
                 field_cb_mask: masks.field_callbacks,
                 request_states: owned_hooks.states(),
-                has_field_hooks,
                 has_field_callbacks,
                 has_field_wrappers,
                 operation_name: operation_name.as_deref(),

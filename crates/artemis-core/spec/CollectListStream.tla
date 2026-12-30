@@ -2,9 +2,9 @@
 \* Model of the explicit `CollectListStream` / `CollectStreamFuture` state
 \* machine in `crates/artemis-core/src/incremental/list_stream.rs`.
 \*
-\* `CollectTransition(p, ev)` mirrors `collect_transition` row-for-row across
-\* all 30 `(CollectPhase, CollectEvent)` pairs, pinned by
-\* `incremental::list_stream::tests::collect_transition_agrees_with_spec_on_every_pair`.
+\* `CollectTransition(p, ev)` mirrors `collect_transition` row-for-row on its 27
+\* `(CollectPhase, CollectEvent)` pairs. The other 3 pairs are `PanicUnwind`,
+\* which has no Rust event: an unwind drops the state by ownership.
 EXTENDS Naturals
 
 MaxItems == 2

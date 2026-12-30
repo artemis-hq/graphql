@@ -1,7 +1,7 @@
 ---------------------- MODULE StreamBatchHandoff ----------------------
 \* Explicit single-owner state machine for the `StreamRecord` handoff and
 \* hook/response reconciliation across `run_execute_chain(...).await` in
-\* `run_stream_batch_instrumented` (`crates/artemis-core/src/incremental/exec.rs`)
+\* `run_stream_batch_instrumented` (`crates/artemis-core/src/incremental/exec/`)
 \* and `Graph::stream_done` (`crates/artemis-core/src/incremental/publisher.rs`):
 \*   - `StreamBodyEndKind`, `StreamResponseDataKind`, `StreamResponseErrorsKind`
 \*   - `StreamBatchHandoffPhase`, `StreamBatchHandoffEvent`,
@@ -73,7 +73,7 @@ ErrKinds == {"Item", "Term", "Unloc"}
 ErrKindOf(errs) ==
     IF errs = {} THEN "Empty" ELSE "NonEmpty"
 
-\* `split_terminal_errors` (`exec.rs`):
+\* `split_terminal_errors` (`exec/`):
 \*   - `failedAt = "None"` (AsyncSourceError): all errors become terminal
 \*   - `failedAt = "Item"` (`Some(failed)`): `"Term"` errors become terminal; when
 \*     none is left, `"Unloc"` errors become terminal instead. The rest stay on
@@ -87,7 +87,7 @@ SplitItemErrors(failedAt, errs) ==
     errs \ SplitTerminalErrors(failedAt, errs)
 
 \* ---------------------------------------------------------------------------
-\* EXPLICIT TRANSITION TABLE 1: stream_batch_handoff_transition (exec.rs)
+\* EXPLICIT TRANSITION TABLE 1: stream_batch_handoff_transition (exec/)
 \* Exact 66-pair table over (StreamBatchHandoffPhase, StreamBatchHandoffEvent).
 \* Event encoding:
 \*   "BodyStart"

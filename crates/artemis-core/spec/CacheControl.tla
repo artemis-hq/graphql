@@ -2,7 +2,7 @@
 \* Explicit model of CacheControlInstrumentation (src/cache_control.rs),
 \* dynamic/entity cache hints (src/cache_control.rs, src/headers.rs,
 \* src/resolver.rs, artemis-federation/src/entity.rs), and incremental
-\* execution units (src/incremental/exec.rs, incremental/wire.rs).
+\* execution units (src/incremental/exec/, incremental/wire.rs).
 \*
 \* Four pure transition tables mirror `src/cache_control.rs` row-for-row:
 \*   1. `SessionTransition(p, ev)`      <-> `cache_control_transition` (12 pairs)

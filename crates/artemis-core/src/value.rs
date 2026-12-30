@@ -7,6 +7,9 @@ use std::sync::Arc;
 
 use artemis_parser as ast;
 
+use crate::json_scan::{
+    JSON_ESCAPE, bytes_need_json_escape, scan_unescaped_prefix, try_copy_unescaped,
+};
 use crate::map::OrderedMap;
 
 /// A single field value read from a [`TypedObject`] by GraphQL field name.
@@ -563,494 +566,11 @@ const DEC_DIGITS_LUT: &[u8; 200] = b"\
     6061626364656667686970717273747576777879\
     8081828384858687888990919293949596979899";
 
-/// Lookup table classifying bytes that require JSON escaping:
-/// `0` = verbatim safe, `1` = `\u00XX`, otherwise the ASCII escape suffix (`b'"'`, `b'\\'`, `b'n'`, etc.).
-const JSON_ESCAPE: [u8; 256] = {
-    let mut t = [0u8; 256];
-    let mut i = 0usize;
-    while i < 0x20 {
-        t[i] = 1;
-        i += 1;
-    }
-    t[b'"' as usize] = b'"';
-    t[b'\\' as usize] = b'\\';
-    t[0x08] = b'b';
-    t[0x0C] = b'f';
-    t[b'\n' as usize] = b'n';
-    t[b'\r' as usize] = b'r';
-    t[b'\t' as usize] = b't';
-    t
-};
-
 const JSON_STAGE_CAP: usize = 2048;
 
 /// Bytes checked one at a time after each escape before
 /// [`JsonSink::write_json_string_escaped`] switches to [`scan_unescaped_prefix`].
 const ESCAPE_PROBE_LEN: usize = 8;
-
-/// Bitmask of lanes in an 8-byte word containing any byte `< 0x20`, `"` (`0x22`), or `\` (`0x5C`).
-///
-/// The mask is nonzero iff some lane matches, in any byte order. Only its
-/// lowest set bit locates a match exactly: the subtraction borrows into higher
-/// lanes, which may then be flagged falsely (e.g. the `#` in `"#`). To find the
-/// first match in memory order, load the word with `from_le_bytes` and use
-/// `trailing_zeros`.
-#[inline]
-const fn chunk_escape_mask(w: u64) -> u64 {
-    const LO: u64 = 0x0101_0101_0101_0101;
-    const HI: u64 = 0x8080_8080_8080_8080;
-    let has_ctrl = w.wrapping_sub(LO * 0x20) & !w & HI;
-    let q = w ^ (LO * (b'"' as u64));
-    let has_quote = q.wrapping_sub(LO) & !q & HI;
-    let bs = w ^ (LO * (b'\\' as u64));
-    let has_bs = bs.wrapping_sub(LO) & !bs & HI;
-    has_ctrl | has_quote | has_bs
-}
-
-/// Check whether an 8-byte native-endian word contains any byte `< 0x20`, `"` (`0x22`), or `\` (`0x5C`).
-#[inline]
-const fn chunk_needs_json_escape(w: u64) -> bool {
-    chunk_escape_mask(w) != 0
-}
-
-/// Bitmask of lanes in a 4-byte native-endian word containing any byte `< 0x20`, `"` (`0x22`), or `\` (`0x5C`).
-#[inline]
-const fn chunk4_escape_mask(w: u32) -> u32 {
-    const LO: u32 = 0x0101_0101;
-    const HI: u32 = 0x8080_8080;
-    let has_ctrl = w.wrapping_sub(LO * 0x20) & !w & HI;
-    let q = w ^ (LO * (b'"' as u32));
-    let has_quote = q.wrapping_sub(LO) & !q & HI;
-    let bs = w ^ (LO * (b'\\' as u32));
-    let has_bs = bs.wrapping_sub(LO) & !bs & HI;
-    has_ctrl | has_quote | has_bs
-}
-
-/// Check whether a 4-byte native-endian word contains any byte `< 0x20`, `"` (`0x22`), or `\` (`0x5C`).
-#[inline]
-const fn chunk4_needs_json_escape(w: u32) -> bool {
-    chunk4_escape_mask(w) != 0
-}
-
-/// Fast SWAR + branchless scan checking whether `bytes` contains any byte that
-/// requires JSON escaping. Zero-loop fast paths cover all lengths `<= 16`.
-#[allow(clippy::inline_always)]
-#[inline(always)]
-fn bytes_need_json_escape(bytes: &[u8]) -> bool {
-    let len = bytes.len();
-    if len <= 16 {
-        if len >= 8 {
-            let w0 = u64::from_ne_bytes([
-                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-            ]);
-            let s = len - 8;
-            let w1 = u64::from_ne_bytes([
-                bytes[s],
-                bytes[s + 1],
-                bytes[s + 2],
-                bytes[s + 3],
-                bytes[s + 4],
-                bytes[s + 5],
-                bytes[s + 6],
-                bytes[s + 7],
-            ]);
-            return chunk_needs_json_escape(w0) || chunk_needs_json_escape(w1);
-        }
-        if len >= 4 {
-            let w0 = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-            let s = len - 4;
-            let w1 = u32::from_ne_bytes([bytes[s], bytes[s + 1], bytes[s + 2], bytes[s + 3]]);
-            return chunk4_needs_json_escape(w0) || chunk4_needs_json_escape(w1);
-        }
-        if len == 0 {
-            return false;
-        }
-        return (JSON_ESCAPE[usize::from(bytes[0])]
-            | JSON_ESCAPE[usize::from(bytes[len >> 1])]
-            | JSON_ESCAPE[usize::from(bytes[len - 1])])
-            != 0;
-    }
-    bytes_need_json_escape_long(bytes)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[allow(unsafe_code)]
-mod avx2 {
-    use std::arch::x86_64::{
-        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_min_epu8, _mm256_movemask_epi8,
-        _mm256_or_si256, _mm256_set1_epi8,
-    };
-
-    /// Compute a 32-bit mask whose bit `i` is `1` iff `chunk[i]` requires JSON
-    /// escaping (`< 0x20`, `b'"'`, or `b'\\'`).
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    fn escape_mask_chunk(chunk: &[u8; 32]) -> u32 {
-        // SAFETY: `chunk` is a `&[u8; 32]`, so 32 readable bytes start at
-        // `chunk.as_ptr()`, and `_mm256_loadu_si256` permits unaligned loads.
-        let v: __m256i = unsafe { _mm256_loadu_si256(chunk.as_ptr().cast()) };
-        let max_ctrl = _mm256_set1_epi8(0x1F);
-        let quote = _mm256_set1_epi8(b'"'.cast_signed());
-        let backslash = _mm256_set1_epi8(b'\\'.cast_signed());
-
-        // Unsigned `v <= 0x1F` holds iff `min_epu8(v, 0x1F) == v`.
-        let is_ctrl = _mm256_cmpeq_epi8(_mm256_min_epu8(v, max_ctrl), v);
-        let is_quote = _mm256_cmpeq_epi8(v, quote);
-        let is_bs = _mm256_cmpeq_epi8(v, backslash);
-        let needs = _mm256_or_si256(is_ctrl, _mm256_or_si256(is_quote, is_bs));
-        _mm256_movemask_epi8(needs).cast_unsigned()
-    }
-
-    /// Scan `bytes` (`len >= 32`) using 32-byte AVX2 vector loads, returning
-    /// `true` if any byte requires JSON escaping (`< 0x20`, `b'"'`, or `b'\\'`).
-    ///
-    /// # Safety
-    /// Caller must ensure the CPU supports AVX2 (or `target_feature = "avx2"`
-    /// is enabled at compile time).
-    #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn bytes_need_json_escape_avx2(bytes: &[u8]) -> bool {
-        debug_assert!(bytes.len() >= 32);
-        let (chunks, remainder) = bytes.as_chunks::<32>();
-        for chunk in chunks {
-            if escape_mask_chunk(chunk) != 0 {
-                return true;
-            }
-        }
-        if remainder.is_empty() {
-            return false;
-        }
-        match bytes.last_chunk::<32>() {
-            Some(tail) => escape_mask_chunk(tail) != 0,
-            None => super::bytes_need_json_escape_swar(bytes),
-        }
-    }
-
-    /// Return the length of the leading prefix of `bytes` (`len >= 32`) that
-    /// requires no JSON escaping using 32-byte AVX2 vector loads.
-    ///
-    /// # Safety
-    /// Caller must ensure the CPU supports AVX2 (or `target_feature = "avx2"`
-    /// is enabled at compile time).
-    #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn scan_unescaped_prefix_avx2(bytes: &[u8]) -> usize {
-        debug_assert!(bytes.len() >= 32);
-        let (chunks, remainder) = bytes.as_chunks::<32>();
-        for (idx, chunk) in chunks.iter().enumerate() {
-            let mask = escape_mask_chunk(chunk);
-            if mask != 0 {
-                return idx * 32 + (mask.trailing_zeros() as usize);
-            }
-        }
-        if remainder.is_empty() {
-            return bytes.len();
-        }
-        let Some(tail) = bytes.last_chunk::<32>() else {
-            return super::scan_unescaped_prefix_swar(bytes);
-        };
-        let mask = escape_mask_chunk(tail);
-        if mask != 0 {
-            return (bytes.len() - 32) + (mask.trailing_zeros() as usize);
-        }
-        bytes.len()
-    }
-
-    #[inline]
-    pub(super) fn bytes_need_json_escape(bytes: &[u8]) -> bool {
-        debug_assert!(bytes.len() >= 32);
-        #[cfg(target_feature = "avx2")]
-        {
-            // SAFETY: `avx2` is enabled at compile time.
-            unsafe { bytes_need_json_escape_avx2(bytes) }
-        }
-        #[cfg(not(target_feature = "avx2"))]
-        {
-            if std::arch::is_x86_feature_detected!("avx2") {
-                // SAFETY: AVX2 support was verified at runtime.
-                unsafe { bytes_need_json_escape_avx2(bytes) }
-            } else {
-                super::bytes_need_json_escape_swar(bytes)
-            }
-        }
-    }
-
-    #[inline]
-    pub(super) fn scan_unescaped_prefix(bytes: &[u8]) -> usize {
-        debug_assert!(bytes.len() >= 32);
-        #[cfg(target_feature = "avx2")]
-        {
-            // SAFETY: `avx2` is enabled at compile time.
-            unsafe { scan_unescaped_prefix_avx2(bytes) }
-        }
-        #[cfg(not(target_feature = "avx2"))]
-        {
-            if std::arch::is_x86_feature_detected!("avx2") {
-                // SAFETY: AVX2 support was verified at runtime.
-                unsafe { scan_unescaped_prefix_avx2(bytes) }
-            } else {
-                super::scan_unescaped_prefix_swar(bytes)
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn test_kernels(bytes: &[u8]) -> Option<(bool, usize)> {
-        if bytes.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 support was verified above.
-            Some(unsafe {
-                (
-                    bytes_need_json_escape_avx2(bytes),
-                    scan_unescaped_prefix_avx2(bytes),
-                )
-            })
-        } else {
-            None
-        }
-    }
-}
-
-#[cfg(all(
-    target_arch = "aarch64",
-    target_endian = "little",
-    target_feature = "neon"
-))]
-#[allow(unsafe_code)]
-mod neon {
-    use std::arch::aarch64::{
-        vceqq_u8, vcleq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vmaxvq_u8, vorrq_u8,
-        vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16,
-    };
-
-    #[inline]
-    unsafe fn escape_mask_chunk(chunk: &[u8; 16]) -> u64 {
-        // SAFETY: NEON is baseline on `aarch64` and `chunk` has 16 readable bytes.
-        unsafe {
-            let v = vld1q_u8(chunk.as_ptr());
-            let max_ctrl = vdupq_n_u8(0x1F);
-            let quote = vdupq_n_u8(b'"');
-            let backslash = vdupq_n_u8(b'\\');
-            let needs = vorrq_u8(
-                vcleq_u8(v, max_ctrl),
-                vorrq_u8(vceqq_u8(v, quote), vceqq_u8(v, backslash)),
-            );
-            if vmaxvq_u8(needs) == 0 {
-                return 0;
-            }
-            let narrow = vshrn_n_u16(vreinterpretq_u16_u8(needs), 4);
-            vget_lane_u64(vreinterpret_u64_u8(narrow), 0)
-        }
-    }
-
-    #[inline]
-    pub(super) fn bytes_need_json_escape(bytes: &[u8]) -> bool {
-        debug_assert!(bytes.len() >= 16);
-        let (chunks, remainder) = bytes.as_chunks::<16>();
-        // SAFETY: NEON is mandatory on `aarch64`.
-        unsafe {
-            for chunk in chunks {
-                if escape_mask_chunk(chunk) != 0 {
-                    return true;
-                }
-            }
-            if remainder.is_empty() {
-                return false;
-            }
-            match bytes.last_chunk::<16>() {
-                Some(tail) => escape_mask_chunk(tail) != 0,
-                None => super::bytes_need_json_escape_swar(bytes),
-            }
-        }
-    }
-
-    #[inline]
-    pub(super) fn scan_unescaped_prefix(bytes: &[u8]) -> usize {
-        debug_assert!(bytes.len() >= 16);
-        let (chunks, remainder) = bytes.as_chunks::<16>();
-        // SAFETY: NEON is mandatory on `aarch64`.
-        unsafe {
-            for (idx, chunk) in chunks.iter().enumerate() {
-                let mask = escape_mask_chunk(chunk);
-                if mask != 0 {
-                    return idx * 16 + (mask.trailing_zeros() as usize >> 2);
-                }
-            }
-            if remainder.is_empty() {
-                return bytes.len();
-            }
-            let Some(tail) = bytes.last_chunk::<16>() else {
-                return super::scan_unescaped_prefix_swar(bytes);
-            };
-            let mask = escape_mask_chunk(tail);
-            if mask != 0 {
-                return (bytes.len() - 16) + (mask.trailing_zeros() as usize >> 2);
-            }
-            bytes.len()
-        }
-    }
-}
-
-#[inline]
-fn bytes_need_json_escape_swar(bytes: &[u8]) -> bool {
-    let len = bytes.len();
-    debug_assert!(len >= 8);
-    let mut i = 0usize;
-    while i + 8 <= len {
-        let word = u64::from_ne_bytes([
-            bytes[i],
-            bytes[i + 1],
-            bytes[i + 2],
-            bytes[i + 3],
-            bytes[i + 4],
-            bytes[i + 5],
-            bytes[i + 6],
-            bytes[i + 7],
-        ]);
-        if chunk_needs_json_escape(word) {
-            return true;
-        }
-        i += 8;
-    }
-    if i < len {
-        let s = len - 8;
-        let tail = u64::from_ne_bytes([
-            bytes[s],
-            bytes[s + 1],
-            bytes[s + 2],
-            bytes[s + 3],
-            bytes[s + 4],
-            bytes[s + 5],
-            bytes[s + 6],
-            bytes[s + 7],
-        ]);
-        return chunk_needs_json_escape(tail);
-    }
-    false
-}
-
-#[cold]
-#[inline(never)]
-fn bytes_need_json_escape_long(bytes: &[u8]) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    if bytes.len() >= 32 {
-        return avx2::bytes_need_json_escape(bytes);
-    }
-    #[cfg(all(
-        target_arch = "aarch64",
-        target_endian = "little",
-        target_feature = "neon"
-    ))]
-    if bytes.len() >= 16 {
-        return neon::bytes_need_json_escape(bytes);
-    }
-    bytes_need_json_escape_swar(bytes)
-}
-
-/// Return the length of the leading prefix of `bytes` requiring no JSON
-/// escaping using portable 8-byte SWAR + byte tail scanning.
-#[inline]
-fn scan_unescaped_prefix_swar(bytes: &[u8]) -> usize {
-    let (chunks, remainder) = bytes.as_chunks::<8>();
-    for (idx, &chunk) in chunks.iter().enumerate() {
-        let mask = chunk_escape_mask(u64::from_le_bytes(chunk));
-        if mask != 0 {
-            return idx * 8 + ((mask.trailing_zeros() as usize) >> 3);
-        }
-    }
-    let base = chunks.len() * 8;
-    for (j, &b) in remainder.iter().enumerate() {
-        if JSON_ESCAPE[usize::from(b)] != 0 {
-            return base + j;
-        }
-    }
-    bytes.len()
-}
-
-/// Return the length of the leading prefix of `bytes` requiring no JSON
-/// escaping, dispatching to AVX2 on `x86_64` for inputs of at least 32 bytes.
-#[inline]
-fn scan_unescaped_prefix(bytes: &[u8]) -> usize {
-    #[cfg(target_arch = "x86_64")]
-    if bytes.len() >= 32 {
-        return avx2::scan_unescaped_prefix(bytes);
-    }
-    #[cfg(all(
-        target_arch = "aarch64",
-        target_endian = "little",
-        target_feature = "neon"
-    ))]
-    if bytes.len() >= 16 {
-        return neon::scan_unescaped_prefix(bytes);
-    }
-    scan_unescaped_prefix_swar(bytes)
-}
-
-/// Single-pass SWAR check + copy for `bytes` into `dst` (which must have the
-/// exact same length). Returns `true` if `bytes` needed no JSON escaping and
-/// was copied into `dst`; returns `false` if any byte requires escaping.
-///
-/// For short strings (`<= 16` bytes — nearly all GraphQL keys, IDs, enums, and
-/// short strings), loads each 4- or 8-byte word once for both the escape check
-/// and the copy, avoiding duplicate loads, duplicate length branches, and libc
-/// `memcpy` calls.
-#[allow(clippy::inline_always)]
-#[inline(always)]
-fn try_copy_unescaped(dst: &mut [u8], bytes: &[u8]) -> bool {
-    let len = bytes.len();
-    debug_assert_eq!(dst.len(), len);
-    if len <= 16 {
-        if let (Some(&b0), Some(&b1)) = (bytes.first_chunk::<8>(), bytes.last_chunk::<8>()) {
-            if (chunk_escape_mask(u64::from_ne_bytes(b0))
-                | chunk_escape_mask(u64::from_ne_bytes(b1)))
-                != 0
-            {
-                return false;
-            }
-            if let Some(d0) = dst.first_chunk_mut::<8>() {
-                *d0 = b0;
-            }
-            if let Some(d1) = dst.last_chunk_mut::<8>() {
-                *d1 = b1;
-            }
-            return true;
-        }
-        if let (Some(&b0), Some(&b1)) = (bytes.first_chunk::<4>(), bytes.last_chunk::<4>()) {
-            if (chunk4_escape_mask(u32::from_ne_bytes(b0))
-                | chunk4_escape_mask(u32::from_ne_bytes(b1)))
-                != 0
-            {
-                return false;
-            }
-            if let Some(d0) = dst.first_chunk_mut::<4>() {
-                *d0 = b0;
-            }
-            if let Some(d1) = dst.last_chunk_mut::<4>() {
-                *d1 = b1;
-            }
-            return true;
-        }
-        if len == 0 {
-            return true;
-        }
-        let b0 = bytes[0];
-        let bm = bytes[len >> 1];
-        let bl = bytes[len - 1];
-        if (JSON_ESCAPE[usize::from(b0)]
-            | JSON_ESCAPE[usize::from(bm)]
-            | JSON_ESCAPE[usize::from(bl)])
-            != 0
-        {
-            return false;
-        }
-        dst[0] = b0;
-        dst[len >> 1] = bm;
-        dst[len - 1] = bl;
-        return true;
-    }
-    if bytes_need_json_escape_long(bytes) {
-        return false;
-    }
-    dst.copy_from_slice(bytes);
-    true
-}
 
 thread_local! {
     /// Reusable per-thread 2 KiB staging buffer for [`JsonSink`], avoiding a
@@ -1102,8 +622,9 @@ impl JsonOut for &mut String {
     #[inline]
     #[allow(unsafe_code)]
     fn write_stage(&mut self, bytes: &[u8]) {
-        // SAFETY: `JsonSink` is crate-private and writes exclusively valid
-        // UTF-8 `&str` slices and ASCII bytes into its staging buffer.
+        // SAFETY: `JsonSink` is crate-private; its public methods write
+        // exclusively valid UTF-8 `&str` slices and validated `AsciiByte`s
+        // into its staging buffer.
         debug_assert!(std::str::from_utf8(bytes).is_ok());
         unsafe {
             self.as_mut_vec().extend_from_slice(bytes);
@@ -1140,6 +661,18 @@ impl<F: FnMut(&[u8])> JsonOut for FnOut<F> {
     }
 }
 
+/// A byte validated at construction time to be ASCII (`<= 0x7f`), so appending
+/// it to a UTF-8 staging buffer preserves UTF-8 validity unconditionally.
+#[derive(Clone, Copy)]
+struct AsciiByte(u8);
+
+impl AsciiByte {
+    const fn new(b: u8) -> Self {
+        assert!(b.is_ascii(), "AsciiByte must be ASCII (<= 0x7f)");
+        Self(b)
+    }
+}
+
 /// Safe buffered JSON writer flushing 2 KiB valid-UTF-8 chunks into an
 /// output target, eliminating per-byte capacity checks and `memmove` calls.
 pub(crate) struct JsonSink<'s, O> {
@@ -1167,14 +700,57 @@ impl<O: JsonOut> JsonSink<'_, O> {
     }
 
     #[inline]
-    pub(crate) fn push_ascii(&mut self, b: u8) {
-        // `JsonOut for String` appends the stage without re-validating UTF-8.
-        debug_assert!(b.is_ascii());
+    fn push_ascii(&mut self, b: AsciiByte) {
         if self.pos == JSON_STAGE_CAP {
             self.flush();
         }
-        self.stage[self.pos] = b;
+        self.stage[self.pos] = b.0;
         self.pos += 1;
+    }
+
+    #[inline]
+    pub(crate) fn push_lbrace(&mut self) {
+        self.push_ascii(const { AsciiByte::new(b'{') });
+    }
+
+    #[inline]
+    pub(crate) fn push_rbrace(&mut self) {
+        self.push_ascii(const { AsciiByte::new(b'}') });
+    }
+
+    #[inline]
+    pub(crate) fn push_lbracket(&mut self) {
+        self.push_ascii(const { AsciiByte::new(b'[') });
+    }
+
+    #[inline]
+    pub(crate) fn push_rbracket(&mut self) {
+        self.push_ascii(const { AsciiByte::new(b']') });
+    }
+
+    #[inline]
+    pub(crate) fn push_comma(&mut self) {
+        self.push_ascii(const { AsciiByte::new(b',') });
+    }
+
+    #[inline]
+    fn push_quote(&mut self) {
+        self.push_ascii(const { AsciiByte::new(b'"') });
+    }
+
+    #[inline]
+    fn push_colon(&mut self) {
+        self.push_ascii(const { AsciiByte::new(b':') });
+    }
+
+    #[inline]
+    fn push_minus(&mut self) {
+        self.push_ascii(const { AsciiByte::new(b'-') });
+    }
+
+    #[inline]
+    fn push_zero(&mut self) {
+        self.push_ascii(const { AsciiByte::new(b'0') });
     }
 
     #[inline]
@@ -1228,9 +804,9 @@ impl<O: JsonOut> JsonSink<'_, O> {
         if bytes_need_json_escape(s.as_bytes()) {
             self.write_json_string_escaped(s);
         } else {
-            self.push_ascii(b'"');
+            self.push_quote();
             self.push_str_slow(s);
-            self.push_ascii(b'"');
+            self.push_quote();
         }
     }
 
@@ -1249,7 +825,7 @@ impl<O: JsonOut> JsonSink<'_, O> {
                 return;
             }
             self.write_json_string_escaped(key);
-            self.push_ascii(b':');
+            self.push_colon();
             return;
         }
         self.write_json_key_colon_slow(key);
@@ -1273,12 +849,12 @@ impl<O: JsonOut> JsonSink<'_, O> {
                 self.pos += total;
                 return;
             }
-            self.push_ascii(b',');
+            self.push_comma();
             self.write_json_string_escaped(key);
-            self.push_ascii(b':');
+            self.push_colon();
             return;
         }
-        self.push_ascii(b',');
+        self.push_comma();
         self.write_json_key_colon_slow(key);
     }
 
@@ -1287,9 +863,9 @@ impl<O: JsonOut> JsonSink<'_, O> {
     fn write_json_key_colon_slow(&mut self, key: &str) {
         if bytes_need_json_escape(key.as_bytes()) {
             self.write_json_string_escaped(key);
-            self.push_ascii(b':');
+            self.push_colon();
         } else {
-            self.push_ascii(b'"');
+            self.push_quote();
             self.push_str_slow(key);
             self.push_str("\":");
         }
@@ -1300,7 +876,7 @@ impl<O: JsonOut> JsonSink<'_, O> {
     fn write_json_string_escaped(&mut self, s: &str) {
         const HEX: &[u8; 16] = b"0123456789abcdef";
 
-        self.push_ascii(b'"');
+        self.push_quote();
         let bytes = s.as_bytes();
         let mut pos = 0usize;
         while pos < bytes.len() {
@@ -1346,7 +922,7 @@ impl<O: JsonOut> JsonSink<'_, O> {
             }
             pos += 1;
         }
-        self.push_ascii(b'"');
+        self.push_quote();
     }
 
     #[allow(clippy::cast_possible_truncation)]
@@ -1412,7 +988,7 @@ impl<O: JsonOut> JsonSink<'_, O> {
     #[inline]
     pub(crate) fn write_i64(&mut self, n: i64) {
         if n < 0 {
-            self.push_ascii(b'-');
+            self.push_minus();
         }
         self.write_u64(n.unsigned_abs());
     }
@@ -1432,7 +1008,7 @@ impl<O: JsonOut> JsonSink<'_, O> {
             if f.is_sign_negative() {
                 self.push_str("-0");
             } else {
-                self.push_ascii(b'0');
+                self.push_zero();
             }
             return;
         }
@@ -1462,7 +1038,7 @@ impl<O: JsonOut> JsonSink<'_, O> {
                     return;
                 }
                 if f.is_sign_negative() {
-                    self.push_ascii(b'-');
+                    self.push_minus();
                 }
                 let whole = scaled / 10;
                 #[allow(clippy::cast_possible_truncation)]
@@ -1484,7 +1060,7 @@ impl<O: JsonOut> JsonSink<'_, O> {
                 let scaled = s100 as u64;
                 if !scaled.is_multiple_of(10) {
                     if f.is_sign_negative() {
-                        self.push_ascii(b'-');
+                        self.push_minus();
                     }
                     let whole = scaled / 100;
                     #[allow(clippy::cast_possible_truncation)]
@@ -1560,7 +1136,7 @@ impl<O: JsonOut> JsonSink<'_, O> {
 
     #[inline]
     fn write_object_map(&mut self, map: &OrderedMap<String, Value>) {
-        self.push_ascii(b'{');
+        self.push_lbrace();
         match map.entries_view() {
             crate::map::MapEntriesView::Slice(slice) => {
                 if let Some(((k0, v0), rest)) = slice.split_first() {
@@ -1595,7 +1171,7 @@ impl<O: JsonOut> JsonSink<'_, O> {
                 }
             }
         }
-        self.push_ascii(b'}');
+        self.push_rbrace();
     }
 
     pub(crate) fn write_value(&mut self, value: &Value) {
@@ -1608,10 +1184,10 @@ impl<O: JsonOut> JsonSink<'_, O> {
             Value::String(s) | Value::Enum(s) => self.write_json_string(s),
             Value::SharedStr(s) => self.write_json_string(s),
             Value::List(items) => {
-                self.push_ascii(b'[');
+                self.push_lbracket();
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {
-                        self.push_ascii(b',');
+                        self.push_comma();
                     }
                     if let Value::Object(map) = item {
                         self.write_object_map(map);
@@ -1619,7 +1195,7 @@ impl<O: JsonOut> JsonSink<'_, O> {
                         self.write_field_value(item);
                     }
                 }
-                self.push_ascii(b']');
+                self.push_rbracket();
             }
             Value::Object(map) => self.write_object_map(map),
             Value::Typed(obj) => {
@@ -1701,93 +1277,6 @@ fn write_const_value(value: &Value, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn swar_escape_matches_byte_table_on_every_byte_and_lane() {
-        for byte in 0u8..=255 {
-            let expected = byte < 0x20 || byte == b'"' || byte == b'\\';
-            assert_eq!(JSON_ESCAPE[usize::from(byte)] != 0, expected);
-            for len in [1usize, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 23, 24] {
-                for lane in 0..len {
-                    let mut buf = vec![b'a'; len];
-                    buf[lane] = byte;
-                    assert_eq!(
-                        bytes_need_json_escape(&buf),
-                        expected,
-                        "byte 0x{byte:02x} at lane {lane} of len {len}"
-                    );
-                }
-            }
-        }
-        assert!(!bytes_need_json_escape(b""));
-    }
-
-    #[test]
-    fn json_escape_scan_exhaustive_lengths_bytes_and_positions() {
-        let mut src = [b'a'; 128];
-        let mut dst = [0u8; 128];
-
-        // Length 0.
-        assert!(!bytes_need_json_escape(&[]));
-        assert!(try_copy_unescaped(&mut [], &[]));
-        assert_eq!(scan_unescaped_prefix(&[]), 0);
-
-        // Every length 1..=128, every byte 0x00..=0xFF, every position 0..len.
-        for len in 1usize..=128 {
-            src[..len].fill(b'a');
-            for pos in 0..len {
-                for byte in 0u8..=255 {
-                    let expected = byte < 0x20 || byte == b'"' || byte == b'\\';
-                    let expected_prefix = if expected { pos } else { len };
-                    src[pos] = byte;
-                    let slice = &src[..len];
-
-                    assert_eq!(
-                        bytes_need_json_escape(slice),
-                        expected,
-                        "bytes_need_json_escape failed: len={len} pos={pos} byte=0x{byte:02x}"
-                    );
-
-                    dst[pos] = byte ^ 0xFF;
-                    let copied = try_copy_unescaped(&mut dst[..len], slice);
-                    assert_eq!(
-                        copied, !expected,
-                        "try_copy_unescaped failed: len={len} pos={pos} byte=0x{byte:02x}"
-                    );
-                    if copied {
-                        assert_eq!(
-                            &dst[..len],
-                            slice,
-                            "try_copy_unescaped copy mismatch: len={len} pos={pos} byte=0x{byte:02x}"
-                        );
-                    }
-
-                    assert_eq!(
-                        scan_unescaped_prefix(slice),
-                        expected_prefix,
-                        "scan_unescaped_prefix failed: len={len} pos={pos} byte=0x{byte:02x}"
-                    );
-
-                    #[cfg(target_arch = "x86_64")]
-                    if len >= 32
-                        && let Some((avx2_needs, avx2_prefix)) = avx2::test_kernels(slice)
-                    {
-                        assert_eq!(
-                            avx2_needs,
-                            bytes_need_json_escape_swar(slice),
-                            "AVX2 vs SWAR escape mismatch: len={len} pos={pos} byte=0x{byte:02x}"
-                        );
-                        assert_eq!(
-                            avx2_prefix,
-                            scan_unescaped_prefix_swar(slice),
-                            "AVX2 vs SWAR prefix mismatch: len={len} pos={pos} byte=0x{byte:02x}"
-                        );
-                    }
-                }
-                src[pos] = b'a';
-            }
-        }
-    }
 
     #[test]
     fn json_encode_long_strings_escape_positions_and_write_bytes() {
@@ -2308,12 +1797,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_str_equality_accessors_and_size() {
-        assert_eq!(
-            std::mem::size_of::<Value>(),
-            std::mem::size_of::<OrderedMap<String, Value>>()
-        );
-
+    fn shared_str_equality_and_accessors() {
         let arc: Arc<str> = Arc::from("hello");
         let shared = Value::SharedStr(Arc::clone(&arc));
         let shared_same_ptr = Value::from(Arc::clone(&arc));

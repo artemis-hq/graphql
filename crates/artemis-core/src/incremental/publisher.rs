@@ -222,26 +222,37 @@ enum PassEnd {
     TimedOut,
 }
 
-/// A running incremental unit future, stored directly without a second
-/// `Box::pin` wrapper to tag the completion with its task index.
+/// A running incremental unit future carrying its own task index, stored
+/// directly without a second `Box::pin` wrapper or a parallel `Task` tag.
 enum RunningFuture<'a> {
-    Group(BoxFuture<'a, UnitOutcome<GroupDone<'a>>>),
-    Stream(BoxFuture<'a, UnitOutcome<StreamDone<'a>>>),
+    Group(usize, BoxFuture<'a, UnitOutcome<GroupDone<'a>>>),
+    Stream(usize, BoxFuture<'a, UnitOutcome<StreamDone<'a>>>),
 }
 
 impl<'a> RunningFuture<'a> {
     #[inline]
-    fn poll_task(&mut self, task: Task, cx: &mut Context<'_>) -> Poll<UnitOutcome<Done<'a>>> {
-        match (self, task) {
-            (Self::Group(fut), Task::Group(g)) => fut
-                .as_mut()
-                .poll(cx)
-                .map(|out| out.map(|d| Done::Group(g, d))),
-            (Self::Stream(fut), Task::Stream(s)) => fut
-                .as_mut()
-                .poll(cx)
-                .map(|out| out.map(|d| Done::Stream(s, d))),
-            _ => unreachable!("RunningFuture kind always matches its Task"),
+    fn task(&self) -> Task {
+        match self {
+            Self::Group(g, _) => Task::Group(*g),
+            Self::Stream(s, _) => Task::Stream(*s),
+        }
+    }
+
+    #[inline]
+    fn poll_task(&mut self, cx: &mut Context<'_>) -> Poll<UnitOutcome<Done<'a>>> {
+        match self {
+            Self::Group(g, fut) => {
+                let g = *g;
+                fut.as_mut()
+                    .poll(cx)
+                    .map(|out| out.map(|d| Done::Group(g, d)))
+            }
+            Self::Stream(s, fut) => {
+                let s = *s;
+                fut.as_mut()
+                    .poll(cx)
+                    .map(|out| out.map(|d| Done::Stream(s, d)))
+            }
         }
     }
 }
@@ -949,7 +960,7 @@ impl<'a> Graph<'a> {
                     StepResult::Ready(out) => Ok(out.map(|d| Done::Group(g, d))),
                     StepResult::Pending(mut fut) => match fut.as_mut().poll(cx) {
                         Poll::Ready(out) => Ok(out.map(|d| Done::Group(g, d))),
-                        Poll::Pending => Err(RunningFuture::Group(fut)),
+                        Poll::Pending => Err(RunningFuture::Group(g, fut)),
                     },
                 }
             }
@@ -967,11 +978,11 @@ impl<'a> Graph<'a> {
                         if was_sync {
                             // `start_stream_batch` already polled the underlying
                             // `ItemStream` with `cx` and got `Poll::Pending`.
-                            Err(RunningFuture::Stream(fut))
+                            Err(RunningFuture::Stream(s, fut))
                         } else {
                             match fut.as_mut().poll(cx) {
                                 Poll::Ready(out) => Ok(out.map(|d| Done::Stream(s, d))),
-                                Poll::Pending => Err(RunningFuture::Stream(fut)),
+                                Poll::Pending => Err(RunningFuture::Stream(s, fut)),
                             }
                         }
                     }
@@ -981,7 +992,7 @@ impl<'a> Graph<'a> {
     }
 }
 
-type Running<'a> = Vec<(Task, RunningFuture<'a>)>;
+type Running<'a> = Vec<RunningFuture<'a>>;
 
 /// Poll every running unit once, moving the results of those that committed
 /// from `running` to `done`. Stops at the first unit that timed out.
@@ -992,8 +1003,7 @@ fn poll_running<'a>(
 ) -> PassEnd {
     let mut i = 0;
     while i < running.len() {
-        let (task, fut) = &mut running[i];
-        match fut.poll_task(*task, cx) {
+        match running[i].poll_task(cx) {
             Poll::Ready(outcome) => {
                 drop(running.remove(i));
                 match outcome {
@@ -1258,7 +1268,7 @@ pub(crate) async fn publish<'a>(
                     match graph.start_and_poll_task(op, task, cx) {
                         Ok(UnitOutcome::Committed(output)) => done_buf.push(output),
                         Ok(UnitOutcome::TimedOut) => return Poll::Ready(PassEnd::TimedOut),
-                        Err(fut) => running.push((task, fut)),
+                        Err(fut) => running.push(fut),
                     }
                 }
                 Poll::Ready(PassEnd::Committed)
@@ -1270,7 +1280,7 @@ pub(crate) async fn publish<'a>(
                 return end_cancelled(commit_phase, cancellation, &mut graph);
             }
             if !running.is_empty() {
-                running.retain(|(task, _)| graph.task_live(*task));
+                running.retain(|fut| graph.task_live(fut.task()));
             }
         }
         if !graph.has_next() {
@@ -1331,7 +1341,7 @@ pub(crate) async fn publish<'a>(
         // Drop the work of everything cancelled meanwhile (and its async
         // item streams) right away.
         if !running.is_empty() {
-            running.retain(|(task, _)| graph.task_live(*task));
+            running.retain(|fut| graph.task_live(fut.task()));
         }
     }
 }

@@ -304,7 +304,6 @@ pub(crate) async fn execute_single_uninstrumented<'s>(
         ExecutionId::NONE,
         false,
         false,
-        false,
         0,
         0,
     )

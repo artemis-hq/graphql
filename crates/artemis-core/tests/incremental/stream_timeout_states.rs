@@ -15,13 +15,15 @@ use artemis_core::{
 };
 use futures_core::Stream;
 
-use crate::common::{TokioTimer, sleep_past_deadline};
+use crate::common::{
+    DropCancelObserver, ObserveCancelOnCancelHook, TokioTimer, sleep_past_deadline,
+};
 
 /// Deadline for tests that cross it on purpose with [`sleep_past_deadline`].
 ///
 /// It is long enough that building the schema and reaching the sleep cannot
 /// cross it first on a loaded machine; each test then waits out the rest.
-const REACHABLE_DEADLINE: Duration = Duration::from_millis(500);
+const REACHABLE_DEADLINE: Duration = Duration::from_millis(150);
 
 struct SlowEndHook {
     events: Arc<Mutex<Vec<&'static str>>>,
@@ -134,36 +136,6 @@ async fn st1_deadline_expiring_during_on_request_end_preserves_last_deferred_pay
         1,
         "terminal completed entry must be preserved"
     );
-}
-
-struct ObserveCancelOnCancelHook {
-    hook_saw_cancelled: Arc<AtomicBool>,
-}
-
-impl Instrumentation for ObserveCancelOnCancelHook {
-    fn on_request_start(&self, _ctx: &mut RequestContext<'_>) -> RequestAction {
-        RequestAction::Continue
-    }
-
-    fn on_request_cancelled(&self, ctx: &RequestEndContext<'_>) {
-        let cancelled = ctx
-            .data()
-            .get::<Cancellation>()
-            .is_some_and(Cancellation::is_cancelled);
-        self.hook_saw_cancelled.store(cancelled, Ordering::SeqCst);
-    }
-}
-
-struct DropCancelObserver {
-    cancel: Cancellation,
-    saw_cancelled: Arc<AtomicBool>,
-}
-
-impl Drop for DropCancelObserver {
-    fn drop(&mut self) {
-        self.saw_cancelled
-            .store(self.cancel.is_cancelled(), Ordering::SeqCst);
-    }
 }
 
 #[tokio::test(start_paused = true)]

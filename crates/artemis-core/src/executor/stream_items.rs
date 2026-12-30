@@ -13,8 +13,9 @@ use super::complete::{
     push_non_null_error, run_pure_detached_items, run_single_detached_item,
 };
 use super::fields::{
-    FieldStep, HybridStep, PendingListDetached, execute_compiled_fields_hybrid_owned_raw,
-    execute_compiled_fields_hybrid_typed_raw, execute_compiled_fields_step, execute_field_step,
+    FieldStep, HybridStep, ObjectExecArgs, PendingListDetached,
+    execute_compiled_fields_hybrid_owned_raw, execute_compiled_fields_hybrid_typed_raw,
+    execute_compiled_fields_step, execute_field_step,
 };
 use super::path::{
     ActivePathBuf, ExecCtx, ExecPath, FieldOutcome, NullBubble, PathNode, StepResult, ValueInput,
@@ -106,7 +107,7 @@ impl<'a> CompiledItemPlan<'a> {
                     });
                     precoerce_compiled_args(ctx, &mut collected);
                     precompile_object_children(ctx, &mut collected, 8);
-                    let mode = classify_owned_parent_mode(&collected, ctx.has_field_hooks);
+                    let mode = classify_owned_parent_mode(&collected, ctx.has_field_hooks());
                     let all_leaves = is_all_leaves(&collected);
                     let has_custom = has_any_custom_resolver(&collected);
                     let shared_keys = LazySharedKeys::for_fields(&collected);
@@ -459,7 +460,7 @@ pub(super) fn complete_stream_items_inner<'a>(
     }
 
     let saved = saved_segments(path);
-    let mut active_buf = if ctx.has_field_hooks
+    let mut active_buf = if ctx.has_field_hooks()
         || (raw.len() > 1
             && matches!(
                 plan.0,
@@ -549,7 +550,7 @@ pub(super) fn complete_stream_items_inner<'a>(
             let mut first_failed: Option<usize> = None;
             let mut pending = PendingStreamItems::None;
             let use_flat_detached =
-                matches!(mode, OwnedParentMode::HybridCustomAndDefault) && !ctx.has_field_hooks;
+                matches!(mode, OwnedParentMode::HybridCustomAndDefault) && !ctx.has_field_hooks();
             let raw_len = raw.len();
             for (i, slot) in raw.iter_mut().enumerate() {
                 if ctx.is_cancelled() {
@@ -567,26 +568,15 @@ pub(super) fn complete_stream_items_inner<'a>(
                 let item_local = item_local_owned.as_ref().unwrap_or(local);
                 let abs_idx = start_index + i;
                 if use_flat_detached && matches!(item, Value::Object(_) | Value::Typed(_)) {
+                    let exec =
+                        ObjectExecArgs::new(ctx, object_type, collected, shared_keys, item_local);
                     let hybrid = loop_path.with_index(abs_idx, |item_path| match item {
                         Value::Object(parent_map) => execute_compiled_fields_hybrid_owned_raw(
-                            ctx,
-                            object_type,
-                            parent_map,
-                            collected,
-                            shared_keys,
-                            hints,
-                            item_path,
-                            item_local,
+                            exec, parent_map, hints, item_path,
                         ),
-                        Value::Typed(parent_arc) => execute_compiled_fields_hybrid_typed_raw(
-                            ctx,
-                            object_type,
-                            parent_arc,
-                            collected,
-                            shared_keys,
-                            item_path,
-                            item_local,
-                        ),
+                        Value::Typed(parent_arc) => {
+                            execute_compiled_fields_hybrid_typed_raw(exec, parent_arc, item_path)
+                        }
                         _ => unreachable!(),
                     });
                     match hybrid {
@@ -624,16 +614,12 @@ pub(super) fn complete_stream_items_inner<'a>(
                         return StepResult::Ready(Ok(Value::Null));
                     }
                     execute_compiled_fields_step(
-                        ctx,
-                        object_type,
+                        ObjectExecArgs::new(ctx, object_type, collected, shared_keys, item_local),
                         ValueInput::Owned(item),
-                        collected,
-                        shared_keys,
                         *mode,
                         *all_leaves,
                         hints,
                         item_path,
-                        item_local,
                         false,
                     )
                 });
@@ -955,7 +941,7 @@ pub(crate) fn delegate_field_step<'a>(
         cf.nodes.push(node);
     }
     let saved = saved_segments(parent_path);
-    let step = if ctx.has_field_hooks {
+    let step = if ctx.has_field_hooks() {
         let mut active = ActivePathBuf::from_saved(&saved);
         active.push_field(response_name);
         let mut exec_path = ExecPath::Active(&mut active);
@@ -1018,7 +1004,7 @@ pub(crate) fn delegate_complete_value_step<'a>(
     value: Value,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
     let saved = saved_segments(path);
-    if ctx.has_field_hooks {
+    if ctx.has_field_hooks() {
         let mut active = ActivePathBuf::from_saved(&saved);
         let mut exec_path = ExecPath::Active(&mut active);
         complete_value_step(

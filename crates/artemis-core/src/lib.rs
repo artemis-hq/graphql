@@ -49,6 +49,7 @@ pub mod incremental;
 pub mod instrumentation;
 pub mod introspection;
 pub mod json;
+mod json_scan;
 pub mod local_context;
 pub mod lookahead;
 pub mod map;

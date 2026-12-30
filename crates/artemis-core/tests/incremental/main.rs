@@ -15,6 +15,7 @@ mod equivalence;
 mod fast_path_regressions;
 mod harness;
 mod null_propagation_siblings;
+mod publisher_hooks;
 mod random;
 mod resolver_registry;
 mod stream_items_states;

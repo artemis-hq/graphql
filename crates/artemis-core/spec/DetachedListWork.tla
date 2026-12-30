@@ -9,13 +9,11 @@
 \*     `finalize_list_mixed_detached`, `finalize_list_detached`
 \*   - `src/executor/stream_items.rs`: `PendingStreamItems::shape`,
 \*     `complete_stream_items_inner`, `await_stream_items_pending`
-\*   - `src/executor/fields.rs`: `PendingObjectFields::push_detached`
+\*   - `src/executor/fields/`: `PendingObjectFields::push_detached`
 \*   - `src/executor/wrapped.rs`: `ObjectResult`, `ResultSlot`
 \*
-\* `DispatchStrategy(sh)` mirrors `detached_dispatch_strategy` (5/5 rows), pinned
-\* by `executor::complete::tests::detached_dispatch_strategy_agrees_with_spec_on_every_shape`.
-\* `StageTransition(p, ev)` mirrors `detached_stage_transition` (25/25 pairs), pinned
-\* by `executor::complete::tests::detached_stage_transition_agrees_with_spec_on_every_pair`.
+\* `DispatchStrategy(sh)` mirrors `detached_dispatch_strategy` (5/5 rows).
+\* `StageTransition(p, ev)` mirrors `detached_stage_transition` (25/25 pairs).
 EXTENDS Sequences, Naturals
 
 Entries == {"Complete", "Stream"}

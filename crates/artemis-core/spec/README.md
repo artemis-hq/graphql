@@ -14,8 +14,7 @@ This directory holds TLA+ specifications for the explicit state machines in
   exact 8-triple decision table of `next_field_dispatch`, pinned by
   `instrumentation::runners::tests::next_field_dispatch_agrees_with_spec_on_every_triple`;
   `WrappedListTransition(p, ev)` is the exact 36-pair transition table of
-  `wrapped_list_transition`, pinned by
-  `executor::wrapped::tests::wrapped_list_transition_agrees_with_spec_on_every_pair`.
+  `wrapped_list_transition`.
   `FieldLayerStep::{Ready, Pending}` makes `(Ready, Some(DeferredFieldEnds))`
   unrepresentable, `ObjectResult::{Building, BuildingKeyed, Bubbled}` + `ResultSlot::{Active,
   Discarded}` replace the `DISCARDED_SLOT = usize::MAX` sentinel, and
@@ -282,17 +281,18 @@ This directory holds TLA+ specifications for the explicit state machines in
   agreement checks live in `tests/hooks/persisted_states.rs`.
 - [`PersistedOperations.tla`](PersistedOperations.tla) models
   `PersistedOperations`'s explicit 5-variant `PersistedMode` enum, pure
-  decision and lifecycle tables (`decide_request_plan`,
-  `resolve_registration_plan`, `carried_decision_action`,
+  decision and lifecycle tables (`PersistedOperations::decide_parts`,
+  `PersistedOperations::resolve_registration`, `carried_decision_action`,
   `validate_stage_action`, `validate_commit_action`), `CarriedDecision` +
   `CarriedFingerprint` reuse across hostile outer `on_request_start`
   mutations, and deferred validation commit (`DeferredValidateCommits` in
   `src/persisted.rs` and `run_validate_chain` in
   `src/instrumentation/runners.rs`) across `TrustedRuntime::Manifest`
   `OnceLock` slots and bounded APQ caches. All five tables are mirrored
-  row-for-row (80 + 20 + 8 + 12 + 6 = 126 rows), and `decide_request_plan`
-  (80 rows) is exhaustively pinned by
-  `persisted::state_machine_tests::decide_request_plan_agrees_with_spec_on_every_row`. It checks that `apq_not_supported` rejects
+  row-for-row (80 + 20 + 8 + 12 + 6 = 126 rows), and `decide_parts`
+  (80 rows) is exhaustively checked by
+  `persisted::state_machine_tests::decide_parts_matches_the_spec_on_every_request_shape`.
+  It checks that `apq_not_supported` rejects
   `documentId` even when `query` is present
   (`NotSupportedRejectsDocIdWithQuery`), trusted manifest entries are never
   duplicated into APQ (`TrustedEntryNeverDuplicatedInApq`) and warm manifest
@@ -315,9 +315,7 @@ This directory holds TLA+ specifications for the explicit state machines in
   admission state machine (`InsertTransition(p, ev)`, exact 60-pair table of
   `insert_transition`), the two-step `on_evict` -> `on_insert` observer
   notification guard (`NotifyTransition(p, ev)`, exact 16-pair table of
-  `notify_transition`, all three pinned by
-  `cache::tests::notify_transition_agrees_with_spec_on_every_pair` and
-  `cache::tests::cache_insert_gate_and_insert_transition_agree_with_spec_on_every_pair`),
+  `notify_transition`),
   the open-addressing table that is also the CLOCK ring, its growth, cluster
   repair after a removal, single- and multi-victim CLOCK eviction (excluding
   a resident key during a weight-increasing update so it never self-evicts or
@@ -385,11 +383,11 @@ This directory holds TLA+ specifications for the explicit state machines in
   tests live in `tests/local_context/states.rs` and
   `crates/artemis-server/tests/core_features/local_context_states.rs`.
 - [`StreamLocal.tla`](StreamLocal.tla) models `@stream` list splitting and
-  batch continuation with `LocalContext` (`src/incremental/exec.rs`,
+  batch continuation with `LocalContext` (`src/incremental/exec/`,
   `src/incremental/publisher.rs`). `SplitPlan(mode, prefix, tail)` is the exact
   12-row transition table of `stream_split_plan` and
   `BatchTransition(srcKind, ev)` is the exact 36-pair transition table of
-  `stream_batch_transition` (`src/incremental/exec.rs`).
+  `stream_batch_transition` (`src/incremental/exec/`).
   `StreamRecord::source` is a non-optional `StreamSource` (`Empty | Sync |
   SyncScoped | Async`), and `BatchEnd::More(Box<StreamRecord>)` owns the live
   continuation so `Exhausted` and `Failed` drop the record and any `ItemStream`
@@ -410,10 +408,9 @@ This directory holds TLA+ specifications for the explicit state machines in
 - [`StreamBatchHandoff.tla`](StreamBatchHandoff.tla) models the single-owner
   handoff of `Box<StreamRecord>` and hook/response reconciliation across
   `run_execute_chain(...).await` in `run_stream_batch_instrumented`
-  (`src/incremental/exec.rs`) and `Graph::stream_done`
+  (`src/incremental/exec/`) and `Graph::stream_done`
   (`src/incremental/publisher.rs`). `HandoffTransition(p, ev)` is the exact
-  66-pair transition table of `stream_batch_handoff_transition`, pinned by
-  `incremental::exec::tests::stream_batch_handoff_transition_agrees_with_spec_on_every_pair`.
+  66-pair transition table of `stream_batch_handoff_transition`.
   A single `Mutex<StreamBatchHandoff>` (`Pending(Box<StreamRecord>) |
   Running(StreamSourceKind) | CompletedMore { record, records } |
   CompletedExhausted { stream_path, start_index, records } |
@@ -446,7 +443,7 @@ This directory holds TLA+ specifications for the explicit state machines in
 - [`IncrementalExecuteHandoff.tla`](IncrementalExecuteHandoff.tla) models the
   single-owner handoff of `Vec<NewRecord>` and response/data reconciliation
   across `run_execute_chain(...).await` in `run_initial` and
-  `run_group_instrumented` (`src/incremental/exec.rs`,
+  `run_group_instrumented` (`src/incremental/exec/`,
   `src/incremental/publisher.rs`). `HandoffTransition(p, ev)` is the exact
   28-pair transition table of `execute_handoff_transition`.
   `IncrementalExecuteHandoff` (`Pending | Running | Completed(Vec<NewRecord>) |
@@ -497,10 +494,10 @@ This directory holds TLA+ specifications for the explicit state machines in
   `resolver_entry_transition` in `src/resolver.rs`), per-request override
   precedence under `@stream` (`ResolvedLookup`, `resolve_stream_lookup` in
   `src/resolver.rs`, `TypeResolvers::resolve_for_stream` in `src/executor/path.rs`,
-  and `incremental/exec.rs`), and `ServerBuilder::apply_wirings` wrapping a
+  and `incremental/exec/`), and `ServerBuilder::apply_wirings` wrapping a
   `ListStream` field (`crates/artemis-server/src/builder/`). Previously,
   `ResolverRegistry` stored `fields` and `list_streams` as two separate maps,
-  and `incremental/exec.rs` looked up `list_stream` with
+  and `incremental/exec/` looked up `list_stream` with
   `req.get_list_stream().or_else(|| schema.get_list_stream())` independently
   of `req.get_field()`. Both are now unified into a single
   `OrderedMap<String, OrderedMap<String, FieldEntry>>` map written exclusively
@@ -525,15 +522,14 @@ This directory holds TLA+ specifications for the explicit state machines in
   (`src/headers.rs`, `src/resolver.rs`, `crates/artemis-federation/src/entity.rs`),
   and incremental execution unit signaling (`ExecutionInfo::is_incremental_followup`
   in `src/instrumentation/`, `run_initial_body` / `run_group_instrumented`
-  / `run_stream_batch_instrumented` in `src/incremental/exec.rs`, and
+  / `run_stream_batch_instrumented` in `src/incremental/exec/`, and
   `PayloadBuilder::initial` in `src/incremental/wire.rs`). `SessionTransition`
   mirrors `cache_control_transition` across all 12 `(CacheControlPhase,
   CacheControlEvent)` pairs, `HeaderMergeTransition` mirrors
   `header_merge_transition` across all 6 `(HeaderMergePhase, HeaderMergeEvent)`
   pairs, `HeaderEmitDecision` mirrors `header_emit_decision` across all 12
   `(HeaderMergePhase, bool, bool)` triples, and `HintTransition` mirrors
-  `hint_transition` across all 9 `(HintPhase, HintEvent)` pairs (pinned by
-  `cache_control::tests::hint_transition_agrees_with_spec_on_every_pair`).
+  `hint_transition` across all 9 `(HintPhase, HintEvent)` pairs.
   Previously, `CacheControlState` stored one unkeyed `active: AtomicBool`
   (`Relaxed`) and one shared `Mutex<CacheControlTracker>` per request,
   `ResolveContext::set_cache_hint` and `record_entity_cache_hint` passed
@@ -571,7 +567,7 @@ This directory holds TLA+ specifications for the explicit state machines in
   `ResponseHeaderSink`, and `ResponseHeadersHandle` (`HeaderValidity`,
   `HeaderWriteAction`, `header_entry_decision`, `SinkPhase`, `SinkEvent`,
   `SinkAction`, `sink_transition`, `SinkStorage` in `src/headers.rs`) together
-  with `run_initial_body`'s header draining in `src/incremental/exec.rs`.
+  with `run_initial_body`'s header draining in `src/incremental/exec/`.
   `EntryDecision(op, valid)` mirrors `header_entry_decision` across all 4
   `(HeaderOp, HeaderValidity)` pairs and `SinkTransition(p, ev)` mirrors
   `sink_transition` across all 21 `(SinkPhase, SinkEvent)` pairs.
@@ -595,7 +591,8 @@ This directory holds TLA+ specifications for the explicit state machines in
   `CancelHandoff`), and `StdSleep` + `StdTimerSlot` + `StdTimer`
   (`SleepPhase`, `SleepEvent`, `SleepAction`, `sleep_transition`).
   `CancelTransition` (6 pairs), `TimeoutTransition` (18 pairs), and
-  `SleepTransition` (12 pairs) mirror those functions row by row. It checks
+  `SleepTransition` (12 pairs) mirror those functions row by row, except the 3
+  `InnerPanic` pairs, which Rust handles by drop order alone. It checks
   monotonic `is_cancelled()` (`IsCancelledMonotonic`), that a disarmed guard
   never flips to cancelled after the old deadline (`DisarmedNotCancelled`),
   no lost deadline wakeup on `CancelledFuture` (`NoLostDeadlineWakeup`),
@@ -613,8 +610,7 @@ This directory holds TLA+ specifications for the explicit state machines in
   built-in timer (`WorkerPhase`, `WorkerEvent`, `WorkerAction`,
   `worker_transition`, `StdTimer` in `src/timeout.rs`): the environment picks
   whether each spawn succeeds and which wakers panic. `WorkerTransition`
-  (6 pairs) mirrors `worker_transition`, pinned by
-  `timeout::tests::worker_transition_matches_the_spec_table`. It checks that the
+  (6 pairs) mirrors `worker_transition`. It checks that the
   recorded phase never lies about the thread (`PhaseMatchesThread`), that a
   sleep which returned `Pending` has a live worker (`PendingHasWorker`), and
   that every armed sleep is woken unless dropped (`ArmedIsWoken`). 4,248 distinct states (depth 11)
@@ -662,7 +658,7 @@ This directory holds TLA+ specifications for the explicit state machines in
   `ExecuteCommit` / `ExecuteOutcome` in `src/executor/timed.rs`;
   `run_execute_chain` in `src/instrumentation/runners.rs`; `NextExecute::run`
   with non-optional `&ExecuteCommit` in `src/instrumentation/next.rs`;
-  `UnitOutcome` in `src/incremental/exec.rs`; `publish` / `PublishOutcome` in
+  `UnitOutcome` in `src/incremental/exec/`; `publish` / `PublishOutcome` in
   `src/incremental/publisher.rs`; and `response_stream` in
   `src/incremental/mod.rs`). `PublishCommitTransition(p, ev)` mirrors
   `publish_commit_transition` across all 28 `(PublishCommitPhase,
@@ -746,14 +742,12 @@ This directory holds TLA+ specifications for the explicit state machines in
   `src/executor/complete.rs`; `PendingStreamItems::shape`,
   `complete_stream_items_inner`, and `await_stream_items_pending` in
   `src/executor/stream_items.rs`; `PendingObjectFields::push_detached` in
-  `src/executor/fields.rs`; `ObjectResult` and `ResultSlot` in
+  `src/executor/fields/`; `ObjectResult` and `ResultSlot` in
   `src/executor/wrapped.rs`).
   `DispatchStrategy(sh)` is the exact 5-row table of
-  `detached_dispatch_strategy`, pinned by
-  `executor::complete::tests::detached_dispatch_strategy_agrees_with_spec_on_every_shape`;
+  `detached_dispatch_strategy`;
   `StageTransition(p, ev)` is the exact 25-pair transition table of
-  `detached_stage_transition`, pinned by
-  `executor::complete::tests::detached_stage_transition_agrees_with_spec_on_every_pair`.
+  `detached_stage_transition`.
   It checks transition validity (`NoInvalidTransition`), list-index error
   ordering across `Complete` and `Stream` (`ErrorOrderMatchesListIndex`),
   Stage-2 `DataLoader` wave coalescing in mixed detached + pending mode
@@ -767,9 +761,8 @@ This directory holds TLA+ specifications for the explicit state machines in
   `CollectStreamFuture`, `collect_with_cancellation`, and `drain_ready`
   (`CollectPhase`, `CollectEvent`, `CollectAction`, `collect_transition`,
   `CollectState`, `DrainOutcome` in `src/incremental/list_stream.rs`).
-  `CollectTransition(p, ev)` is the exact 30-pair transition table of
-  `collect_transition`, pinned by
-  `incremental::list_stream::tests::collect_transition_agrees_with_spec_on_every_pair`.
+  `CollectTransition(p, ev)` has 30 pairs: the 27 of `collect_transition` plus 3
+  for `PanicUnwind`, which Rust handles by ownership alone.
   `CollectState::{AwaitingStream, Polling, Done}` replaces the hand-rolled
   `std::future::poll_fn` closure (and the double-boxed `async move` around
   `ListStreamFuture::Pending`), advancing via
@@ -805,14 +798,13 @@ This directory holds TLA+ specifications for the explicit state machines in
   `hybrid_borrowed_checks_cancellation`, `HybridPhase1`, `HybridPhase2`,
   `Phase1Errors`, `HybridStep`, `PendingListDetached`, `fill_pending_slots`,
   `finalize_pending_futures`, and `finalize_pending_object_results` in
-  `src/executor/fields.rs`, reusing `ObjectResult` / `ResultSlot` from
+  `src/executor/fields/`, reusing `ObjectResult` / `ResultSlot` from
   `src/executor/wrapped.rs` and feeding `finish_detached_item_object` /
   `PureDetachedFuture` in `src/executor/complete.rs` and
   `complete_stream_items_inner` / `delegate_field_step` in
   `src/executor/stream_items.rs`).
   `PendingFieldsTransition` (8 pairs), `HybridQueueTransition` (30 pairs), and
-  `HybridExecTransition` (35 pairs) are pinned row-for-row by
-  `executor::fields::staging_state_tests`. Embedding `PendingDetachedField`
+  `HybridExecTransition` (35 pairs) mirror the Rust tables row-for-row. Embedding `PendingDetachedField`
   directly on `FieldStep::PendingDetached`, `PendingObjectFields::OneDetached`,
   and `HybridCustomQueue::{OneDetached, ManyWithDetached}` (alongside the
   inline compact slot `HybridCustomQueue::OneCompact`) eliminates all
@@ -837,15 +829,14 @@ This directory holds TLA+ specifications for the explicit state machines in
   Phase-1 queue/error draining after Phase 2 (`QueueDrainedAfterPhase2`). 724
   distinct states (depth 9) with `MaxFields = 2` (also checked at
   `MaxFields = 3`: 1,719 distinct states, depth 11), all 12 probes reached.
-  Regression tests live in `executor::fields::staging_state_tests` and
+  Regression tests live in `executor::fields::staging::staging_state_tests` and
   `tests/regressions/object_field_staging.rs`.
 - [`ResolveFuture.tla`](ResolveFuture.tla) models `ResolveFuture` and
   `ResolveStep` (`ResolveFutureState::{Ready, Pending, Done}`,
   `ResolveFuturePhase`, `ResolveFutureEvent`, `ResolveFutureAction`,
   `resolve_future_transition`, `Future::poll`, `into_step`, `map`, and `Drop`
   in `src/resolver.rs`). `Transition(p, ev)` is the exact 21-pair transition
-  table of `resolve_future_transition`, pinned by
-  `resolver::resolve_future_state_tests::resolve_future_transition_agrees_with_spec_on_every_pair`.
+  table of `resolve_future_transition`.
   Making `ResolveFuture` an opaque newtype over `ResolveFutureState` prevents
   resolvers from ever constructing `Done`, keeps `size_of::<ResolveFuture>() ==
   size_of::<ResolveStep>()` (zero discriminant bloat), provides zero-allocation
@@ -965,7 +956,7 @@ code or in the model.
   `StreamSource`, `StreamRecord`, `BatchEnd`, `pull_sync_source`,
   `pull_async_ready`, `finish_stream_batch`, `start_stream_batch`,
   `run_stream_batch`, `run_stream_batch_body`, or `complete_list` in
-  `src/incremental/exec.rs` (or `Graph::stream_done` in
+  `src/incremental/exec/` (or `Graph::stream_done` in
   `src/incremental/publisher.rs`) change (rerun `StreamLocal.tla`,
   and `tests/local_context/stream.rs`).
 - `StreamBodyEndKind`, `StreamResponseDataKind`, `StreamResponseErrorsKind`,
@@ -973,7 +964,7 @@ code or in the model.
   `StreamBatchHandoffAction`, `stream_batch_handoff_transition`,
   `StreamBatchHandoff`, `StreamDeliveredItems`, `StreamDone`,
   `split_terminal_errors`, `run_stream_batch_body`, or
-  `run_stream_batch_instrumented` in `src/incremental/exec.rs`,
+  `run_stream_batch_instrumented` in `src/incremental/exec/`,
   `Graph::stream_done` in `src/incremental/publisher.rs`, or
   `run_execute_chain` / `NextExecute::run` in `src/instrumentation/` change
   (rerun `StreamBatchHandoff.tla`, `StreamLocal.tla`, and
@@ -982,7 +973,7 @@ code or in the model.
   `ExecuteHandoffEvent`, `ExecuteHandoffAction`, `execute_handoff_transition`,
   `IncrementalExecuteHandoff`, `filter_reachable_records`, `record_reachable`,
   `run_initial`, `run_initial_body`, `run_group_instrumented`, or `GroupDone`
-  in `src/incremental/exec.rs`, or `Graph::group_done` / `publish` initial
+  in `src/incremental/exec/`, or `Graph::group_done` / `publish` initial
   emission in `src/incremental/publisher.rs` change (rerun
   `IncrementalExecuteHandoff.tla` and `tests/incremental/execute_handoff.rs`).
 - `RootEventMode`, `EventTreeShape`, `EventLocalPlan`, `event_local_plan`,
@@ -996,7 +987,7 @@ code or in the model.
   `resolver_entry_transition`, `ResolvedLookup`, `resolve_stream_lookup`, or
   `ResolverRegistry::insert_field_entry` in `src/resolver.rs`,
   `TypeResolvers::resolve_for_stream` in `src/executor/path.rs`, `@stream` resolver
-  lookup in `src/incremental/exec.rs`, or `apply_wirings` in
+  lookup in `src/incremental/exec/`, or `apply_wirings` in
   `crates/artemis-server/src/builder/` change (rerun `ResolverRegistry.tla`,
   `resolver::resolver_registry_state_tests`,
   `tests/incremental/resolver_registry.rs`, and
@@ -1014,7 +1005,7 @@ code or in the model.
   `crates/artemis-federation/src/entity.rs`,
   `ExecutionInfo::is_incremental_followup` in `src/instrumentation/`,
   `run_initial_body` / `run_group_instrumented` /
-  `run_stream_batch_instrumented` in `src/incremental/exec.rs`, or
+  `run_stream_batch_instrumented` in `src/incremental/exec/`, or
   `PayloadBuilder::initial` in `src/incremental/wire.rs` change (rerun
   `CacheControl.tla`, `cache_control::tests`, and
   `tests/hooks/cache_control_states.rs`).
@@ -1022,7 +1013,7 @@ code or in the model.
   `SinkEvent`, `SinkAction`, `sink_transition`, `SinkStorage`,
   `ResponseHeaders`, `ResponseHeaderSink`, or `ResponseHeadersHandle` in
   `src/headers.rs`, or `run_initial_body` header draining in
-  `src/incremental/exec.rs` change (rerun `ResponseHeaders.tla`,
+  `src/incremental/exec/` change (rerun `ResponseHeaders.tla`,
   `headers::tests`, and
   `tests/hooks/response_headers_states.rs`).
 - `SleepPhase`, `SleepEvent`, `SleepAction`, `sleep_transition`, `StdSleep`,
@@ -1047,7 +1038,7 @@ code or in the model.
   `publish_commit_transition` in `src/incremental/lifecycle.rs`,
   `run_execute_chain` in `src/instrumentation/runners.rs`, `NextExecute::run`
   in `src/instrumentation/next.rs`, `ExecuteCommit` in `src/executor/timed.rs`,
-  `UnitOutcome` / incremental unit runners in `src/incremental/exec.rs`,
+  `UnitOutcome` / incremental unit runners in `src/incremental/exec/`,
   `publish` / `PublishOutcome` in `src/incremental/publisher.rs`, or
   `response_stream` in `src/incremental/mod.rs` change (rerun
   `TimedIncrementalCommit.tla`, `StreamTimeout.tla`, `TimedExecute.tla`,
@@ -1078,12 +1069,11 @@ code or in the model.
   `finish_resolved_saved_async` in `src/executor/complete.rs`,
   `PendingStreamItems` / `complete_stream_items_inner` /
   `await_stream_items_pending` in `src/executor/stream_items.rs`,
-  `PendingObjectFields` in `src/executor/fields.rs`, or `ObjectResult` /
+  `PendingObjectFields` in `src/executor/fields/`, or `ObjectResult` /
   `ResultSlot` in `src/executor/wrapped.rs` change
   (rerun `DetachedListWork.tla`, `executor::complete::tests`, and
   `tests/incremental/stream_items_states.rs`).
-- `PersistedMode`, `PersistedModeKind`, `decide_request_plan`,
-  `resolve_registration_plan`, `carried_decision_action`,
+- `PersistedMode`, `decide_parts`, `resolve_registration`, `carried_decision_action`,
   `validate_stage_action`, `validate_commit_action`, `CarriedDecision`,
   `CarriedFingerprint`, `DeferredValidateCommits`, or `PersistedOperations`
   hooks in `src/persisted.rs` or `run_validate_chain` in
@@ -1104,10 +1094,10 @@ code or in the model.
   `borrowed_checks_cancellation`, `hybrid_borrowed_checks_cancellation`,
   `HybridPhase1`, `HybridPhase2`, `Phase1Errors`, `HybridStep`,
   `PendingListDetached`, `fill_pending_slots`, `finalize_pending_futures`, or
-  `finalize_pending_object_results` in `src/executor/fields.rs`, `ObjectResult`
+  `finalize_pending_object_results` in `src/executor/fields/`, `ObjectResult`
   / `ResultSlot` in `src/executor/wrapped.rs`, or `finish_detached_item_object`
   in `src/executor/complete.rs` change (rerun `ObjectFieldStaging.tla`,
-  `executor::fields::staging_state_tests`, and
+  `executor::fields::staging::staging_state_tests`, and
   `tests/regressions/object_field_staging.rs`).
 - `ResolveFuture`, `ResolveStep`, `ResolveFutureState`,
   `resolve_future_transition`, `Future::poll`, `into_step`, or `map` in
@@ -1330,7 +1320,7 @@ code or in the model.
   `DataLoader` wave scheduling to `DispatchDriver.tla`. Parent representation
   parity, stack-size bounds, `Phase1Errors::Drop` ordering, and cooperative
   cancellation under real `TimeoutFuture` are covered by
-  `executor::fields::staging_state_tests` and
+  `executor::fields::staging::staging_state_tests` and
   `tests/regressions/object_field_staging.rs`.
 - `ResolveFuture.tla` bounds repeated `Poll::Pending` yields to
   `MaxPendingPolls = 2`, `.map(...)` transforms to `MaxMaps = 1`, and hostile

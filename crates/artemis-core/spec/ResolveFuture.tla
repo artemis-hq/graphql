@@ -3,8 +3,7 @@
 \* `crates/artemis-core/src/resolver.rs`.
 \*
 \* `Transition(p, ev)` mirrors `resolve_future_transition` row-for-row across
-\* all 21 `(ResolveFuturePhase, ResolveFutureEvent)` pairs, pinned by
-\* `resolver::resolve_future_state_tests::resolve_future_transition_agrees_with_spec_on_every_pair`.
+\* all 21 `(ResolveFuturePhase, ResolveFutureEvent)` pairs.
 \*
 \* `Future::poll` parks the slot in `Done` (`std::mem::replace`) while it polls
 \* the inner future. `poll` holds `&mut self`, so no other operation can observe

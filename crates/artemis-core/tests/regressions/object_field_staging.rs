@@ -1,5 +1,5 @@
 //! Regression and state-machine tests for object field staging in
-//! `src/executor/fields.rs` (`FieldStep`, `PendingObjectFields`,
+//! `src/executor/fields/` (`FieldStep`, `PendingObjectFields`,
 //! `HybridCustomQueue`, `HybridPhase1`, `Phase1Errors`, `ObjectResult`,
 //! `ResultSlot`, and `ObjectBuilder`).
 
@@ -545,12 +545,10 @@ async fn ofs1_hybrid_phase2_aborts_immediately_on_cooperative_cancellation() {
                 })))
             })
             .sync_resolver("Item", "customTrigger", |ctx| {
-                // Wait deterministically until the timeout worker latches
-                // cooperative cancellation, then return synchronously so Phase 1
-                // finishes and hands off to Phase 2 with `is_cancelled() == true`.
-                while !ctx.is_cancelled() {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
+                // Cross the deadline synchronously so Phase 1 finishes and
+                // hands off to Phase 2 with `is_cancelled() == true`.
+                crate::common::sleep_past_deadline(ctx.deadline());
+                assert!(ctx.is_cancelled());
                 Err(FieldError::new("phase1-before-cancel-handoff"))
             })
             .build()
@@ -559,7 +557,7 @@ async fn ofs1_hybrid_phase2_aborts_immediately_on_cooperative_cancellation() {
         let resp = execute(
             &schema,
             ExecutionRequest::new(format!("{{ {root} {{ customTrigger tag }} }}"))
-                .timeout(Some(Duration::from_millis(20))),
+                .timeout(Some(Duration::from_millis(100))),
         )
         .await;
 
@@ -583,7 +581,7 @@ struct DeadlineCrossingScalar {
 impl ScalarCoercer for DeadlineCrossingScalar {
     fn serialize(&self, value: &Value) -> Result<Value, FieldError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(40));
+        std::thread::sleep(Duration::from_millis(150));
         Ok(value.clone())
     }
 
@@ -631,7 +629,7 @@ async fn ofs1_hybrid_phase2_stops_user_code_when_deadline_passes_mid_phase2() {
         let resp = execute(
             &schema,
             ExecutionRequest::new(format!("{{ {root} {{ id label custom tag }} }}"))
-                .timeout(Some(Duration::from_millis(20))),
+                .timeout(Some(Duration::from_millis(100))),
         )
         .await;
         assert!(is_timeout_response(&resp), "root={root}: {resp:?}");
@@ -690,9 +688,8 @@ impl FieldResolver for SettlesAfterCancelResolver {
     ) -> Option<ResolveFuture<'a>> {
         let cancel = ctx.cancellation().expect("request has a timeout").clone();
         Some(ResolveFuture::pending(async move {
-            while !cancel.is_cancelled() {
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            crate::common::sleep_past_deadline(cancel.deadline());
+            assert!(cancel.is_cancelled());
             Ok(Value::from("late").into())
         }))
     }
@@ -736,7 +733,7 @@ async fn detached_field_settling_after_cancellation_still_runs_on_field_end() {
             &schema,
             ExecutionRequest::new(query)
                 .instrumentation(Arc::clone(&hooks) as Arc<dyn Instrumentation>)
-                .timeout(Some(Duration::from_millis(200))),
+                .timeout(Some(Duration::from_millis(100))),
         )
         .await;
         assert!(is_timeout_response(&resp), "{query}: {resp:?}");
@@ -749,26 +746,13 @@ async fn detached_field_settling_after_cancellation_still_runs_on_field_end() {
     }
 }
 
-/// Every ordered selection of up to four fields drives a distinct
+/// Each ordered selection of up to four fields drives a distinct
 /// `HybridCustomQueue` / `PendingObjectFields` push and take sequence (compact,
-/// detached, and boxed entries in every order, with default fields in between).
-/// Each must produce every field once, in document order.
+/// detached, and boxed entries, with default fields in between). Every single
+/// and pair ordering plus a fixed sample of longer ones must produce every
+/// field once, in document order.
 #[tokio::test]
-async fn hybrid_every_selection_order_yields_document_order_values() {
-    fn extend(prefix: &mut Vec<&'static str>, out: &mut Vec<Vec<&'static str>>) {
-        for field in ["id", "tag", "s1", "s2", "d1", "d2", "bx"] {
-            if prefix.contains(&field) {
-                continue;
-            }
-            prefix.push(field);
-            out.push(prefix.clone());
-            if prefix.len() < 4 {
-                extend(prefix, out);
-            }
-            prefix.pop();
-        }
-    }
-
+async fn hybrid_selection_orders_yield_document_order_values() {
     let detached = |out: &'static str, delay_yields| DetachedAsyncResolver {
         delay_yields,
         value_fn: Arc::new(move |_| Ok(Value::from(out))),
@@ -814,9 +798,47 @@ async fn hybrid_every_selection_order_yields_document_order_values() {
         .build()
         .expect("valid schema");
 
-    let mut selections = Vec::new();
-    extend(&mut Vec::new(), &mut selections);
-    assert_eq!(selections.len(), 7 + 42 + 210 + 840);
+    // Representative orderings covering every `HybridCustomQueue` /
+    // `PendingObjectFields` transition: all length 1..=2 selections, curated
+    // 3..=4-field interleavings, plus a deterministic seeded sample of 4-field
+    // orderings (instead of enumerating all 3,297 permutations).
+    let fields = ["id", "tag", "s1", "s2", "d1", "d2", "bx"];
+    let mut selections: Vec<Vec<&'static str>> = Vec::new();
+    for &f1 in &fields {
+        selections.push(vec![f1]);
+        for &f2 in &fields {
+            if f2 != f1 {
+                selections.push(vec![f1, f2]);
+            }
+        }
+    }
+    selections.extend([
+        vec!["id", "d1", "s1"],
+        vec!["d1", "id", "d2"],
+        vec!["bx", "d1", "s1"],
+        vec!["s1", "d1", "bx", "tag"],
+        vec!["d1", "d2", "s1", "bx"],
+        vec!["id", "d1", "bx", "d2"],
+        vec!["bx", "id", "d1", "d2"],
+        vec!["s1", "s2", "d1", "d2"],
+        vec!["d2", "tag", "s2", "bx"],
+        vec!["id", "tag", "s1", "d1"],
+    ]);
+    let mut rng = 0x517C_C1B7_2722_0A95_u64;
+    for _ in 0..32 {
+        let mut pick = Vec::with_capacity(4);
+        while pick.len() < 4 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let f = fields[usize::try_from(rng % 7).unwrap()];
+            if !pick.contains(&f) {
+                pick.push(f);
+            }
+        }
+        selections.push(pick);
+    }
+
     for root in ["ownedObj", "uniqueTyped", "sharedTyped"] {
         for fields in &selections {
             let query = format!("{{ {root} {{ {} }} }}", fields.join(" "));

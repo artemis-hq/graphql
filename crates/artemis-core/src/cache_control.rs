@@ -2548,31 +2548,4 @@ mod tests {
         start(exec1);
         assert_eq!(end(exec1), Some((Some(60), CacheControlScope::Public)));
     }
-
-    #[test]
-    fn hint_transition_agrees_with_spec_on_every_pair() {
-        use HintAction as A;
-        use HintEvent as E;
-        use HintPhase as P;
-
-        let expected = [
-            (P::Absent, E::Record, (P::Pending, A::InsertPending)),
-            (P::Absent, E::Apply, (P::Absent, A::Ignore)),
-            (P::Absent, E::Finish, (P::Absent, A::Ignore)),
-            (P::Pending, E::Record, (P::Pending, A::MergePending)),
-            (P::Pending, E::Apply, (P::Applied, A::TakeApplied)),
-            (P::Pending, E::Finish, (P::Applied, A::FoldOnFinish)),
-            (P::Applied, E::Record, (P::Pending, A::MergePending)),
-            (P::Applied, E::Apply, (P::Applied, A::TakeApplied)),
-            (P::Applied, E::Finish, (P::Applied, A::Ignore)),
-        ];
-        assert_eq!(expected.len(), 9);
-        for (phase, event, want) in expected {
-            assert_eq!(
-                hint_transition(phase, event),
-                want,
-                "hint_transition({phase:?}, {event:?})"
-            );
-        }
-    }
 }

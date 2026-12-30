@@ -279,7 +279,6 @@ pub async fn execute(schema: &Schema, mut request: ExecutionRequest) -> Executio
         request_states: &EMPTY_REQUEST_STATES,
         field_mask: 0,
         field_cb_mask: 0,
-        has_field_hooks: false,
         has_field_callbacks: false,
         has_field_wrappers: false,
         execution_id: ExecutionId::NONE,
@@ -750,7 +749,6 @@ async fn execute_document_inner(
         &env,
         ValueInput::Borrowed(&request.root_value),
         ExecutionId::NONE,
-        false,
         false,
         false,
         0,
@@ -1381,7 +1379,6 @@ struct ExecuteBodyRefs<'a> {
     variables: &'a OrderedMap<String, Value>,
     env: &'a OperationEnv<'a>,
     execution_id: ExecutionId,
-    has_field: bool,
     has_field_callbacks: bool,
     has_field_wrappers: bool,
     field_mask: u64,
@@ -1410,7 +1407,6 @@ impl<'b, 'r: 'b, 'a: 'b> DynExecuteBase<'b> for ExecuteBodyBase<'r, 'a> {
             r.env,
             root_value,
             r.execution_id,
-            r.has_field,
             r.has_field_callbacks,
             r.has_field_wrappers,
             r.field_mask,
@@ -1498,7 +1494,6 @@ pub(crate) async fn execute_operation_with_phases_outcome<'a>(
             env,
             root_value,
             execution_id,
-            has_field,
             has_field_callbacks,
             has_field_wrappers,
             field_mask,
@@ -1546,7 +1541,6 @@ pub(crate) async fn execute_operation_with_phases_outcome<'a>(
             variables,
             env,
             execution_id,
-            has_field,
             has_field_callbacks,
             has_field_wrappers,
             field_mask,
@@ -1643,7 +1637,6 @@ pub(crate) async fn execute_operation_with_phases_outcome<'a>(
         env,
         root_value,
         execution_id,
-        has_field,
         has_field_callbacks,
         has_field_wrappers,
         field_mask,
@@ -1664,7 +1657,6 @@ pub(crate) async fn execute_operation_body<'a>(
     env: &'a OperationEnv<'a>,
     root_value: ValueInput<'a>,
     execution_id: ExecutionId,
-    has_field_hooks: bool,
     has_field_callbacks: bool,
     has_field_wrappers: bool,
     field_mask: u64,
@@ -1680,7 +1672,6 @@ pub(crate) async fn execute_operation_body<'a>(
         env,
         root_value,
         execution_id,
-        has_field_hooks,
         has_field_callbacks,
         has_field_wrappers,
         field_mask,
@@ -1701,7 +1692,6 @@ pub(crate) async fn execute_operation_body_outcome<'a>(
     env: &'a OperationEnv<'a>,
     root_value: ValueInput<'a>,
     execution_id: ExecutionId,
-    has_field_hooks: bool,
     has_field_callbacks: bool,
     has_field_wrappers: bool,
     field_mask: u64,
@@ -1721,7 +1711,6 @@ pub(crate) async fn execute_operation_body_outcome<'a>(
         request_states: env.request_states,
         field_mask,
         field_cb_mask,
-        has_field_hooks,
         has_field_callbacks,
         has_field_wrappers,
         execution_id,
@@ -1740,7 +1729,7 @@ pub(crate) async fn execute_operation_body_outcome<'a>(
     // Execute the root selection set (serial for mutations, concurrent otherwise).
     let serial = operation.operation_type == ast::OperationType::Mutation;
     let data_result = {
-        let step = if has_field_hooks {
+        let step = if ctx.has_field_hooks() {
             let mut path_buf = ActivePathBuf::with_capacity(8);
             let mut path = ExecPath::Active(&mut path_buf);
             execute_selection_set_step(
