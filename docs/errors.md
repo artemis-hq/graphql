@@ -73,6 +73,15 @@ assert_eq!(*logged.lock().unwrap(), ["db password is hunter2"]);
   not own.
 - `expose_internal_errors(true)` sends internal errors' `Display` text
   instead of masking it. Use it in development only.
+- `fallback_error_mapper(|ctx| ...)` customizes the `FieldError` returned for
+  unmapped internal errors (`on_internal_error` still runs first, and per-type
+  mappers and source-chain `FieldError` / `GraphQLError` values still take
+  precedence). `ctx` is an `UnmappedErrorContext` carrying `ctx.error` and
+  `ctx.expose_internal_errors`.
+- `transform_field_error(|err, origin| ...)` runs in registration order on
+  every outgoing `FieldError` after mapping and throw-site extension merging,
+  with `origin` set to `ErrorOrigin::Public`, `ErrorOrigin::Mapped`, or
+  `ErrorOrigin::UnmappedInternal`.
 - `artemis_server::codes` has the well-known codes (`BAD_USER_INPUT`,
   `NOT_FOUND`, `UNAUTHENTICATED`, `FORBIDDEN`, `INTERNAL_SERVER_ERROR`).
 - Errors in deferred and streamed fields, entity resolvers, subscription

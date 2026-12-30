@@ -50,8 +50,10 @@
 //!   [`ServerBuilder::resolver`] produce their items as a stream.
 //! - **Errors.** Resolvers return [`Result<T, Error>`](Error); internal
 //!   errors are hidden from clients unless mapped ([`ToFieldError`],
-//!   [`ServerBuilder::map_error`], [`ServerBuilder::map_error_impl`]) or
-//!   explicitly exposed.
+//!   [`ServerBuilder::map_error`], [`ServerBuilder::map_error_impl`]),
+//!   customized via [`ServerBuilder::fallback_error_mapper`], or explicitly
+//!   exposed. [`ServerBuilder::transform_field_error`] hooks run on every
+//!   outgoing [`FieldError`] after mapping.
 //!
 //! Everything is plain method calls — no macros are needed. Front-end
 //! crates such as `artemis-schema-first` (proc macros with compile-time
@@ -186,7 +188,8 @@ pub use diagnostics::{BuildError, Diagnostic, DiagnosticCode};
 pub use directive::{DirectiveSite, DirectiveTarget, DirectiveWiring};
 pub use entity::AsyncEntityResolver;
 pub use error::{
-    Error, ErrorPolicy, INTERNAL_ERROR_MESSAGE, InternalErrorHook, Result, ToFieldError, codes,
+    Error, ErrorOrigin, ErrorPolicy, FallbackErrorMapper, FieldErrorTransformer,
+    INTERNAL_ERROR_MESSAGE, InternalErrorHook, Result, ToFieldError, UnmappedErrorContext, codes,
 };
 pub use handler::{
     AsyncCtxFn, AsyncEntityBatchCtxFn, AsyncEntityCtxFn, EntityOutput, EventOutput, FieldItem,

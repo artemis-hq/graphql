@@ -16,8 +16,8 @@ use artemis_core::executor::SUBSCRIPTION_NEEDS_STREAM_MESSAGE;
 use artemis_dataloader::BatchLoader;
 use artemis_server::stream::{self, Stream};
 use artemis_server::{
-    DiagnosticCode, Error, EventStream, Request, Requirements, Response, ResponseStream, Server,
-    ServerBuilder, ToFieldError, Value,
+    DiagnosticCode, Error, ErrorOrigin, EventStream, FieldError, Request, Requirements, Response,
+    ResponseStream, Server, ServerBuilder, ToFieldError, Value,
 };
 
 const SDL: &str = r#"
@@ -842,4 +842,97 @@ fn subscriptions_on_a_federation_subgraph() {
         r.to_json_string(),
         r#"{"data":{"_entities":[{"title":"Post 4"}]}}"#
     );
+}
+
+#[test]
+fn subscription_errors_apply_fallback_and_transformers() {
+    let origin_label = |origin: ErrorOrigin| match origin {
+        ErrorOrigin::Public => "public",
+        ErrorOrigin::Mapped => "mapped",
+        ErrorOrigin::UnmappedInternal => "unmapped",
+    };
+
+    let feed = Feed::default();
+    let server = base()
+        .map_error_impl::<NotAllowed>()
+        .fallback_error_mapper(|_| {
+            FieldError::new("stream unavailable")
+                .with_extension("errorType", Value::from("UNAVAILABLE"))
+        })
+        .transform_field_error(move |err, origin| {
+            err.extensions
+                .insert("origin".to_owned(), Value::from(origin_label(origin)));
+        })
+        .subscription("postAdded", {
+            let feed = feed.clone();
+            move |ctx| {
+                if ctx.arg::<String>("prefix")? == "fail" {
+                    Err(Error::internal(DbDown))
+                } else {
+                    Ok(feed.subscribe())
+                }
+            }
+        })
+        .subscription("ticks", |_| Ok(stream::iter(0..4_i64)))
+        .subscription_event("ticks", |ctx| match ctx.parent_value().as_i64() {
+            Some(0) => Err(Error::new("event public")),
+            Some(1) => Err(Error::internal(NotAllowed)),
+            Some(2) => Err(Error::internal(DbDown)),
+            n => Ok(n.unwrap_or_default()),
+        })
+        .build()
+        .unwrap();
+
+    // Subscribe-time unmapped internal error.
+    let err = subscribe(
+        &server,
+        Request::new(r#"subscription { postAdded(prefix: "fail") { id } }"#),
+    )
+    .unwrap_err();
+    assert_eq!(err.errors.len(), 1);
+    assert_eq!(err.errors[0].message, "stream unavailable");
+    assert_eq!(
+        err.errors[0].extensions.get("errorType"),
+        Some(&Value::from("UNAVAILABLE"))
+    );
+    assert_eq!(
+        err.errors[0].extensions.get("origin"),
+        Some(&Value::from("unmapped"))
+    );
+
+    // Per-event errors across Public, Mapped, and UnmappedInternal origins.
+    let mut s = subscribe(&server, Request::new("subscription { ticks(count: 4) }")).unwrap();
+    let pub_ev = next(&mut s).unwrap();
+    assert!(pub_ev.contains("event public"), "{pub_ev}");
+    assert!(pub_ev.contains(r#""origin":"public""#), "{pub_ev}");
+
+    let mapped_ev = next(&mut s).unwrap();
+    assert!(mapped_ev.contains("You may not subscribe"), "{mapped_ev}");
+    assert!(mapped_ev.contains(r#""origin":"mapped""#), "{mapped_ev}");
+
+    let internal_ev = next(&mut s).unwrap();
+    assert!(internal_ev.contains("stream unavailable"), "{internal_ev}");
+    assert!(
+        internal_ev.contains(r#""errorType":"UNAVAILABLE""#),
+        "{internal_ev}"
+    );
+    assert!(
+        internal_ev.contains(r#""origin":"unmapped""#),
+        "{internal_ev}"
+    );
+    assert_eq!(next(&mut s).unwrap(), r#"{"data":{"ticks":3}}"#);
+    assert_eq!(next(&mut s), None);
+
+    // Source-stream Err item ends the stream with transformed fallback error.
+    let mut s = subscribe(&server, Request::new("subscription { postAdded { id } }")).unwrap();
+    feed.push(|| Err(Error::internal(DbDown)));
+    let src_err = next(&mut s).unwrap();
+    assert!(src_err.contains("stream unavailable"), "{src_err}");
+    assert!(
+        src_err.contains(r#""errorType":"UNAVAILABLE""#),
+        "{src_err}"
+    );
+    assert!(src_err.contains(r#""origin":"unmapped""#), "{src_err}");
+    assert!(!src_err.contains("10.0.0.1"), "{src_err}");
+    assert_eq!(next(&mut s), None);
 }
