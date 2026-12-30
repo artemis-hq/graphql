@@ -12,26 +12,7 @@ use std::task::{Context, Poll, RawWaker, RawWakerVTable, Wake, Waker};
 
 use artemis_dataloader::{BatchLoader, DataLoader, LoaderConfig, LoaderRegistry};
 
-/// A waker that counts its wakes. `Arc::strong_count` on it tells whether a
-/// batch still holds a clone.
-#[derive(Default)]
-struct CountingWake {
-    wakes: AtomicUsize,
-}
-
-impl Wake for CountingWake {
-    fn wake(self: Arc<Self>) {
-        self.wakes.fetch_add(1, Ordering::SeqCst);
-    }
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.wakes.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-fn poll_once<F: Future + Unpin>(fut: &mut F, waker: &Waker) -> Poll<F::Output> {
-    let mut cx = Context::from_waker(waker);
-    Pin::new(fut).poll(&mut cx)
-}
+use crate::common::{CountingWake, poll_once};
 
 /// Returns `k * 10` for every key; key `1` blocks until `gate` opens, key `2`
 /// fails. With `max_batch_size = 1` each key is its own chunk.
@@ -2245,9 +2226,11 @@ fn registry_named_cow_static_and_owned_replacement_across_promotion() {
 /// batch: dropping the waker drops that future, which locks the batch again.
 struct OwnsFuture<F>(Mutex<F>);
 
-#[expect(clippy::manual_noop_waker)] // must own data, unlike `Waker::noop()`
 impl<F: Send + 'static> Wake for OwnsFuture<F> {
-    fn wake(self: Arc<Self>) {}
+    // Not `Waker::noop()`: this waker exists to own (and drop) the future.
+    fn wake(self: Arc<Self>) {
+        drop(self);
+    }
 }
 
 fn owning_waker(loader: &DataLoader<GatedLoader>, key: u64) -> Waker {
@@ -3006,38 +2989,131 @@ fn expect_user_panic<F: Future + Unpin>(fut: &mut F, waker: &Waker, needle: &str
     );
 }
 
-/// LM-3 (`UserPanicMarksCompleted`):
-/// `LoadManyFuture::SingleContiguous` — fast path and chunked slow path.
-///
-/// If `V::clone`, `K::hash`, or `E::clone` panics during settlement and the
-/// caller catches the unwind, the future must already be `Completed` (with any
-/// parked waiter settled) so re-polling panics with "polled after completion"
-/// instead of silently returning `Ok(HashMap::new())` or retrying `E::clone`.
-#[test]
-fn load_many_single_contiguous_user_panic_completes_and_settles_waiter() {
-    let noop = Waker::noop();
+/// Drive `make` through every single-batch multi-key state: `load_many` as
+/// `SingleContiguous` / `SingleIndexed`, then `load_many_ordered` as
+/// `SingleContiguous` / `SingleSlots` / `SingleIndexed`. Key 99 is primed.
+macro_rules! for_each_single_batch_future {
+    ($check:ident) => {
+        $check("many contiguous", |l| l.load_many([key(1), key(2)]));
+        $check("many indexed", |l| l.load_many([key(99), key(1), key(2)]));
+        $check("ordered contiguous", |l| {
+            l.load_many_ordered([key(1), key(2)])
+        });
+        $check("ordered slots", |l| {
+            l.load_many_ordered([key(1), key(2), key(1)])
+        });
+        $check("ordered indexed", |l| {
+            l.load_many_ordered([key(99), key(1), key(2)])
+        });
+    };
+}
 
-    // 1. Fast path: `V::clone` panics on the 2nd key inside `settle_many_contiguous`.
-    {
+/// One key per chunk, with key 99 primed. `clear(&key(99))` before counting
+/// references to the returned token.
+fn chunked_settlement_loader(
+    backend: SettlementTestLoader,
+) -> (DataLoader<SettlementTestLoader>, Arc<()>) {
+    let loader = DataLoader::with_config(backend, LoaderConfig::new().max_batch_size(1));
+    let token = Arc::new(());
+    loader.prime(key(99), val(990, Arc::clone(&token)));
+    (loader, token)
+}
+
+/// LM-3 (`UserPanicMarksCompleted`): fast-path `V::clone` panic on every
+/// single-batch multi-key state completes the future and releases primed hits.
+#[test]
+fn single_batch_fast_value_clone_panic_completes_and_releases() {
+    fn check<F: Future + Unpin>(
+        name: &str,
+        make: impl FnOnce(&DataLoader<SettlementTestLoader>) -> F,
+    ) {
+        let noop = Waker::noop();
         let val_panic = Arc::new(AtomicUsize::new(0));
         let loader = DataLoader::new(SettlementTestLoader {
             val_panic: Some(Arc::clone(&val_panic)),
             ..Default::default()
         });
-        let mut fut = loader.load_many([key(1), key(2)]);
+        let token = Arc::new(());
+        loader.prime(key(99), val(990, Arc::clone(&token)));
+
+        let mut fut = make(&loader);
+        loader.clear(&key(99));
         let mut d = std::pin::pin!(loader.dispatch());
         assert_eq!(
             d.as_mut().poll(&mut Context::from_waker(noop)),
-            Poll::Ready(2)
+            Poll::Ready(2),
+            "{name}"
         );
 
-        // Arm panic on the 2nd `V::clone()` during `fut.poll`.
         val_panic.store(2, Ordering::SeqCst);
         expect_user_panic(&mut fut, noop, "user V::clone panic");
+        assert_eq!(
+            Arc::strong_count(&token),
+            1,
+            "{name}: cached hit must be released before panicking"
+        );
         expect_polled_after_completion_panic(&mut fut, noop);
     }
+    for_each_single_batch_future!(check);
+}
 
-    // 2. Fast path: `K::hash` panics during `HashMap::insert` inside `settle_many_contiguous`.
+/// LM-3 (`UserPanicMarksCompleted`): chunked slow-path `E::clone` panic on
+/// every single-batch multi-key state settles any parked waiter, releases
+/// primed hits, and marks the future `Completed`.
+#[test]
+fn single_batch_chunked_error_clone_panic_completes_and_settles_waiter() {
+    fn check<F: Future + Unpin>(
+        name: &str,
+        make: impl FnOnce(&DataLoader<SettlementTestLoader>) -> F,
+    ) {
+        let err_panic = Arc::new(AtomicUsize::new(0));
+        let (loader, token) = chunked_settlement_loader(SettlementTestLoader {
+            err_panic: Some(Arc::clone(&err_panic)),
+            fail_key: Some(2),
+            pending_key: Some(1),
+            gate: Arc::new(AtomicBool::new(false)),
+            ..Default::default()
+        });
+        let wake = Arc::new(CountingWake::default());
+        let waker = Waker::from(Arc::clone(&wake));
+
+        let mut fut = make(&loader);
+        loader.clear(&key(99));
+        assert!(poll_once(&mut fut, &waker).is_pending(), "{name}");
+
+        let mut d = std::pin::pin!(loader.dispatch());
+        assert!(
+            d.as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending(),
+            "{name}"
+        );
+
+        err_panic.store(1, Ordering::SeqCst);
+        expect_user_panic(&mut fut, &waker, "user E::clone panic");
+        assert_eq!(
+            Arc::strong_count(&wake),
+            2,
+            "{name}: chunked E::clone panic must settle parked waiter immediately"
+        );
+        assert_eq!(
+            Arc::strong_count(&token),
+            1,
+            "{name}: chunked E::clone panic must release cached results immediately"
+        );
+        expect_polled_after_completion_panic(&mut fut, &waker);
+    }
+    for_each_single_batch_future!(check);
+}
+
+/// LM-3 (`UserPanicMarksCompleted`): `K::hash` and `K::eq` panics during
+/// `HashMap::insert` in `LoadManyFuture` (`SingleContiguous` fast path and
+/// `SingleIndexed` chunked path).
+#[test]
+fn load_many_key_hash_and_eq_panics_complete_and_release() {
+    let noop = Waker::noop();
+
+    // 1. Fast path `SingleContiguous`: `K::hash` panics during `HashMap::insert`.
     {
         let hash_panic = Arc::new(AtomicUsize::new(0));
         let loader = DataLoader::new(SettlementTestLoader::default());
@@ -3053,8 +3129,7 @@ fn load_many_single_contiguous_user_panic_completes_and_settles_waiter() {
         expect_polled_after_completion_panic(&mut fut, noop);
     }
 
-    // 2b. Fast path: `K::eq` panics during `HashMap::insert` on hash collision
-    // inside `settle_many_contiguous`.
+    // 2. Fast path `SingleContiguous`: `K::eq` panics on hash collision.
     {
         let eq_panic = Arc::new(AtomicUsize::new(0));
         let loader = DataLoader::new(SettlementTestLoader::default());
@@ -3073,130 +3148,10 @@ fn load_many_single_contiguous_user_panic_completes_and_settles_waiter() {
         expect_polled_after_completion_panic(&mut fut, noop);
     }
 
-    // 3. Chunked slow path: chunk 0 stays pending (waiter parked on it),
-    // chunk 1 fails and its `E::clone` panics once. Must settle waiter and
-    // transition to `Completed` before panicking.
-    {
-        let err_panic = Arc::new(AtomicUsize::new(0));
-        let gate = Arc::new(AtomicBool::new(false));
-        let loader = DataLoader::with_config(
-            SettlementTestLoader {
-                err_panic: Some(Arc::clone(&err_panic)),
-                fail_key: Some(2),
-                pending_key: Some(1),
-                gate: Arc::clone(&gate),
-                ..Default::default()
-            },
-            LoaderConfig::new().max_batch_size(1),
-        );
-        let wake = Arc::new(CountingWake::default());
-        let waker = Waker::from(Arc::clone(&wake));
-
-        let mut fut = loader.load_many([key(1), key(2)]);
-        assert!(poll_once(&mut fut, &waker).is_pending());
-        assert_eq!(Arc::strong_count(&wake), 3);
-
-        let mut d = std::pin::pin!(loader.dispatch());
-        assert!(d.as_mut().poll(&mut Context::from_waker(noop)).is_pending());
-
-        err_panic.store(1, Ordering::SeqCst);
-        expect_user_panic(&mut fut, &waker, "user E::clone panic");
-        assert_eq!(
-            Arc::strong_count(&wake),
-            2,
-            "SingleContiguous chunked E::clone panic must settle parked waiter immediately"
-        );
-        expect_polled_after_completion_panic(&mut fut, &waker);
-    }
-}
-
-/// LM-3 (`UserPanicMarksCompleted`):
-/// `LoadManyFuture::SingleIndexed` — fast path and chunked slow path.
-#[test]
-fn load_many_single_indexed_user_panic_completes_and_releases_resources() {
-    let noop = Waker::noop();
-
-    // 1. Fast path: primed cached value + 2 pending misses; `V::clone` panics
-    // on the 2nd miss inside `settle_many_indexed`.
-    {
-        let val_panic = Arc::new(AtomicUsize::new(0));
-        let loader = DataLoader::new(SettlementTestLoader {
-            val_panic: Some(Arc::clone(&val_panic)),
-            ..Default::default()
-        });
-        let cached_tok = Arc::new(());
-        loader.prime(key(99), val(990, Arc::clone(&cached_tok)));
-
-        let mut fut = loader.load_many([key(99), key(1), key(2)]);
-        loader.clear(&key(99));
-        let mut d = std::pin::pin!(loader.dispatch());
-        assert_eq!(
-            d.as_mut().poll(&mut Context::from_waker(noop)),
-            Poll::Ready(2)
-        );
-
-        val_panic.store(2, Ordering::SeqCst);
-        expect_user_panic(&mut fut, noop, "user V::clone panic");
-        assert_eq!(
-            Arc::strong_count(&cached_tok),
-            1,
-            "SingleIndexed must release cached results before panicking"
-        );
-        expect_polled_after_completion_panic(&mut fut, noop);
-    }
-
-    // 2. Chunked slow path: primed value + chunk 0 pending (waiter parked) +
-    // chunk 1 fails with panicking `E::clone`.
-    {
-        let err_panic = Arc::new(AtomicUsize::new(0));
-        let gate = Arc::new(AtomicBool::new(false));
-        let loader = DataLoader::with_config(
-            SettlementTestLoader {
-                err_panic: Some(Arc::clone(&err_panic)),
-                fail_key: Some(2),
-                pending_key: Some(1),
-                gate: Arc::clone(&gate),
-                ..Default::default()
-            },
-            LoaderConfig::new().max_batch_size(1),
-        );
-        let cached_tok = Arc::new(());
-        loader.prime(key(99), val(990, Arc::clone(&cached_tok)));
-
-        let wake = Arc::new(CountingWake::default());
-        let waker = Waker::from(Arc::clone(&wake));
-        let mut fut = loader.load_many([key(99), key(1), key(2)]);
-        loader.clear(&key(99));
-        assert!(poll_once(&mut fut, &waker).is_pending());
-
-        let mut d = std::pin::pin!(loader.dispatch());
-        assert!(d.as_mut().poll(&mut Context::from_waker(noop)).is_pending());
-
-        err_panic.store(1, Ordering::SeqCst);
-        expect_user_panic(&mut fut, &waker, "user E::clone panic");
-        assert_eq!(
-            Arc::strong_count(&wake),
-            2,
-            "SingleIndexed chunked E::clone panic must settle parked waiter immediately"
-        );
-        assert_eq!(
-            Arc::strong_count(&cached_tok),
-            1,
-            "SingleIndexed chunked E::clone panic must release cached results immediately"
-        );
-        expect_polled_after_completion_panic(&mut fut, &waker);
-    }
-
-    // 3. Chunked slow path: `K::hash` panics during `HashMap::insert` when all
-    // chunks resolve.
+    // 3. Chunked `SingleIndexed`: `K::hash` panics once all chunks resolve.
     {
         let hash_panic = Arc::new(AtomicUsize::new(0));
-        let loader = DataLoader::with_config(
-            SettlementTestLoader::default(),
-            LoaderConfig::new().max_batch_size(1),
-        );
-        let cached_tok = Arc::new(());
-        loader.prime(key(99), val(990, Arc::clone(&cached_tok)));
+        let (loader, cached_tok) = chunked_settlement_loader(SettlementTestLoader::default());
 
         let mut fut =
             loader.load_many([key(99), key(1), panicking_key(2, Arc::clone(&hash_panic))]);
@@ -3215,14 +3170,14 @@ fn load_many_single_indexed_user_panic_completes_and_releases_resources() {
 }
 
 /// LM-3 (`UserPanicMarksCompleted`):
-/// `LoadManyFuture::Multi` — `K::hash` panic after `swap_remove` and `V::clone`
-/// panic with sibling pending batch waiter.
+/// `LoadManyFuture::Multi` and `LoadManyOrderedFuture::Multi` user panics drop
+/// sibling pending batch waiters and cached results and transition to `Completed`.
 #[test]
-fn load_many_multi_user_panic_completes_and_releases_sibling_waiters() {
+fn multi_batch_user_panic_completes_and_releases_sibling_waiters() {
     let noop = Waker::noop();
 
-    // 1. Batch A stays pending (waiter parked), Batch B resolves and `K::hash`
-    // panics on `results.insert` after `pending.swap_remove`.
+    // 1. `LoadManyFuture::Multi`: Batch A pending (waiter parked), Batch B
+    // resolves and `K::hash` panics on `results.insert` after `swap_remove`.
     {
         let gate = Arc::new(AtomicBool::new(false));
         let hash_panic = Arc::new(AtomicUsize::new(0));
@@ -3234,7 +3189,6 @@ fn load_many_multi_user_panic_completes_and_releases_sibling_waiters() {
         let cached_tok = Arc::new(());
         loader.prime(key(99), val(990, Arc::clone(&cached_tok)));
 
-        // Put key 1 in Batch A and start dispatching (stays pending).
         let _keep_a = loader.load(key(1));
         let mut dispatch_a = std::pin::pin!(loader.dispatch());
         assert!(
@@ -3244,12 +3198,10 @@ fn load_many_multi_user_panic_completes_and_releases_sibling_waiters() {
                 .is_pending()
         );
 
-        // `fut` spans cached 99, Batch A (key 1), and Batch B (key 2).
         let mut fut =
             loader.load_many([key(99), key(1), panicking_key(2, Arc::clone(&hash_panic))]);
         loader.clear(&key(99));
 
-        // Dispatch Batch B to completion while Batch A stays pending.
         let mut dispatch_b = std::pin::pin!(loader.dispatch());
         assert_eq!(
             dispatch_b.as_mut().poll(&mut Context::from_waker(noop)),
@@ -3259,24 +3211,14 @@ fn load_many_multi_user_panic_completes_and_releases_sibling_waiters() {
         let wake = Arc::new(CountingWake::default());
         let waker = Waker::from(Arc::clone(&wake));
 
-        // Poll: key 1 parks `waker` on Batch A, key 2 resolves and panics in `K::hash`.
         hash_panic.store(1, Ordering::SeqCst);
         expect_user_panic(&mut fut, &waker, "user K::hash panic");
-        assert_eq!(
-            Arc::strong_count(&wake),
-            2,
-            "Multi K::hash panic must drop sibling LoadFuture and unregister its waiter"
-        );
-        assert_eq!(
-            Arc::strong_count(&cached_tok),
-            1,
-            "Multi K::hash panic must drop cached results immediately"
-        );
+        assert_eq!(Arc::strong_count(&wake), 2);
+        assert_eq!(Arc::strong_count(&cached_tok), 1);
         expect_polled_after_completion_panic(&mut fut, &waker);
     }
 
-    // 2. Both batches resolved; `K::hash` panics on the last pending key.
-    // Without move-out, `pending` becomes empty and re-poll silently returns partial `Ok`!
+    // 2. `LoadManyFuture::Multi`: both batches resolved; `K::hash` panics on last key.
     {
         let hash_panic = Arc::new(AtomicUsize::new(0));
         let gate = Arc::new(AtomicBool::new(false));
@@ -3310,172 +3252,9 @@ fn load_many_multi_user_panic_completes_and_releases_sibling_waiters() {
         expect_user_panic(&mut fut, noop, "user K::hash panic");
         expect_polled_after_completion_panic(&mut fut, noop);
     }
-}
 
-/// LM-3 (`UserPanicMarksCompleted`):
-/// `LoadManyOrderedFuture` across `SingleContiguous`, `SingleSlots`,
-/// `SingleIndexed`, and `Multi`.
-#[test]
-#[allow(clippy::too_many_lines)]
-fn load_many_ordered_user_panic_completes_and_releases_resources() {
-    let noop = Waker::noop();
-
-    // 1. `SingleContiguous`: fast path `V::clone` panic + chunked slow path `E::clone` panic.
-    {
-        let val_panic = Arc::new(AtomicUsize::new(0));
-        let loader = DataLoader::new(SettlementTestLoader {
-            val_panic: Some(Arc::clone(&val_panic)),
-            ..Default::default()
-        });
-        let mut fut = loader.load_many_ordered([key(1), key(2)]);
-        let mut d = std::pin::pin!(loader.dispatch());
-        assert_eq!(
-            d.as_mut().poll(&mut Context::from_waker(noop)),
-            Poll::Ready(2)
-        );
-
-        val_panic.store(2, Ordering::SeqCst);
-        expect_user_panic(&mut fut, noop, "user V::clone panic");
-        expect_polled_after_completion_panic(&mut fut, noop);
-    }
-    {
-        let err_panic = Arc::new(AtomicUsize::new(0));
-        let gate = Arc::new(AtomicBool::new(false));
-        let loader = DataLoader::with_config(
-            SettlementTestLoader {
-                err_panic: Some(Arc::clone(&err_panic)),
-                fail_key: Some(2),
-                pending_key: Some(1),
-                gate: Arc::clone(&gate),
-                ..Default::default()
-            },
-            LoaderConfig::new().max_batch_size(1),
-        );
-        let wake = Arc::new(CountingWake::default());
-        let waker = Waker::from(Arc::clone(&wake));
-
-        let mut fut = loader.load_many_ordered([key(1), key(2)]);
-        assert!(poll_once(&mut fut, &waker).is_pending());
-
-        let mut d = std::pin::pin!(loader.dispatch());
-        assert!(d.as_mut().poll(&mut Context::from_waker(noop)).is_pending());
-
-        err_panic.store(1, Ordering::SeqCst);
-        expect_user_panic(&mut fut, &waker, "user E::clone panic");
-        assert_eq!(Arc::strong_count(&wake), 2);
-        expect_polled_after_completion_panic(&mut fut, &waker);
-    }
-
-    // 2. `SingleSlots` (duplicate keys `[1, 2, 1]`): fast path `V::clone` panic
-    // + chunked slow path `E::clone` panic.
-    {
-        let val_panic = Arc::new(AtomicUsize::new(0));
-        let loader = DataLoader::new(SettlementTestLoader {
-            val_panic: Some(Arc::clone(&val_panic)),
-            ..Default::default()
-        });
-        let mut fut = loader.load_many_ordered([key(1), key(2), key(1)]);
-        let mut d = std::pin::pin!(loader.dispatch());
-        assert_eq!(
-            d.as_mut().poll(&mut Context::from_waker(noop)),
-            Poll::Ready(2)
-        );
-
-        val_panic.store(2, Ordering::SeqCst);
-        expect_user_panic(&mut fut, noop, "user V::clone panic");
-        expect_polled_after_completion_panic(&mut fut, noop);
-    }
-    {
-        let err_panic = Arc::new(AtomicUsize::new(0));
-        let gate = Arc::new(AtomicBool::new(false));
-        let loader = DataLoader::with_config(
-            SettlementTestLoader {
-                err_panic: Some(Arc::clone(&err_panic)),
-                fail_key: Some(2),
-                pending_key: Some(1),
-                gate: Arc::clone(&gate),
-                ..Default::default()
-            },
-            LoaderConfig::new().max_batch_size(1),
-        );
-        let wake = Arc::new(CountingWake::default());
-        let waker = Waker::from(Arc::clone(&wake));
-
-        let mut fut = loader.load_many_ordered([key(1), key(2), key(1)]);
-        assert!(poll_once(&mut fut, &waker).is_pending());
-
-        let mut d = std::pin::pin!(loader.dispatch());
-        assert!(d.as_mut().poll(&mut Context::from_waker(noop)).is_pending());
-
-        err_panic.store(1, Ordering::SeqCst);
-        expect_user_panic(&mut fut, &waker, "user E::clone panic");
-        assert_eq!(Arc::strong_count(&wake), 2);
-        expect_polled_after_completion_panic(&mut fut, &waker);
-    }
-
-    // 3. `SingleIndexed` (primed value + misses): fast path `V::clone` panic
-    // mid-drain + chunked slow path `E::clone` panic.
-    {
-        let val_panic = Arc::new(AtomicUsize::new(0));
-        let loader = DataLoader::new(SettlementTestLoader {
-            val_panic: Some(Arc::clone(&val_panic)),
-            ..Default::default()
-        });
-        let cached_tok = Arc::new(());
-        loader.prime(key(99), val(990, Arc::clone(&cached_tok)));
-
-        let mut fut = loader.load_many_ordered([key(99), key(1), key(2)]);
-        loader.clear(&key(99));
-        let mut d = std::pin::pin!(loader.dispatch());
-        assert_eq!(
-            d.as_mut().poll(&mut Context::from_waker(noop)),
-            Poll::Ready(2)
-        );
-
-        val_panic.store(2, Ordering::SeqCst);
-        expect_user_panic(&mut fut, noop, "user V::clone panic");
-        assert_eq!(
-            Arc::strong_count(&cached_tok),
-            1,
-            "Ordered SingleIndexed must release cached values before panicking"
-        );
-        expect_polled_after_completion_panic(&mut fut, noop);
-    }
-    {
-        let err_panic = Arc::new(AtomicUsize::new(0));
-        let gate = Arc::new(AtomicBool::new(false));
-        let loader = DataLoader::with_config(
-            SettlementTestLoader {
-                err_panic: Some(Arc::clone(&err_panic)),
-                fail_key: Some(2),
-                pending_key: Some(1),
-                gate: Arc::clone(&gate),
-                ..Default::default()
-            },
-            LoaderConfig::new().max_batch_size(1),
-        );
-        let cached_tok = Arc::new(());
-        loader.prime(key(99), val(990, Arc::clone(&cached_tok)));
-
-        let wake = Arc::new(CountingWake::default());
-        let waker = Waker::from(Arc::clone(&wake));
-        let mut fut = loader.load_many_ordered([key(99), key(1), key(2)]);
-        loader.clear(&key(99));
-        assert!(poll_once(&mut fut, &waker).is_pending());
-
-        let mut d = std::pin::pin!(loader.dispatch());
-        assert!(d.as_mut().poll(&mut Context::from_waker(noop)).is_pending());
-
-        err_panic.store(1, Ordering::SeqCst);
-        expect_user_panic(&mut fut, &waker, "user E::clone panic");
-        assert_eq!(Arc::strong_count(&wake), 2);
-        assert_eq!(Arc::strong_count(&cached_tok), 1);
-        expect_polled_after_completion_panic(&mut fut, &waker);
-    }
-
-    // 4. `Multi`: Batch A pending (waiter parked), Batch B resolves with
-    // panicking `V::clone`. Must drop sibling `LoadFuture` (unregistering
-    // waiter on Batch A) and cached value, and transition to `Completed`.
+    // 3. `LoadManyOrderedFuture::Multi`: Batch A pending (waiter parked), Batch B
+    // resolves with panicking `V::clone`.
     {
         let val_panic = Arc::new(AtomicUsize::new(0));
         let gate = Arc::new(AtomicBool::new(false));
@@ -3511,16 +3290,8 @@ fn load_many_ordered_user_panic_completes_and_releases_resources() {
 
         val_panic.store(1, Ordering::SeqCst);
         expect_user_panic(&mut fut, &waker, "user V::clone panic");
-        assert_eq!(
-            Arc::strong_count(&wake),
-            2,
-            "Ordered Multi V::clone panic must unregister sibling batch waiter"
-        );
-        assert_eq!(
-            Arc::strong_count(&cached_tok),
-            1,
-            "Ordered Multi V::clone panic must release cached values immediately"
-        );
+        assert_eq!(Arc::strong_count(&wake), 2);
+        assert_eq!(Arc::strong_count(&cached_tok), 1);
         expect_polled_after_completion_panic(&mut fut, &waker);
     }
 }
@@ -3570,36 +3341,6 @@ fn load_future_user_panic_completes_future() {
         expect_user_panic(&mut fut, noop, "user E::clone panic");
         expect_polled_after_completion_panic(&mut fut, noop);
     }
-}
-
-/// Drive `make` through every single-batch multi-key state: `load_many` as
-/// `SingleContiguous` / `SingleIndexed`, then `load_many_ordered` as
-/// `SingleContiguous` / `SingleSlots` / `SingleIndexed`. Key 99 is primed.
-macro_rules! for_each_single_batch_future {
-    ($check:ident) => {
-        $check("many contiguous", |l| l.load_many([key(1), key(2)]));
-        $check("many indexed", |l| l.load_many([key(99), key(1), key(2)]));
-        $check("ordered contiguous", |l| {
-            l.load_many_ordered([key(1), key(2)])
-        });
-        $check("ordered slots", |l| {
-            l.load_many_ordered([key(1), key(2), key(1)])
-        });
-        $check("ordered indexed", |l| {
-            l.load_many_ordered([key(99), key(1), key(2)])
-        });
-    };
-}
-
-/// One key per chunk, with key 99 primed. `clear(&key(99))` before counting
-/// references to the returned token.
-fn chunked_settlement_loader(
-    backend: SettlementTestLoader,
-) -> (DataLoader<SettlementTestLoader>, Arc<()>) {
-    let loader = DataLoader::with_config(backend, LoaderConfig::new().max_batch_size(1));
-    let token = Arc::new(());
-    loader.prime(key(99), val(990, Arc::clone(&token)));
-    (loader, token)
 }
 
 /// LM-3 (`UserPanicMarksCompleted`): `V::clone` panics on the 2nd chunk once
@@ -3822,7 +3563,8 @@ fn waker_clone_panic_while_parking_never_strands_a_waiter() {
 //
 // These pin what a caller of `dispatch()` observes. The enclosing `async fn`
 // frames also drop their locals on unwind, so the move-out-before-poll order
-// itself is pinned by the `multi_group_state_*` unit tests in `src/loader.rs`.
+// itself is pinned by the `multi_group_state_*` unit tests in
+// `src/loader/dispatch.rs`.
 // ---------------------------------------------------------------------------
 
 /// Re-polling a `dispatch()` future after a caught panic must hit the re-poll
@@ -4041,6 +3783,147 @@ fn chunked_dispatch_multi_group_init_panic_drops_earlier_pending_group_immediate
             1..=3 => assert_eq!(poll_once(fut, noop), Poll::Ready(Ok(Some(k as u64 * 10)))),
             0 | 4 => expect_abort_panic(fut, noop),
             _ => unreachable!(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Evicted keys are user values: their `Drop` runs after the eviction is
+// accounted for and after the loader is unlocked (`spec/KeyCache.tla`).
+// ---------------------------------------------------------------------------
+
+/// What the next dropped [`HostileKey`] does. Disarms itself when it fires.
+#[derive(Default)]
+enum OnKeyDrop {
+    #[default]
+    Nothing,
+    Panic,
+    /// Fails unless the loader is unlocked, without blocking on it.
+    ProbeUnlocked(DataLoader<HostileKeyLoader>),
+}
+
+#[derive(Clone)]
+struct HostileKey {
+    id: u64,
+    on_drop: Arc<Mutex<OnKeyDrop>>,
+}
+
+impl PartialEq for HostileKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+impl Eq for HostileKey {}
+impl std::hash::Hash for HostileKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+    }
+}
+
+impl Drop for HostileKey {
+    fn drop(&mut self) {
+        let action = std::mem::take(&mut *self.on_drop.lock().unwrap());
+        match action {
+            OnKeyDrop::Nothing => {}
+            OnKeyDrop::Panic => panic!("K::drop panicked"),
+            OnKeyDrop::ProbeUnlocked(loader) => {
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(loader.cache_len());
+                });
+                rx.recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("an evicted key was dropped while the loader was locked");
+            }
+        }
+    }
+}
+
+struct HostileKeyLoader;
+impl BatchLoader for HostileKeyLoader {
+    type Key = HostileKey;
+    type Value = u64;
+    type Error = ();
+    fn load_batch(
+        &self,
+        keys: &[HostileKey],
+    ) -> impl Future<Output = Result<HashMap<HostileKey, u64>, ()>> + Send {
+        std::future::ready(Ok(keys.iter().map(|k| (k.clone(), k.id * 10)).collect()))
+    }
+}
+
+/// A `K::drop` that panics while `clear` / `prime_overwrite` evicts a queued
+/// key must not skip `may_have_dups`: the key can then be queued twice in one
+/// batch, and the second slot would resolve to `None`.
+#[test]
+fn panicking_key_drop_on_eviction_keeps_duplicate_accounting() {
+    for overwrite in [false, true] {
+        let on_drop = Arc::new(Mutex::new(OnKeyDrop::Nothing));
+        let key = |id| HostileKey {
+            id,
+            on_drop: Arc::clone(&on_drop),
+        };
+        let loader = DataLoader::new(HostileKeyLoader);
+        let noop = Waker::noop();
+        let probe = key(1);
+
+        let mut first = loader.load(key(1));
+        let incoming = overwrite.then(|| key(1));
+        *on_drop.lock().unwrap() = OnKeyDrop::Panic;
+        let evicted = catch_unwind(AssertUnwindSafe(|| match incoming {
+            Some(incoming) => loader.prime_overwrite(incoming, 99),
+            None => loader.clear(&probe),
+        }));
+        assert!(evicted.is_err(), "overwrite={overwrite}: K::drop must run");
+        if overwrite {
+            assert_eq!(
+                poll_once(&mut loader.load(key(1)), noop),
+                Poll::Ready(Ok(Some(99))),
+                "the overwrite must be complete before the old key is dropped"
+            );
+            loader.clear(&probe);
+        }
+
+        let mut second = loader.load(key(1));
+        let mut dispatch = Box::pin(loader.dispatch());
+        assert_eq!(poll_once(&mut dispatch, noop), Poll::Ready(2));
+        for fut in [&mut first, &mut second] {
+            assert_eq!(
+                poll_once(fut, noop),
+                Poll::Ready(Ok(Some(10))),
+                "overwrite={overwrite}"
+            );
+        }
+    }
+}
+
+/// `clear` and `prime_overwrite` drop evicted keys unlocked, whether the entry
+/// was batch-backed or primed.
+#[test]
+fn evicted_keys_are_dropped_after_unlocking() {
+    for primed in [false, true] {
+        for overwrite in [false, true] {
+            let on_drop = Arc::new(Mutex::new(OnKeyDrop::Nothing));
+            let key = |id| HostileKey {
+                id,
+                on_drop: Arc::clone(&on_drop),
+            };
+            let loader = DataLoader::new(HostileKeyLoader);
+            let probe = key(1);
+            if primed {
+                assert!(loader.prime(key(1), 7));
+            } else {
+                drop(loader.load(key(1)));
+            }
+            let incoming = overwrite.then(|| key(1));
+            *on_drop.lock().unwrap() = OnKeyDrop::ProbeUnlocked(loader.clone());
+            match incoming {
+                Some(incoming) => loader.prime_overwrite(incoming, 99),
+                None => loader.clear(&probe),
+            }
+            assert!(
+                matches!(*on_drop.lock().unwrap(), OnKeyDrop::Nothing),
+                "primed={primed} overwrite={overwrite}: the evicted key must be dropped"
+            );
         }
     }
 }

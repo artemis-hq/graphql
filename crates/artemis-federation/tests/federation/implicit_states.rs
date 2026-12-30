@@ -871,7 +871,7 @@ fn dropping_single_batch_partial_sync_fallback_mid_await_leaks_no_errors() {
         .expect("valid subgraph");
     let query = "query($representations: [_Any!]!) { _entities(representations: $representations) { __typename ... on P { id } ... on U { id } } }";
 
-    // 1. Full contiguous batch (`resolve_one_sync_append`): sync item error on slot 0,
+    // 1. Full contiguous batch (`resolve_one_sync_per_item`): sync item error on slot 0,
     //    async fallback on slot 1.
     let (resp, cancelled) = run_cancelled(
         &subgraph,
@@ -881,11 +881,11 @@ fn dropping_single_batch_partial_sync_fallback_mid_await_leaks_no_errors() {
     assert_eq!(cancelled, 1);
     assert!(
         resp.errors.is_empty(),
-        "resolve_one_sync_append leaked errors on mid-await drop: {:?}",
+        "resolve_one_sync_per_item leaked errors on mid-await drop: {:?}",
         resp.errors
     );
 
-    // 2. Full contiguous batch (`resolve_one_sync_append`): invalid __typename on slot 0,
+    // 2. Full contiguous batch (`resolve_one_sync_per_item`): invalid __typename on slot 0,
     //    async fallback on slot 1.
     let (resp, cancelled) = run_cancelled(
         &subgraph,
@@ -895,7 +895,7 @@ fn dropping_single_batch_partial_sync_fallback_mid_await_leaks_no_errors() {
     assert_eq!(cancelled, 1);
     assert!(
         resp.errors.is_empty(),
-        "resolve_one_sync_append leaked invalid-typename error on mid-await drop: {:?}",
+        "resolve_one_sync_per_item leaked invalid-typename error on mid-await drop: {:?}",
         resp.errors
     );
 

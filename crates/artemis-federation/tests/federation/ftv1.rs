@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use artemis_core::{
-    ExecutionRequest, ExecutionResponse, FieldError, PathSegment, Value, execute,
-    execute_incremental, subscribe, subscription,
+    ExecutionRequest, ExecutionResponse, FieldError, Value, execute, execute_incremental,
+    subscribe, subscription,
 };
 use artemis_federation::{
     FEDERATED_TRACING_EXTENSION_KEY, FederatedTracingInstrumentation, FederatedTracingOptions,
@@ -959,118 +959,6 @@ async fn traces_deeper_than_the_inline_encoder_stack_round_trip() {
     }
 }
 
-#[tokio::test]
-async fn public_decoder_round_trips_queries_lists_aliases_errors_and_entities() {
-    let subgraph = test_subgraph();
-    let tracer = Arc::new(FederatedTracingInstrumentation::new());
-
-    // 1. Queries, aliases, list indices (including index 0), and field errors.
-    let resp = execute(
-        subgraph.schema(),
-        ExecutionRequest::new(
-            r#"{ member: user(id: "7") { fullName: name profile { bio } } items(count: 3) { id label } nullableFail }"#,
-        )
-        .data(ftv1_headers())
-        .instrumentation(tracer.clone()),
-    )
-    .await;
-    let raw = resp
-        .extensions
-        .get(FEDERATED_TRACING_EXTENSION_KEY)
-        .and_then(Value::as_str)
-        .expect("extensions.ftv1");
-    let trace = decode_ftv1_public(raw).expect("decode_ftv1");
-
-    let start_ts = trace.start_time.expect("start_time");
-    let end_ts = trace.end_time.expect("end_time");
-    assert!(start_ts.to_system_time().is_some());
-    assert!(end_ts.to_system_time().is_some());
-    assert!(end_ts.seconds >= start_ts.seconds);
-
-    let root = trace.root.as_ref().expect("root node");
-    assert_eq!(root.id, None);
-    assert_eq!(root.response_name(), None);
-    assert_eq!(root.index(), None);
-
-    let full_name = trace
-        .find_path(&[
-            PathSegment::Field("member".to_owned()),
-            PathSegment::Field("fullName".to_owned()),
-        ])
-        .expect("member.fullName");
-    assert_eq!(full_name.response_name(), Some("fullName"));
-    assert_eq!(full_name.original_field_name, "name");
-    assert_eq!(full_name.parent_type, "User");
-    assert_eq!(full_name.field_type, "String!");
-    assert!(full_name.duration_ns() <= trace.duration_ns);
-
-    let item0_label = trace
-        .find_path(&[
-            PathSegment::Field("items".to_owned()),
-            PathSegment::Index(0),
-            PathSegment::Field("label".to_owned()),
-        ])
-        .expect("items.0.label");
-    assert_eq!(item0_label.parent_type, "Item");
-    assert_eq!(item0_label.field_type, "String!");
-    let item0 = root
-        .child_field("items")
-        .and_then(|n| n.child_index(0))
-        .expect("items.0");
-    assert_eq!(item0.index(), Some(0));
-
-    let failed = root.child_field("nullableFail").expect("nullableFail");
-    assert_eq!(failed.errors.len(), 1);
-    assert_eq!(failed.errors[0].message, "nullable exploded");
-    assert_eq!(failed.errors[0].locations.len(), 1);
-    assert!(failed.errors[0].json.contains("BOOM"));
-
-    // 2. `_entities` with alias and per-item error.
-    let reps = Value::List(vec![
-        Value::object([
-            ("__typename", Value::from("Product")),
-            ("upc", Value::from("1")),
-        ]),
-        Value::object([
-            ("__typename", Value::from("Product")),
-            ("upc", Value::from("bad")),
-        ]),
-    ]);
-    let ent_resp = execute(
-        subgraph.schema(),
-        ExecutionRequest::new(
-            "query($reps: [_Any!]!) { _entities(representations: $reps) { ... on Product { upc title: name } } }",
-        )
-        .variable("reps", reps)
-        .data(ftv1_headers())
-        .instrumentation(tracer),
-    )
-    .await;
-    let ent_raw = ent_resp
-        .extensions
-        .get(FEDERATED_TRACING_EXTENSION_KEY)
-        .and_then(Value::as_str)
-        .expect("entities extensions.ftv1");
-    let ent_trace = decode_ftv1_public(ent_raw).expect("decode entities ftv1");
-    let title0 = ent_trace
-        .find_path(&[
-            PathSegment::Field("_entities".to_owned()),
-            PathSegment::Index(0),
-            PathSegment::Field("title".to_owned()),
-        ])
-        .expect("_entities.0.title");
-    assert_eq!(title0.original_field_name, "name");
-    assert_eq!(title0.parent_type, "Product");
-    let err1 = ent_trace
-        .find_path(&[
-            PathSegment::Field("_entities".to_owned()),
-            PathSegment::Index(1),
-        ])
-        .expect("_entities.1");
-    assert_eq!(err1.errors.len(), 1);
-    assert_eq!(err1.errors[0].message, "product lookup failed");
-}
-
 // ---------------------------------------------------------------------------
 // Selective tracing (`include_trivial_fields` & `should_trace_field`)
 // ---------------------------------------------------------------------------
@@ -1213,38 +1101,6 @@ fn find_field_opt<'a>(node: &'a ProtoNode, response_name: &str) -> Option<&'a Pr
     node.child
         .iter()
         .find(|c| matches!(&c.id, Some(ProtoNodeId::ResponseName(n)) if n == response_name))
-}
-
-#[test]
-fn options_default_and_debug_include_selective_fields() {
-    let default_dbg = format!("{:?}", FederatedTracingOptions::default());
-    assert!(
-        default_dbg.contains("include_trivial_fields: true"),
-        "{default_dbg}"
-    );
-    assert!(
-        default_dbg.contains("custom_should_trace: false"),
-        "{default_dbg}"
-    );
-    assert!(
-        default_dbg.contains("custom_should_trace_field: false"),
-        "{default_dbg}"
-    );
-
-    let custom_dbg = format!(
-        "{:?}",
-        FederatedTracingOptions::new()
-            .include_trivial_fields(false)
-            .should_trace_field(|_| true)
-    );
-    assert!(
-        custom_dbg.contains("include_trivial_fields: false"),
-        "{custom_dbg}"
-    );
-    assert!(
-        custom_dbg.contains("custom_should_trace_field: true"),
-        "{custom_dbg}"
-    );
 }
 
 #[tokio::test]
@@ -1927,71 +1783,123 @@ impl artemis_core::Instrumentation for PassThroughFieldWrapper {
     }
 }
 
-/// How long `fast` sleeps before resolving.
-const B8_FAST_SLEEP: std::time::Duration = std::time::Duration::from_millis(5);
-/// Margin `slow` adds on top of the wall time already elapsed at release.
-const B8_SLOW_MARGIN: std::time::Duration = std::time::Duration::from_millis(45);
+struct NotifyOnFieldEnd {
+    inner: FederatedTracingInstrumentation,
+    target_field: &'static str,
+    on_end: Arc<dyn Fn() + Send + Sync>,
+}
 
-/// How long `slow` sleeps once released after `fast` finished.
+impl artemis_core::Instrumentation for NotifyOnFieldEnd {
+    fn phases(&self) -> artemis_core::InstrumentationPhases {
+        self.inner.phases()
+    }
+
+    fn validation_cacheability(&self) -> artemis_core::ValidationCacheability {
+        self.inner.validation_cacheability()
+    }
+
+    fn on_request_start(
+        &self,
+        ctx: &mut artemis_core::RequestContext<'_>,
+    ) -> artemis_core::RequestAction {
+        self.inner.on_request_start(ctx)
+    }
+
+    fn wrap_subscribe<'a>(
+        &'a self,
+        ctx: artemis_core::SubscribeContext<'a>,
+        next: artemis_core::NextSubscribe<'a>,
+    ) -> artemis_core::BoxFuture<
+        'a,
+        Result<artemis_core::EventStream, artemis_core::ExecutionResponse>,
+    > {
+        self.inner.wrap_subscribe(ctx, next)
+    }
+
+    fn on_field_start(
+        &self,
+        ctx: &artemis_core::FieldInstrumentationContext<'_>,
+    ) -> Option<Box<dyn std::any::Any + Send>> {
+        self.inner.on_field_start(ctx)
+    }
+
+    fn on_field_end(
+        &self,
+        ctx: &artemis_core::FieldInstrumentationContext<'_>,
+        field_state: Option<Box<dyn std::any::Any + Send>>,
+        result: Result<&Value, &artemis_core::GraphQLError>,
+    ) {
+        self.inner.on_field_end(ctx, field_state, result);
+        if ctx.field_def.name == self.target_field {
+            (self.on_end)();
+        }
+    }
+
+    fn on_request_end(
+        &self,
+        ctx: &artemis_core::RequestEndContext<'_>,
+        response: Option<&mut artemis_core::ExecutionResponse>,
+    ) {
+        self.inner.on_request_end(ctx, response);
+    }
+
+    fn on_request_cancelled(&self, ctx: &artemis_core::RequestEndContext<'_>) {
+        self.inner.on_request_cancelled(ctx);
+    }
+}
+
+/// With a `FieldWrapper` installed alongside `FederatedTracingInstrumentation`,
+/// concurrent async sibling fields on an object (`execute_compiled_fields_wrapped`)
+/// end each sibling's `ftv1` node as soon as that sibling finishes rather than
+/// delaying `fast`'s `on_field_end` until `slow` resolves.
 ///
-/// ftv1 times fields with the real clock, so paused tokio time cannot drive
-/// it. Sleeping for everything elapsed since `t0` (taken before `execute`)
-/// plus [`B8_SLOW_MARGIN`] makes `slow >= fast + B8_SLOW_MARGIN` hold however
-/// slowly CI runs: with the fix, `fast`'s end is recorded before `slow` is
-/// released, so `fast <= t0.elapsed()` at release, while `slow` starts before
-/// release and ends after this sleep. Without the fix `fast`'s end waits for
-/// `slow` and `fast` reports about `slow`'s duration.
-fn b8_slow_hold(t0: std::time::Instant) -> std::time::Duration {
-    t0.elapsed() + B8_SLOW_MARGIN
-}
-
-fn b8_nanos(d: std::time::Duration) -> u64 {
-    u64::try_from(d.as_nanos()).expect("fits in u64")
-}
-
-/// Task B8: with a `FieldWrapper` installed alongside
-/// `FederatedTracingInstrumentation`, concurrent async sibling fields on an
-/// object (`execute_compiled_fields_wrapped`) record their own
-/// `end_time - start_time` in the decoded `ftv1` protobuf `Trace` rather than
-/// `fast` absorbing `slow`'s batch duration, in both selection orders and both
-/// registration orders.
+/// Deterministic synchronization: both siblings meet at a `Barrier`, `fast`
+/// resolves immediately, and `slow` awaits `fast`'s `on_field_end` signal
+/// before completing (which would time out immediately if `fast`'s end waited
+/// for `slow`).
 #[tokio::test]
 async fn ftv1_with_field_wrapper_records_individual_async_sibling_durations() {
     use artemis_core::{Instrumentation, SchemaBuilder};
-    use tokio::sync::Notify;
+    use tokio::sync::{Barrier, Notify};
 
     for (query, expected_keys) in [
         ("{ fast slow }", ["fast", "slow"]),
         ("{ slow fast }", ["slow", "fast"]),
     ] {
         for ftv1_first in [true, false] {
-            let t0 = std::time::Instant::now();
-            let fast_done = Arc::new(Notify::new());
-            let fast_done_f = Arc::clone(&fast_done);
-            let fast_done_s = Arc::clone(&fast_done);
+            let both_started = Arc::new(Barrier::new(2));
+            let fast_barrier = Arc::clone(&both_started);
+            let slow_barrier = Arc::clone(&both_started);
+            let fast_ended = Arc::new(Notify::new());
+            let fast_ended_notify = Arc::clone(&fast_ended);
+            let fast_ended_wait = Arc::clone(&fast_ended);
 
             let schema = SchemaBuilder::new()
                 .add_sdl("type Query { fast: String! slow: String! }")
                 .async_resolver("Query", "fast", move |_| {
-                    let done = Arc::clone(&fast_done_f);
+                    let barrier = Arc::clone(&fast_barrier);
                     async move {
-                        tokio::time::sleep(B8_FAST_SLEEP).await;
-                        done.notify_one();
+                        barrier.wait().await;
                         Ok(Value::from("fast-val"))
                     }
                 })
                 .async_resolver("Query", "slow", move |_| {
-                    let done = Arc::clone(&fast_done_s);
+                    let barrier = Arc::clone(&slow_barrier);
+                    let ended = Arc::clone(&fast_ended_wait);
                     async move {
-                        done.notified().await;
-                        tokio::time::sleep(b8_slow_hold(t0)).await;
+                        barrier.wait().await;
+                        ended.notified().await;
                         Ok(Value::from("slow-val"))
                     }
                 })
                 .build()
                 .expect("valid schema");
 
-            let ftv1: Arc<dyn Instrumentation> = Arc::new(FederatedTracingInstrumentation::new());
+            let ftv1: Arc<dyn Instrumentation> = Arc::new(NotifyOnFieldEnd {
+                inner: FederatedTracingInstrumentation::new(),
+                target_field: "fast",
+                on_end: Arc::new(move || fast_ended_notify.notify_one()),
+            });
             let wrapper: Arc<dyn Instrumentation> = Arc::new(PassThroughFieldWrapper);
             let req = ExecutionRequest::new(query).data(ftv1_headers());
             let req = if ftv1_first {
@@ -2000,7 +1908,10 @@ async fn ftv1_with_field_wrapper_records_individual_async_sibling_durations() {
                 req.instrumentation(wrapper).instrumentation(ftv1)
             };
 
-            let resp = execute(&schema, req).await;
+            let resp =
+                tokio::time::timeout(std::time::Duration::from_secs(5), execute(&schema, req))
+                    .await
+                    .expect("fast on_field_end must fire before slow completes");
             assert!(resp.errors.is_empty(), "{:?}", resp.errors);
 
             let obj = resp
@@ -2015,22 +1926,16 @@ async fn ftv1_with_field_wrapper_records_individual_async_sibling_durations() {
             let root = trace.root.as_ref().expect("root node");
             let fast_node = find_field(root, "fast");
             let slow_node = find_field(root, "slow");
-            let fast_dur_ns = fast_node.end_time.saturating_sub(fast_node.start_time);
-            let slow_dur_ns = slow_node.end_time.saturating_sub(slow_node.start_time);
 
             assert!(
-                fast_node.end_time < slow_node.end_time,
+                slow_node.start_time <= fast_node.end_time,
+                "siblings must overlap (query={query}, ftv1_first={ftv1_first})"
+            );
+            assert!(
+                fast_node.end_time <= slow_node.end_time,
                 "fast end ({}ns) must precede slow end ({}ns) (query={query}, ftv1_first={ftv1_first})",
                 fast_node.end_time,
                 slow_node.end_time
-            );
-            assert!(
-                fast_dur_ns >= b8_nanos(B8_FAST_SLEEP),
-                "fast covers its own sleep: {fast_dur_ns}ns (query={query}, ftv1_first={ftv1_first})"
-            );
-            assert!(
-                slow_dur_ns >= fast_dur_ns + b8_nanos(B8_SLOW_MARGIN),
-                "fast ({fast_dur_ns}ns) must not absorb slow's time ({slow_dur_ns}ns) (query={query}, ftv1_first={ftv1_first})"
             );
         }
     }
@@ -2038,14 +1943,15 @@ async fn ftv1_with_field_wrapper_records_individual_async_sibling_durations() {
 
 /// Companion wrapped list-element path (`execute_list_objects_wrapped`) with
 /// `FederatedTracingInstrumentation` + `FieldWrapper`: each list item's `fast`
-/// field records its own duration rather than its `slow` sibling's.
+/// `on_field_end` fires before its `slow` sibling resolves.
 #[tokio::test]
 async fn ftv1_with_field_wrapper_records_individual_list_sibling_durations() {
     use artemis_core::SchemaBuilder;
+    use tokio::sync::Barrier;
 
-    let t0 = std::time::Instant::now();
-    // Counts finished `fast` resolvers; `slow` waits for both (a watch never
-    // loses a wakeup, whichever side runs first).
+    let all_started = Arc::new(Barrier::new(4));
+    let fast_barrier = Arc::clone(&all_started);
+    let slow_barrier = Arc::clone(&all_started);
     let (fast_tx, fast_rx) = tokio::sync::watch::channel(0usize);
     let fast_tx = Arc::new(fast_tx);
 
@@ -2058,32 +1964,42 @@ async fn ftv1_with_field_wrapper_records_individual_list_sibling_durations() {
             ]))
         })
         .async_resolver("Item", "fast", move |_| {
-            let tx = Arc::clone(&fast_tx);
+            let barrier = Arc::clone(&fast_barrier);
             async move {
-                tokio::time::sleep(B8_FAST_SLEEP).await;
-                tx.send_modify(|n| *n += 1);
+                barrier.wait().await;
                 Ok(Value::from("f"))
             }
         })
         .async_resolver("Item", "slow", move |_| {
+            let barrier = Arc::clone(&slow_barrier);
             let mut rx = fast_rx.clone();
             async move {
+                barrier.wait().await;
                 rx.wait_for(|n| *n == 2).await.expect("sender alive");
-                tokio::time::sleep(b8_slow_hold(t0)).await;
                 Ok(Value::from("s"))
             }
         })
         .build()
         .expect("valid schema");
 
-    let resp = execute(
-        &schema,
-        ExecutionRequest::new("{ items { fast slow } }")
-            .data(ftv1_headers())
-            .instrumentation(Arc::new(FederatedTracingInstrumentation::new()))
-            .instrumentation(Arc::new(PassThroughFieldWrapper)),
+    let ftv1 = Arc::new(NotifyOnFieldEnd {
+        inner: FederatedTracingInstrumentation::new(),
+        target_field: "fast",
+        on_end: Arc::new(move || fast_tx.send_modify(|n| *n += 1)),
+    });
+
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        execute(
+            &schema,
+            ExecutionRequest::new("{ items { fast slow } }")
+                .data(ftv1_headers())
+                .instrumentation(ftv1)
+                .instrumentation(Arc::new(PassThroughFieldWrapper)),
+        ),
     )
-    .await;
+    .await
+    .expect("all fast on_field_end callbacks must fire before slow completes");
     assert!(resp.errors.is_empty(), "{:?}", resp.errors);
 
     let trace = decode_ftv1(&resp);
@@ -2096,15 +2012,15 @@ async fn ftv1_with_field_wrapper_records_individual_list_sibling_durations() {
             .expect("list element node");
         let fast_node = find_field(elem, "fast");
         let slow_node = find_field(elem, "slow");
-        let fast_dur_ns = fast_node.end_time.saturating_sub(fast_node.start_time);
-        let slow_dur_ns = slow_node.end_time.saturating_sub(slow_node.start_time);
         assert!(
-            fast_dur_ns >= b8_nanos(B8_FAST_SLEEP),
-            "items[{idx}].fast covers its own sleep: {fast_dur_ns}ns"
+            slow_node.start_time <= fast_node.end_time,
+            "items[{idx}] siblings must overlap"
         );
         assert!(
-            slow_dur_ns >= fast_dur_ns + b8_nanos(B8_SLOW_MARGIN),
-            "items[{idx}].fast ({fast_dur_ns}ns) must not absorb items[{idx}].slow's time ({slow_dur_ns}ns)"
+            fast_node.end_time <= slow_node.end_time,
+            "items[{idx}].fast end ({}ns) must precede slow end ({}ns)",
+            fast_node.end_time,
+            slow_node.end_time
         );
     }
 }

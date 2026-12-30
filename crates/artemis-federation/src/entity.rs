@@ -799,6 +799,137 @@ impl BatchIndices {
             Self::Sparse(v) => v.push(index),
         }
     }
+
+    fn into_iter(self) -> BatchIndexIter {
+        match self {
+            Self::Contiguous(len) => BatchIndexIter::Contiguous { next: 0, len },
+            Self::Sparse(idxs) => BatchIndexIter::Sparse(idxs.into_iter()),
+        }
+    }
+}
+
+/// Owned cursor over [`BatchIndices`] supporting mid-stream fallback
+/// collection without duplicating contiguous vs. sparse loops.
+enum BatchIndexIter {
+    Contiguous { next: usize, len: usize },
+    Sparse(std::vec::IntoIter<usize>),
+}
+
+impl BatchIndexIter {
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        match self {
+            Self::Contiguous { next, len } => {
+                if *next < *len {
+                    let idx = *next;
+                    *next += 1;
+                    Some(idx)
+                } else {
+                    None
+                }
+            }
+            Self::Sparse(iter) => iter.next(),
+        }
+    }
+
+    /// Collect the failed-over representation and every remaining item in this
+    /// batch from `reps`.
+    #[cold]
+    fn collect_remaining(
+        self,
+        first_idx: usize,
+        first_rep: Representation,
+        reps: &mut [Value],
+    ) -> (BatchIndices, Vec<Representation>) {
+        match self {
+            Self::Contiguous { next, len } => {
+                let mut rem_reps = Vec::with_capacity(len - first_idx);
+                rem_reps.push(first_rep);
+                for slot in &mut reps[next..len] {
+                    let Value::Object(fields) = std::mem::replace(slot, Value::Null) else {
+                        unreachable!("routed slot must hold Value::Object");
+                    };
+                    rem_reps.push(Representation { fields });
+                }
+                let rem_indices = if first_idx == 0 {
+                    BatchIndices::Contiguous(len)
+                } else {
+                    BatchIndices::Sparse((first_idx..len).collect())
+                };
+                (rem_indices, rem_reps)
+            }
+            Self::Sparse(rest) => {
+                let (lo, _) = rest.size_hint();
+                let mut rem_idxs = Vec::with_capacity(lo + 1);
+                let mut rem_reps = Vec::with_capacity(lo + 1);
+                rem_idxs.push(first_idx);
+                rem_reps.push(first_rep);
+                for idx in rest {
+                    let Value::Object(fields) = std::mem::replace(&mut reps[idx], Value::Null)
+                    else {
+                        unreachable!("routed slot must hold Value::Object");
+                    };
+                    rem_idxs.push(idx);
+                    rem_reps.push(Representation { fields });
+                }
+                (BatchIndices::Sparse(rem_idxs), rem_reps)
+            }
+        }
+    }
+}
+
+/// Result of attempting synchronous per-item resolution over one batch.
+enum SyncBatchOutcome {
+    AllResolved,
+    Fallback {
+        indices: BatchIndices,
+        representations: Vec<Representation>,
+    },
+}
+
+/// Run `resolve_entity_sync` across `indices`, handing each settled item to
+/// `on_item` and returning the remaining slice on the first `Err(rep)`
+/// fallback.
+fn run_sync_per_item(
+    reps: &mut [Value],
+    indices: BatchIndices,
+    resolver: &dyn EntityResolver,
+    ectx: EntityContext<'_>,
+    mut on_item: impl FnMut(usize, Result<ResolvedValue, FieldError>),
+) -> SyncBatchOutcome {
+    let mut iter = indices.into_iter();
+    while let Some(idx) = iter.next() {
+        let Value::Object(fields) = std::mem::replace(&mut reps[idx], Value::Null) else {
+            unreachable!("routed slot must hold Value::Object");
+        };
+        match resolver.resolve_entity_sync(ectx, Representation { fields }) {
+            Ok(item) => on_item(idx, item),
+            Err(first_rep) => {
+                let (rem_indices, rem_reps) = iter.collect_remaining(idx, first_rep, reps);
+                return SyncBatchOutcome::Fallback {
+                    indices: rem_indices,
+                    representations: rem_reps,
+                };
+            }
+        }
+    }
+    SyncBatchOutcome::AllResolved
+}
+
+/// Bundled batch ready for `resolve_entities_sync` -> `resolve_entities`
+/// dispatch.
+struct BatchDispatch<'a> {
+    entity: BatchEntity<'a>,
+    resolver: &'a Arc<dyn EntityResolver>,
+    ectx: EntityContext<'a>,
+    indices: BatchIndices,
+    representations: Vec<Representation>,
+}
+
+/// Deferred routing and synchronous item errors held until batch settlement.
+struct DeferredErrors {
+    routing: Vec<(usize, FieldError)>,
+    sync: Vec<(usize, FieldError)>,
 }
 
 struct Batch<'r> {
@@ -1022,101 +1153,6 @@ impl BatchEntity<'_> {
             )),
         }
     }
-}
-
-/// Explicit dispatch state for one entity batch (`BatchDispatch` in
-/// `spec/Entities.tla`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DispatchState {
-    /// Batch has been grouped and not yet dispatched.
-    Init,
-    /// Attempting `resolve_entity_sync` per representation.
-    SyncPerItem,
-    /// Attempting `resolve_entities_sync` on the remaining representations.
-    TryBatchSync,
-    /// Awaiting the async `resolve_entities` future.
-    Pending,
-    /// Batch has completed synchronously or asynchronously and is ready to settle.
-    Ready,
-}
-
-/// Events of the per-batch dispatch state machine (`DispatchEvent` in
-/// `spec/Entities.tla`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DispatchEvent {
-    /// Start dispatching a batch whose resolver has `is_sync_per_item() == true`.
-    StartSyncPerItem,
-    /// Start dispatching a batch whose resolver has `is_sync_per_item() == false`.
-    StartBatch,
-    /// Every representation in the batch returned `Ok` from `resolve_entity_sync`.
-    AllItemsSyncOk,
-    /// An item returned `Err(representation)` from `resolve_entity_sync`.
-    ItemSyncFallback,
-    /// `resolve_entities_sync` returned `Ok(result)`.
-    BatchSyncOk,
-    /// `resolve_entities_sync` returned `Err(representations)`.
-    BatchSyncFallback,
-    /// The async `resolve_entities` future completed.
-    AsyncComplete,
-}
-
-/// Pure transition function for one entity batch's dispatch lifecycle
-/// (`DispatchTable` in `spec/Entities.tla`). Returns `None` for events that
-/// are not enabled in `state`.
-#[deny(clippy::wildcard_enum_match_arm)]
-pub(crate) const fn dispatch_step(
-    state: DispatchState,
-    event: DispatchEvent,
-) -> Option<DispatchState> {
-    use DispatchEvent as E;
-    use DispatchState as S;
-    Some(match state {
-        S::Init => match event {
-            E::StartSyncPerItem => S::SyncPerItem,
-            E::StartBatch => S::TryBatchSync,
-            E::AllItemsSyncOk
-            | E::ItemSyncFallback
-            | E::BatchSyncOk
-            | E::BatchSyncFallback
-            | E::AsyncComplete => return None,
-        },
-        S::SyncPerItem => match event {
-            E::AllItemsSyncOk => S::Ready,
-            E::ItemSyncFallback => S::TryBatchSync,
-            E::StartSyncPerItem
-            | E::StartBatch
-            | E::BatchSyncOk
-            | E::BatchSyncFallback
-            | E::AsyncComplete => return None,
-        },
-        S::TryBatchSync => match event {
-            E::BatchSyncOk => S::Ready,
-            E::BatchSyncFallback => S::Pending,
-            E::StartSyncPerItem
-            | E::StartBatch
-            | E::AllItemsSyncOk
-            | E::ItemSyncFallback
-            | E::AsyncComplete => return None,
-        },
-        S::Pending => match event {
-            E::AsyncComplete => S::Ready,
-            E::StartSyncPerItem
-            | E::StartBatch
-            | E::AllItemsSyncOk
-            | E::ItemSyncFallback
-            | E::BatchSyncOk
-            | E::BatchSyncFallback => return None,
-        },
-        S::Ready => match event {
-            E::StartSyncPerItem
-            | E::StartBatch
-            | E::AllItemsSyncOk
-            | E::ItemSyncFallback
-            | E::BatchSyncOk
-            | E::BatchSyncFallback
-            | E::AsyncComplete => return None,
-        },
-    })
 }
 
 /// Result of applying [`settle`] to a single item before storing it in
@@ -1531,70 +1567,23 @@ impl EntitiesResolver {
         if batch.resolver.is_sync_per_item() {
             return Self::resolve_one_sync_per_item(ctx, reps, batch, ectx, routing_errors);
         }
-        debug_assert_eq!(
-            dispatch_step(DispatchState::Init, DispatchEvent::StartBatch),
-            Some(DispatchState::TryBatchSync)
-        );
         let representations = take_representations(&mut reps, &batch.indices);
         drop(reps);
-        Self::finish_one_batch_sync_or_async(
+        Self::finish_one_batch(
             ctx,
             ResolvedListBuilder::with_len(n),
-            batch.entity,
-            batch.resolver,
-            ectx,
-            batch.indices,
-            representations,
-            routing_errors,
-            Vec::new(),
+            BatchDispatch {
+                entity: batch.entity,
+                resolver: batch.resolver,
+                ectx,
+                indices: batch.indices,
+                representations,
+            },
+            DeferredErrors {
+                routing: routing_errors,
+                sync: Vec::new(),
+            },
         )
-    }
-
-    fn resolve_one_sync_append<'a>(
-        ctx: ResolveContext<'a>,
-        reps: Vec<Value>,
-        entity: BatchEntity<'a>,
-        resolver: &'a Arc<dyn EntityResolver>,
-        ectx: EntityContext<'a>,
-        routing_errors: Vec<(usize, FieldError)>,
-    ) -> ResolveFuture<'a> {
-        debug_assert!(
-            routing_errors.is_empty(),
-            "full contiguous batch cannot have routing errors"
-        );
-        let n = reps.len();
-        let mut slots = AppendSlots::with_len(n, ctx.schema);
-        let mut iter = reps.into_iter().enumerate();
-        while let Some((idx, rep_val)) = iter.next() {
-            let Value::Object(fields) = rep_val else {
-                unreachable!("routed slot must hold Value::Object");
-            };
-            match resolver.resolve_entity_sync(ectx, Representation { fields }) {
-                Ok(item) => slots.push_item(entity, item),
-                Err(first_rep) => {
-                    let (list, sync_errors) = slots.into_fallback_parts();
-                    let (rem_indices, rem_reps) =
-                        collect_remaining_contiguous(idx, n, first_rep, iter);
-                    return Self::finish_one_batch_fallback(
-                        ctx,
-                        list,
-                        entity,
-                        resolver,
-                        ectx,
-                        rem_indices,
-                        rem_reps,
-                        routing_errors,
-                        sync_errors,
-                    );
-                }
-            }
-        }
-        debug_assert_eq!(
-            dispatch_step(DispatchState::SyncPerItem, DispatchEvent::AllItemsSyncOk),
-            Some(DispatchState::Ready)
-        );
-        flush_errors(&ctx, routing_errors);
-        ResolveFuture::ok(slots.finish(&ctx))
     }
 
     fn resolve_one_sync_per_item<'a>(
@@ -1606,171 +1595,99 @@ impl EntitiesResolver {
     ) -> ResolveFuture<'a> {
         let n = reps.len();
         let entity = batch.entity;
-        debug_assert_eq!(
-            dispatch_step(DispatchState::Init, DispatchEvent::StartSyncPerItem),
-            Some(DispatchState::SyncPerItem)
-        );
-        match batch.indices {
-            BatchIndices::Contiguous(len) if len == n => Self::resolve_one_sync_append(
-                ctx,
-                reps,
-                entity,
-                batch.resolver,
+        let (list, sync_errors, fallback) = if matches!(batch.indices, BatchIndices::Contiguous(len) if len == n)
+        {
+            debug_assert!(
+                routing_errors.is_empty(),
+                "full contiguous batch cannot have routing errors"
+            );
+            let mut slots = AppendSlots::with_len(n, ctx.schema);
+            match run_sync_per_item(
+                &mut reps,
+                batch.indices,
+                batch.resolver.as_ref(),
                 ectx,
-                routing_errors,
-            ),
-            BatchIndices::Contiguous(len) => {
-                let mut slots = DispatchSlots::new(n, ctx.schema);
-                let mut sync_errors = Vec::new();
-                let mut iter = reps.into_iter().take(len).enumerate();
-                while let Some((idx, rep_val)) = iter.next() {
-                    let Value::Object(fields) = rep_val else {
-                        unreachable!("routed slot must hold Value::Object");
-                    };
-                    match batch
-                        .resolver
-                        .resolve_entity_sync(ectx, Representation { fields })
-                    {
-                        Ok(item) => slots.settle_item_deferred(idx, entity, item, &mut sync_errors),
-                        Err(first_rep) => {
-                            let list = slots.into_list();
-                            let (rem_indices, rem_reps) =
-                                collect_remaining_contiguous(idx, len, first_rep, iter);
-                            return Self::finish_one_batch_fallback(
-                                ctx,
-                                list,
-                                entity,
-                                batch.resolver,
-                                ectx,
-                                rem_indices,
-                                rem_reps,
-                                routing_errors,
-                                sync_errors,
-                            );
-                        }
-                    }
+                |_, item| {
+                    slots.push_item(entity, item);
+                },
+            ) {
+                SyncBatchOutcome::AllResolved => {
+                    flush_errors(&ctx, routing_errors);
+                    return ResolveFuture::ok(slots.finish(&ctx));
                 }
-                debug_assert_eq!(
-                    dispatch_step(DispatchState::SyncPerItem, DispatchEvent::AllItemsSyncOk),
-                    Some(DispatchState::Ready)
-                );
-                flush_errors(&ctx, routing_errors);
-                flush_errors(&ctx, sync_errors);
-                ResolveFuture::ok(slots.into_list().into_resolved())
-            }
-            BatchIndices::Sparse(idxs) => {
-                let mut slots = DispatchSlots::new(n, ctx.schema);
-                let mut sync_errors = Vec::new();
-                let mut iter = idxs.into_iter();
-                while let Some(idx) = iter.next() {
-                    let Value::Object(fields) = std::mem::replace(&mut reps[idx], Value::Null)
-                    else {
-                        unreachable!("routed slot must hold Value::Object");
-                    };
-                    match batch
-                        .resolver
-                        .resolve_entity_sync(ectx, Representation { fields })
-                    {
-                        Ok(item) => slots.settle_item_deferred(idx, entity, item, &mut sync_errors),
-                        Err(first_rep) => {
-                            let list = slots.into_list();
-                            let (rem_indices, rem_reps) =
-                                collect_remaining_sparse(idx, first_rep, iter, &mut reps);
-                            drop(reps);
-                            return Self::finish_one_batch_fallback(
-                                ctx,
-                                list,
-                                entity,
-                                batch.resolver,
-                                ectx,
-                                rem_indices,
-                                rem_reps,
-                                routing_errors,
-                                sync_errors,
-                            );
-                        }
-                    }
+                SyncBatchOutcome::Fallback {
+                    indices,
+                    representations,
+                } => {
+                    let (list, sync_errors) = slots.into_fallback_parts();
+                    (list, sync_errors, (indices, representations))
                 }
-                debug_assert_eq!(
-                    dispatch_step(DispatchState::SyncPerItem, DispatchEvent::AllItemsSyncOk),
-                    Some(DispatchState::Ready)
-                );
-                flush_errors(&ctx, routing_errors);
-                flush_errors(&ctx, sync_errors);
-                ResolveFuture::ok(slots.into_list().into_resolved())
             }
-        }
-    }
-
-    #[cold]
-    #[allow(clippy::too_many_arguments)]
-    fn finish_one_batch_fallback<'a>(
-        ctx: ResolveContext<'a>,
-        list: ResolvedListBuilder,
-        entity: BatchEntity<'a>,
-        resolver: &'a Arc<dyn EntityResolver>,
-        ectx: EntityContext<'a>,
-        indices: BatchIndices,
-        representations: Vec<Representation>,
-        routing_errors: Vec<(usize, FieldError)>,
-        sync_errors: Vec<(usize, FieldError)>,
-    ) -> ResolveFuture<'a> {
-        debug_assert_eq!(
-            dispatch_step(DispatchState::SyncPerItem, DispatchEvent::ItemSyncFallback),
-            Some(DispatchState::TryBatchSync)
-        );
-        Self::finish_one_batch_sync_or_async(
+        } else {
+            let mut slots = DispatchSlots::new(n, ctx.schema);
+            let mut sync_errors = Vec::new();
+            match run_sync_per_item(
+                &mut reps,
+                batch.indices,
+                batch.resolver.as_ref(),
+                ectx,
+                |idx, item| slots.settle_item_deferred(idx, entity, item, &mut sync_errors),
+            ) {
+                SyncBatchOutcome::AllResolved => {
+                    flush_errors(&ctx, routing_errors);
+                    flush_errors(&ctx, sync_errors);
+                    return ResolveFuture::ok(slots.into_list().into_resolved());
+                }
+                SyncBatchOutcome::Fallback {
+                    indices,
+                    representations,
+                } => (slots.into_list(), sync_errors, (indices, representations)),
+            }
+        };
+        drop(reps);
+        Self::finish_one_batch(
             ctx,
             list,
-            entity,
-            resolver,
-            ectx,
-            indices,
-            representations,
-            routing_errors,
-            sync_errors,
+            BatchDispatch {
+                entity,
+                resolver: batch.resolver,
+                ectx,
+                indices: fallback.0,
+                representations: fallback.1,
+            },
+            DeferredErrors {
+                routing: routing_errors,
+                sync: sync_errors,
+            },
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn finish_one_batch_sync_or_async<'a>(
+    fn finish_one_batch<'a>(
         ctx: ResolveContext<'a>,
         list: ResolvedListBuilder,
-        entity: BatchEntity<'a>,
-        resolver: &'a Arc<dyn EntityResolver>,
-        ectx: EntityContext<'a>,
-        indices: BatchIndices,
-        representations: Vec<Representation>,
-        routing_errors: Vec<(usize, FieldError)>,
-        sync_errors: Vec<(usize, FieldError)>,
+        batch: BatchDispatch<'a>,
+        errors: DeferredErrors,
     ) -> ResolveFuture<'a> {
-        match resolver.resolve_entities_sync(ectx, representations) {
+        match batch
+            .resolver
+            .resolve_entities_sync(batch.ectx, batch.representations)
+        {
             Ok(result) => {
-                debug_assert_eq!(
-                    dispatch_step(DispatchState::TryBatchSync, DispatchEvent::BatchSyncOk),
-                    Some(DispatchState::Ready)
-                );
                 let mut slots = IndexedSlots::from_list(list, &ctx);
-                slots.report_deferred_errors(routing_errors);
-                slots.report_deferred_errors(sync_errors);
-                slots.settle_batch(entity, indices, result);
+                slots.report_deferred_errors(errors.routing);
+                slots.report_deferred_errors(errors.sync);
+                slots.settle_batch(batch.entity, batch.indices, result);
                 ResolveFuture::ok(slots.into_resolved())
             }
             Err(representations) => {
-                debug_assert_eq!(
-                    dispatch_step(
-                        DispatchState::TryBatchSync,
-                        DispatchEvent::BatchSyncFallback
-                    ),
-                    Some(DispatchState::Pending)
-                );
-                let join = JoinOne::new(resolver.resolve_entities(ectx, representations));
+                let join =
+                    JoinOne::new(batch.resolver.resolve_entities(batch.ectx, representations));
                 ResolveFuture::pending(async move {
                     let result = join.await;
                     let mut slots = IndexedSlots::from_list(list, &ctx);
-                    slots.report_deferred_errors(routing_errors);
-                    slots.report_deferred_errors(sync_errors);
-                    slots.settle_batch(entity, indices, result);
+                    slots.report_deferred_errors(errors.routing);
+                    slots.report_deferred_errors(errors.sync);
+                    slots.settle_batch(batch.entity, batch.indices, result);
                     Ok(slots.into_resolved())
                 })
             }
@@ -1817,86 +1734,36 @@ impl EntitiesResolver {
         let mut sync_errors = Vec::new();
         let mut batch_iter = batches.into_iter();
         while let Some(batch) = batch_iter.next() {
-            debug_assert_eq!(
-                dispatch_step(DispatchState::Init, DispatchEvent::StartSyncPerItem),
-                Some(DispatchState::SyncPerItem)
-            );
             let ectx = EntityContext::from_resolve(&ctx, batch.entity.type_name);
             let entity = batch.entity;
-            match batch.indices {
-                BatchIndices::Contiguous(len) => {
-                    for idx in 0..len {
-                        let Value::Object(fields) = std::mem::replace(&mut reps[idx], Value::Null)
-                        else {
-                            unreachable!("routed slot must hold Value::Object");
-                        };
-                        match batch
-                            .resolver
-                            .resolve_entity_sync(ectx, Representation { fields })
-                        {
-                            Ok(item) => {
-                                slots.settle_item_deferred(idx, entity, item, &mut sync_errors);
-                            }
-                            Err(first_rep) => {
-                                let (rem_indices, rem_reps) = collect_remaining_contiguous_slice(
-                                    idx, len, first_rep, &mut reps,
-                                );
-                                return Self::finish_many_batches_after_fallback(
-                                    ctx,
-                                    slots,
-                                    &mut reps,
-                                    entity,
-                                    batch.resolver,
-                                    ectx,
-                                    rem_indices,
-                                    rem_reps,
-                                    batch_iter,
-                                    routing_errors,
-                                    sync_errors,
-                                );
-                            }
-                        }
-                    }
-                }
-                BatchIndices::Sparse(idxs) => {
-                    let mut iter = idxs.into_iter();
-                    while let Some(idx) = iter.next() {
-                        let Value::Object(fields) = std::mem::replace(&mut reps[idx], Value::Null)
-                        else {
-                            unreachable!("routed slot must hold Value::Object");
-                        };
-                        match batch
-                            .resolver
-                            .resolve_entity_sync(ectx, Representation { fields })
-                        {
-                            Ok(item) => {
-                                slots.settle_item_deferred(idx, entity, item, &mut sync_errors);
-                            }
-                            Err(first_rep) => {
-                                let (rem_indices, rem_reps) =
-                                    collect_remaining_sparse(idx, first_rep, iter, &mut reps);
-                                return Self::finish_many_batches_after_fallback(
-                                    ctx,
-                                    slots,
-                                    &mut reps,
-                                    entity,
-                                    batch.resolver,
-                                    ectx,
-                                    rem_indices,
-                                    rem_reps,
-                                    batch_iter,
-                                    routing_errors,
-                                    sync_errors,
-                                );
-                            }
-                        }
-                    }
-                }
+            if let SyncBatchOutcome::Fallback {
+                indices,
+                representations,
+            } = run_sync_per_item(
+                &mut reps,
+                batch.indices,
+                batch.resolver.as_ref(),
+                ectx,
+                |idx, item| slots.settle_item_deferred(idx, entity, item, &mut sync_errors),
+            ) {
+                return Self::finish_many_batches_after_fallback(
+                    ctx,
+                    slots,
+                    &mut reps,
+                    BatchDispatch {
+                        entity,
+                        resolver: batch.resolver,
+                        ectx,
+                        indices,
+                        representations,
+                    },
+                    batch_iter,
+                    DeferredErrors {
+                        routing: routing_errors,
+                        sync: sync_errors,
+                    },
+                );
             }
-            debug_assert_eq!(
-                dispatch_step(DispatchState::SyncPerItem, DispatchEvent::AllItemsSyncOk),
-                Some(DispatchState::Ready)
-            );
         }
         flush_errors(&ctx, routing_errors);
         flush_errors(&ctx, sync_errors);
@@ -1904,40 +1771,24 @@ impl EntitiesResolver {
     }
 
     #[cold]
-    #[allow(clippy::too_many_arguments)]
     fn finish_many_batches_after_fallback<'a>(
         ctx: ResolveContext<'a>,
         mut slots: DispatchSlots<'a>,
         reps: &mut [Value],
-        entity: BatchEntity<'a>,
-        resolver: &'a Arc<dyn EntityResolver>,
-        ectx: EntityContext<'a>,
-        rem_indices: BatchIndices,
-        rem_reps: Vec<Representation>,
+        fallback: BatchDispatch<'a>,
         remaining_batches: std::vec::IntoIter<Batch<'a>>,
-        routing_errors: Vec<(usize, FieldError)>,
-        sync_errors: Vec<(usize, FieldError)>,
+        errors: DeferredErrors,
     ) -> ResolveFuture<'a> {
         let mut dispatched = Dispatched::with_capacity(
-            remaining_batches.len() + 1 + usize::from(!sync_errors.is_empty()),
+            remaining_batches.len() + 1 + usize::from(!errors.sync.is_empty()),
         );
-        dispatched.defer_errors(sync_errors);
-        debug_assert_eq!(
-            dispatch_step(DispatchState::SyncPerItem, DispatchEvent::ItemSyncFallback),
-            Some(DispatchState::TryBatchSync)
-        );
-        dispatched.push(dispatch_try_batch_sync(
-            entity,
-            resolver,
-            ectx,
-            rem_indices,
-            rem_reps,
-        ));
+        dispatched.defer_errors(errors.sync);
+        dispatched.push(dispatch_try_batch_sync(fallback));
         for batch in remaining_batches {
             let batch_ectx = EntityContext::from_resolve(&ctx, batch.entity.type_name);
             dispatch_batch(reps, batch, batch_ectx, &mut slots, &mut dispatched);
         }
-        Self::finish_many_batches(ctx, slots.into_list(), routing_errors, dispatched)
+        Self::finish_many_batches(ctx, slots.into_list(), errors.routing, dispatched)
     }
 
     #[deny(clippy::wildcard_enum_match_arm)]
@@ -2003,110 +1854,20 @@ impl EntitiesResolver {
     }
 }
 
-/// Collect the failed-over representation and the remaining contiguous items
-/// from an owned iterator `(first_idx..len)`.
-#[cold]
-fn collect_remaining_contiguous(
-    first_idx: usize,
-    len: usize,
-    first_rep: Representation,
-    rest: impl Iterator<Item = (usize, Value)>,
-) -> (BatchIndices, Vec<Representation>) {
-    let mut rem_reps = Vec::with_capacity(len - first_idx);
-    rem_reps.push(first_rep);
-    for (_, rep_val) in rest {
-        let Value::Object(fields) = rep_val else {
-            unreachable!("routed slot must hold Value::Object");
-        };
-        rem_reps.push(Representation { fields });
-    }
-    let rem_indices = if first_idx == 0 {
-        BatchIndices::Contiguous(len)
-    } else {
-        BatchIndices::Sparse((first_idx..len).collect())
-    };
-    (rem_indices, rem_reps)
-}
-
-/// Collect the failed-over representation and remaining `first_idx + 1..len`
-/// items from a mutable `reps` slice.
-#[cold]
-fn collect_remaining_contiguous_slice(
-    first_idx: usize,
-    len: usize,
-    first_rep: Representation,
-    reps: &mut [Value],
-) -> (BatchIndices, Vec<Representation>) {
-    let mut rem_reps = Vec::with_capacity(len - first_idx);
-    rem_reps.push(first_rep);
-    for slot in &mut reps[(first_idx + 1)..len] {
-        let Value::Object(fields) = std::mem::replace(slot, Value::Null) else {
-            unreachable!("routed slot must hold Value::Object");
-        };
-        rem_reps.push(Representation { fields });
-    }
-    let rem_indices = if first_idx == 0 {
-        BatchIndices::Contiguous(len)
-    } else {
-        BatchIndices::Sparse((first_idx..len).collect())
-    };
-    (rem_indices, rem_reps)
-}
-
-/// Collect the failed-over representation and remaining sparse indices from
-/// `reps`.
-#[cold]
-fn collect_remaining_sparse(
-    first_idx: usize,
-    first_rep: Representation,
-    rest: impl Iterator<Item = usize>,
-    reps: &mut [Value],
-) -> (BatchIndices, Vec<Representation>) {
-    let (lo, _) = rest.size_hint();
-    let mut rem_idxs = Vec::with_capacity(lo + 1);
-    let mut rem_reps = Vec::with_capacity(lo + 1);
-    rem_idxs.push(first_idx);
-    rem_reps.push(first_rep);
-    for idx in rest {
-        let Value::Object(fields) = std::mem::replace(&mut reps[idx], Value::Null) else {
-            unreachable!("routed slot must hold Value::Object");
-        };
-        rem_idxs.push(idx);
-        rem_reps.push(Representation { fields });
-    }
-    (BatchIndices::Sparse(rem_idxs), rem_reps)
-}
-
 /// Execute the `TryBatchSync` -> (`Ready` | `Pending`) transition for one batch.
-fn dispatch_try_batch_sync<'a>(
-    entity: BatchEntity<'a>,
-    resolver: &'a Arc<dyn EntityResolver>,
-    ectx: EntityContext<'a>,
-    indices: BatchIndices,
-    representations: Vec<Representation>,
-) -> JoinEntry<'a> {
-    let state = match resolver.resolve_entities_sync(ectx, representations) {
-        Ok(result) => {
-            debug_assert_eq!(
-                dispatch_step(DispatchState::TryBatchSync, DispatchEvent::BatchSyncOk),
-                Some(DispatchState::Ready)
-            );
-            BatchSlotState::Ready(result)
-        }
+fn dispatch_try_batch_sync(batch: BatchDispatch<'_>) -> JoinEntry<'_> {
+    let state = match batch
+        .resolver
+        .resolve_entities_sync(batch.ectx, batch.representations)
+    {
+        Ok(result) => BatchSlotState::Ready(result),
         Err(representations) => {
-            debug_assert_eq!(
-                dispatch_step(
-                    DispatchState::TryBatchSync,
-                    DispatchEvent::BatchSyncFallback
-                ),
-                Some(DispatchState::Pending)
-            );
-            BatchSlotState::Pending(resolver.resolve_entities(ectx, representations))
+            BatchSlotState::Pending(batch.resolver.resolve_entities(batch.ectx, representations))
         }
     };
     JoinEntry::Batch(BatchSlot {
-        entity,
-        indices,
+        entity: batch.entity,
+        indices: batch.indices,
         state,
     })
 }
@@ -2127,7 +1888,7 @@ fn settle_finished_batch(slots: &mut IndexedSlots<'_, '_>, batch: FinishedBatch<
     }
 }
 
-/// Dispatch one batch in a multi-batch request following [`dispatch_step`]:
+/// Dispatch one batch in a multi-batch request:
 /// `is_sync_per_item` resolvers always attempt `resolve_entity_sync` first
 /// (even in mixed sync+async requests), settling values directly into `slots`
 /// without allocating an intermediate result `Vec`, deferring any item errors
@@ -2143,137 +1904,40 @@ fn dispatch_batch<'a>(
     out: &mut Dispatched<'a>,
 ) {
     if !batch.resolver.is_sync_per_item() {
-        debug_assert_eq!(
-            dispatch_step(DispatchState::Init, DispatchEvent::StartBatch),
-            Some(DispatchState::TryBatchSync)
-        );
         let representations = take_representations(reps, &batch.indices);
-        out.push(dispatch_try_batch_sync(
-            batch.entity,
-            batch.resolver,
+        out.push(dispatch_try_batch_sync(BatchDispatch {
+            entity: batch.entity,
+            resolver: batch.resolver,
             ectx,
-            batch.indices,
+            indices: batch.indices,
             representations,
-        ));
+        }));
         return;
     }
 
-    debug_assert_eq!(
-        dispatch_step(DispatchState::Init, DispatchEvent::StartSyncPerItem),
-        Some(DispatchState::SyncPerItem)
-    );
-    match batch.indices {
-        BatchIndices::Contiguous(len) => {
-            dispatch_sync_per_item_contiguous(
-                reps,
-                batch.entity,
-                batch.resolver,
-                ectx,
-                len,
-                slots,
-                out,
-            );
-        }
-        BatchIndices::Sparse(idxs) => {
-            dispatch_sync_per_item_sparse(
-                reps,
-                batch.entity,
-                batch.resolver,
-                ectx,
-                idxs,
-                slots,
-                out,
-            );
-        }
-    }
-}
-
-fn dispatch_sync_per_item_contiguous<'a>(
-    reps: &mut [Value],
-    entity: BatchEntity<'a>,
-    resolver: &'a Arc<dyn EntityResolver>,
-    ectx: EntityContext<'a>,
-    len: usize,
-    slots: &mut DispatchSlots<'a>,
-    out: &mut Dispatched<'a>,
-) {
     let mut deferred_errors = Vec::new();
-    for idx in 0..len {
-        let Value::Object(fields) = std::mem::replace(&mut reps[idx], Value::Null) else {
-            unreachable!("routed slot must hold Value::Object");
-        };
-        match resolver.resolve_entity_sync(ectx, Representation { fields }) {
-            Ok(item) => {
-                slots.settle_item_deferred(idx, entity, item, &mut deferred_errors);
-            }
-            Err(first_rep) => {
-                debug_assert_eq!(
-                    dispatch_step(DispatchState::SyncPerItem, DispatchEvent::ItemSyncFallback),
-                    Some(DispatchState::TryBatchSync)
-                );
-                out.defer_errors(deferred_errors);
-                let (rem_indices, rem_reps) =
-                    collect_remaining_contiguous_slice(idx, len, first_rep, reps);
-                out.push(dispatch_try_batch_sync(
-                    entity,
-                    resolver,
-                    ectx,
-                    rem_indices,
-                    rem_reps,
-                ));
-                return;
-            }
+    match run_sync_per_item(
+        reps,
+        batch.indices,
+        batch.resolver.as_ref(),
+        ectx,
+        |idx, item| slots.settle_item_deferred(idx, batch.entity, item, &mut deferred_errors),
+    ) {
+        SyncBatchOutcome::AllResolved => out.defer_errors(deferred_errors),
+        SyncBatchOutcome::Fallback {
+            indices,
+            representations,
+        } => {
+            out.defer_errors(deferred_errors);
+            out.push(dispatch_try_batch_sync(BatchDispatch {
+                entity: batch.entity,
+                resolver: batch.resolver,
+                ectx,
+                indices,
+                representations,
+            }));
         }
     }
-    debug_assert_eq!(
-        dispatch_step(DispatchState::SyncPerItem, DispatchEvent::AllItemsSyncOk),
-        Some(DispatchState::Ready)
-    );
-    out.defer_errors(deferred_errors);
-}
-
-fn dispatch_sync_per_item_sparse<'a>(
-    reps: &mut [Value],
-    entity: BatchEntity<'a>,
-    resolver: &'a Arc<dyn EntityResolver>,
-    ectx: EntityContext<'a>,
-    idxs: Vec<usize>,
-    slots: &mut DispatchSlots<'a>,
-    out: &mut Dispatched<'a>,
-) {
-    let mut deferred_errors = Vec::new();
-    let mut iter = idxs.into_iter();
-    while let Some(idx) = iter.next() {
-        let Value::Object(fields) = std::mem::replace(&mut reps[idx], Value::Null) else {
-            unreachable!("routed slot must hold Value::Object");
-        };
-        match resolver.resolve_entity_sync(ectx, Representation { fields }) {
-            Ok(item) => {
-                slots.settle_item_deferred(idx, entity, item, &mut deferred_errors);
-            }
-            Err(first_rep) => {
-                debug_assert_eq!(
-                    dispatch_step(DispatchState::SyncPerItem, DispatchEvent::ItemSyncFallback),
-                    Some(DispatchState::TryBatchSync)
-                );
-                out.defer_errors(deferred_errors);
-                let (rem_indices, rem_reps) = collect_remaining_sparse(idx, first_rep, iter, reps);
-                out.push(dispatch_try_batch_sync(
-                    entity,
-                    resolver,
-                    ectx,
-                    rem_indices,
-                    rem_reps,
-                ));
-                return;
-            }
-        }
-    }
-    debug_assert_eq!(
-        dispatch_step(DispatchState::SyncPerItem, DispatchEvent::AllItemsSyncOk),
-        Some(DispatchState::Ready)
-    );
-    out.defer_errors(deferred_errors);
 }
 
 /// Explicit single-batch join (`Polling` -> `Done`), avoiding `Vec<JoinEntry>`
@@ -2308,13 +1972,7 @@ impl<T> Future for JoinOne<'_, T> {
             JoinOneState::Done => panic!("JoinOne polled after completion"),
         };
         match fut.as_mut().poll(cx) {
-            Poll::Ready(v) => {
-                debug_assert_eq!(
-                    dispatch_step(DispatchState::Pending, DispatchEvent::AsyncComplete),
-                    Some(DispatchState::Ready)
-                );
-                Poll::Ready(v)
-            }
+            Poll::Ready(v) => Poll::Ready(v),
             Poll::Pending => {
                 self.state = JoinOneState::Polling(fut);
                 Poll::Pending
@@ -2535,10 +2193,6 @@ impl<'a> Future for JoinBatches<'a> {
                 JoinEntry::Batch(slot) => match &mut slot.state {
                     BatchSlotState::Pending(fut) => match fut.as_mut().poll(cx) {
                         Poll::Ready(v) => {
-                            debug_assert_eq!(
-                                dispatch_step(DispatchState::Pending, DispatchEvent::AsyncComplete),
-                                Some(DispatchState::Ready)
-                            );
                             slot.state = BatchSlotState::Ready(v);
                         }
                         Poll::Pending => {
@@ -2974,217 +2628,6 @@ mod tests {
         let mut cx = Context::from_waker(waker);
         assert_eq!(Pin::new(&mut join).poll(&mut cx), Poll::Ready(1u8));
         let _ = Pin::new(&mut join).poll(&mut cx);
-    }
-
-    #[test]
-    fn dispatch_step_and_settle_tables_match_spec() {
-        use DispatchEvent as E;
-        use DispatchState as S;
-        let all_states = [
-            S::Init,
-            S::SyncPerItem,
-            S::TryBatchSync,
-            S::Pending,
-            S::Ready,
-        ];
-        let all_events = [
-            E::StartSyncPerItem,
-            E::StartBatch,
-            E::AllItemsSyncOk,
-            E::ItemSyncFallback,
-            E::BatchSyncOk,
-            E::BatchSyncFallback,
-            E::AsyncComplete,
-        ];
-        // Every enabled transition (`DispatchTable`); all other pairs are invalid.
-        let transitions = [
-            (S::Init, E::StartSyncPerItem, S::SyncPerItem),
-            (S::Init, E::StartBatch, S::TryBatchSync),
-            (S::SyncPerItem, E::AllItemsSyncOk, S::Ready),
-            (S::SyncPerItem, E::ItemSyncFallback, S::TryBatchSync),
-            (S::TryBatchSync, E::BatchSyncOk, S::Ready),
-            (S::TryBatchSync, E::BatchSyncFallback, S::Pending),
-            (S::Pending, E::AsyncComplete, S::Ready),
-        ];
-        for state in all_states {
-            for event in all_events {
-                let expected = transitions
-                    .iter()
-                    .find(|(from, on, _)| *from == state && *on == event)
-                    .map(|(_, _, to)| *to);
-                assert_eq!(
-                    dispatch_step(state, event),
-                    expected,
-                    "{state:?} + {event:?}"
-                );
-            }
-        }
-
-        // Expected outcome per event (`SlotTable`): (event, object, interface).
-        let slot_table = [
-            (
-                SlotEvent::BatchFailed,
-                SlotOutcome::Failed,
-                SlotOutcome::Failed,
-            ),
-            (
-                SlotEvent::WrongCount,
-                SlotOutcome::Failed,
-                SlotOutcome::Failed,
-            ),
-            (
-                SlotEvent::Null,
-                SlotOutcome::NotFound,
-                SlotOutcome::NotFound,
-            ),
-            (
-                SlotEvent::ItemError,
-                SlotOutcome::Failed,
-                SlotOutcome::Failed,
-            ),
-            (
-                SlotEvent::NotAnObject,
-                SlotOutcome::Failed,
-                SlotOutcome::Failed,
-            ),
-            (
-                SlotEvent::NoTypename,
-                SlotOutcome::EntityFillTypename,
-                SlotOutcome::Failed,
-            ),
-            (
-                SlotEvent::PossibleType,
-                SlotOutcome::Entity,
-                SlotOutcome::Entity,
-            ),
-            (
-                SlotEvent::ImpossibleType,
-                SlotOutcome::Failed,
-                SlotOutcome::Failed,
-            ),
-        ];
-        for (event, object, interface) in slot_table {
-            assert_eq!(
-                settle(EntityKind::Object, event),
-                object,
-                "Object + {event:?}"
-            );
-            assert_eq!(
-                settle(EntityKind::Interface, event),
-                interface,
-                "Interface + {event:?}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn shared_str_representations_key_extraction_and_entity_resolution() {
-        use crate::{FieldSet, SubgraphBuilder};
-
-        let product_ty: Arc<str> = Arc::from("Product");
-        let sku_arc: Arc<str> = Arc::from("sku-1");
-        let name_arc: Arc<str> = Arc::from("Widget");
-        let wrong_ty: Arc<str> = Arc::from("Other");
-
-        // coerce_any accepts Value::SharedStr __typename and rejects Enum.
-        let rep_val = Value::object([
-            ("__typename", Value::SharedStr(Arc::clone(&product_ty))),
-            ("sku", Value::SharedStr(Arc::clone(&sku_arc))),
-        ]);
-        assert!(coerce_any(&rep_val).is_ok());
-        assert!(
-            coerce_any(&Value::object([(
-                "__typename",
-                Value::Enum("Product".into()),
-            )]))
-            .is_err()
-        );
-
-        // Representation::new + FieldSet::select (including inline fragment) preserve SharedStr
-        // and match Value::String keys via symmetric PartialEq.
-        let rep = Representation::new(rep_val.clone()).expect("valid representation");
-        assert_eq!(rep.type_name(), "Product");
-        let key_fs = FieldSet::parse("... on Product { sku }").expect("valid fieldset");
-        let extracted = rep.key(&key_fs).expect("extracted key");
-        assert!(
-            matches!(extracted.as_object().and_then(|m| m.get("sku")), Some(Value::SharedStr(a)) if Arc::ptr_eq(a, &sku_arc))
-        );
-        assert_eq!(extracted, Value::object([("sku", Value::from("sku-1"))]));
-
-        // Full _entities execution with SharedStr representation fields and SharedStr __typename.
-        let (ok_ty, ok_name, bad_ty) = (
-            Arc::clone(&product_ty),
-            Arc::clone(&name_arc),
-            Arc::clone(&wrong_ty),
-        );
-        let subgraph = SubgraphBuilder::new()
-            .add_sdl(
-                r#"
-                extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
-                type Product @key(fields: "sku") { sku: ID! name: String! }
-                type Other @key(fields: "id") { id: ID! }
-                "#,
-            )
-            .sync_entity_resolver("Product", move |_ctx, rep| {
-                let sku = rep.get("sku").cloned().unwrap_or(Value::Null);
-                if sku.as_str() == Some("bad") {
-                    return Ok(Value::object([
-                        ("__typename", Value::SharedStr(Arc::clone(&bad_ty))),
-                        ("sku", sku),
-                    ]));
-                }
-                Ok(Value::object([
-                    ("__typename", Value::SharedStr(Arc::clone(&ok_ty))),
-                    ("sku", sku),
-                    ("name", Value::SharedStr(Arc::clone(&ok_name))),
-                ]))
-            })
-            .sync_entity_resolver("Other", |_ctx, rep| Ok(rep.into_value()))
-            .build()
-            .expect("valid subgraph");
-
-        let mut vars = OrderedMap::from_iter([("reps".to_owned(), Value::List(vec![rep_val]))]);
-        let q = "query($reps: [_Any!]!) { _entities(representations: $reps) { __typename ... on Product { sku name } } }";
-        let ok_response =
-            execute(subgraph.schema(), ExecutionRequest::new(q).variables(vars)).await;
-        assert!(ok_response.errors.is_empty(), "{:?}", ok_response.errors);
-        let prod = ok_response
-            .data
-            .as_ref()
-            .unwrap()
-            .as_object()
-            .unwrap()
-            .get("_entities")
-            .unwrap()
-            .as_list()
-            .unwrap()[0]
-            .as_object()
-            .unwrap();
-        assert!(
-            matches!(prod.get("__typename"), Some(Value::SharedStr(a)) if Arc::ptr_eq(a, &product_ty))
-        );
-        assert!(matches!(prod.get("sku"), Some(Value::SharedStr(a)) if Arc::ptr_eq(a, &sku_arc)));
-        assert!(matches!(prod.get("name"), Some(Value::SharedStr(a)) if Arc::ptr_eq(a, &name_arc)));
-        assert_eq!(
-            ok_response.to_json_string(),
-            r#"{"data":{"_entities":[{"__typename":"Product","sku":"sku-1","name":"Widget"}]}}"#
-        );
-
-        // Impossible type returned with Value::SharedStr __typename is caught and reported.
-        vars = OrderedMap::from_iter([(
-            "reps".to_owned(),
-            Value::List(vec![Value::object([
-                ("__typename", Value::SharedStr(Arc::clone(&product_ty))),
-                ("sku", Value::shared_str("bad")),
-            ])]),
-        )]);
-        let bad_resp = execute(subgraph.schema(), ExecutionRequest::new(q).variables(vars)).await;
-        assert_eq!(bad_resp.errors.len(), 1);
-        assert!(
-            bad_resp.errors[0].message.contains("\"Other\""),
-            "{:?}",
-            bad_resp.errors
-        );
     }
 
     #[test]

@@ -8,8 +8,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use crate::hash::FastHashMap;
-use crate::join::{ActiveDispatches, WavePass, WaveSource, run_with_dispatch};
-use crate::lifecycle::{WaveAction, WaveEvent, WavePhase, wave_transition};
+use crate::join::{ActiveDispatches, WaveSource, poll_wave_loop, run_with_dispatch};
 use crate::loader::{BatchLoader, DataLoader, DispatchFuture, Dispatchable};
 use crate::observer::LoaderObserver;
 
@@ -523,57 +522,12 @@ impl Future for DispatchAllFuture<'_> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let (mut phase, mut action) =
-            wave_transition(WavePhase::Polling, WaveEvent::PollEntered).expect("valid PollEntered");
-        loop {
-            match action {
-                WaveAction::PollPass => match this.active.poll_pass(cx) {
-                    WavePass::AllDone(total) => {
-                        let (next, act) = wave_transition(phase, WaveEvent::PassAllDone)
-                            .expect("valid PassAllDone");
-                        debug_assert_eq!((next, act), (WavePhase::Done, WaveAction::ReturnReady));
-                        return Poll::Ready(total);
-                    }
-                    WavePass::Progressed => {
-                        (phase, action) = wave_transition(phase, WaveEvent::PassProgressed)
-                            .expect("valid PassProgressed");
-                    }
-                    WavePass::PendingAfterEmptyWave => {
-                        (phase, action) = wave_transition(phase, WaveEvent::PassEmptyOnly)
-                            .expect("valid PassEmptyOnly");
-                    }
-                    WavePass::PendingQuiet => {
-                        (phase, action) =
-                            wave_transition(phase, WaveEvent::PassQuiet).expect("valid PassQuiet");
-                    }
-                },
-                WaveAction::CheckPending => {
-                    let event = if this.registry.has_pending() {
-                        WaveEvent::PendingKeys
-                    } else {
-                        WaveEvent::NoPendingKeys
-                    };
-                    (phase, action) =
-                        wave_transition(phase, event).expect("valid CheckPending transition");
-                }
-                WaveAction::SpawnChained => {
-                    if this.registry.spawn_pending_into(&mut this.active) {
-                        action = WaveAction::PollPass;
-                    } else {
-                        // Another task drained the pending keys between CheckPending and spawn.
-                        return Poll::Pending;
-                    }
-                }
-                WaveAction::YieldAndWake => {
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
-                }
-                WaveAction::ReturnPending => return Poll::Pending,
-                WaveAction::ReturnReady => {
-                    unreachable!("ReturnReady handled directly on WavePass::AllDone")
-                }
-            }
-        }
+        poll_wave_loop(
+            &mut this.active,
+            || this.registry.has_pending(),
+            |active| this.registry.spawn_pending_into(active),
+            cx,
+        )
     }
 }
 

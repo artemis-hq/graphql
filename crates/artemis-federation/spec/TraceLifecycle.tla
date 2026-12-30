@@ -9,8 +9,7 @@
 \*     atomically via `compare_exchange_weak(AcqRel, Acquire)` on mutex poison,
 \*     and read lock-free with `Ordering::Acquire` in `phase()` / `ignores()` /
 \*     `on_field_start()`).
-\*   - Every hook routes through three pure tables in `lifecycle.rs` (pinned
-\*     row-by-row by `lifecycle::tests::decision_and_transition_tables_match_spec`):
+\*   - Every hook routes through three pure tables in `lifecycle.rs`:
 \*       1. `DecideFieldStart` (`lifecycle::decide_field_start`, 48 rows)
 \*       2. `ClassifyFieldEnd` (`lifecycle::classify_field_end`, 16 rows)
 \*       3. `Step` (`lifecycle::transition`, 3 x 9 = 27 pairs)

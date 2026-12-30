@@ -150,7 +150,7 @@ done
 - `span_transition`, `SpanGuard`, `SharedSpanGuard`, or `SpanHandle`
   (`src/lifecycle.rs`) change, a hook starts a span without creating its
   guard in the same step, or a new span site is added (`SpanLifecycle.tla`).
-- `request_mode`, `RequestFacts`, the `RequestState` modes, or what a hook
+- `request_mode`, `RequestSpanState`, `ParentTraceState`, the `RequestState` modes, or what a hook
   attaches as current change; artemis-core changes its request hook
   guarantees; a new tracer or parent behaviour matters (for example a
   propagator that extracts suppression) (`RequestTrace.tla`).
