@@ -17,8 +17,8 @@
 //!
 //! ```toml
 //! [dependencies]
-//! artemis-server = "0.1"
-//! artemis-schema-first = "0.1"
+//! artemis-server = "0.2.0"
+//! artemis-schema-first = "0.2.0"
 //! ```
 //!
 //! ```ignore

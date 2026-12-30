@@ -50,12 +50,17 @@ let server = Server::builder()
 assert!(!server.is_federated());
 ```
 
-`Book.id` and `Book.title` have no resolver. Fields of an object type
-default to reading the matching field from the returned `Book` struct (or
-from a dynamic `Value::object` when you need one as an escape hatch).
-`Query.book` and `Query.books` are root fields, so they need one. A root
-field without a resolver, or a resolver for a field that does not exist, is
-a build error that lists every problem at once:
+`Book.id` and `Book.title` have no resolver. Object fields without
+arguments default to reading the matching field from the returned `Book`
+struct (or from a dynamic `Value::object` escape hatch). By default
+(`Requirements::default()`), these require a resolver:
+
+- root operation fields (`Query`, `Mutation`, `Subscription`),
+- object fields that declare arguments (`Requirements::fields_with_arguments`), and
+- resolvable federation entity types (`Requirements::entity_resolvers`).
+
+A missing required resolver, or a resolver for a field that does
+not exist, is a build error that lists every problem at once:
 
 ```rust
 use artemis_server::{DiagnosticCode, Server};
@@ -69,6 +74,21 @@ let err = Server::builder()
 let codes: Vec<DiagnosticCode> = err.diagnostics.iter().map(|d| d.code).collect();
 assert_eq!(codes, [DiagnosticCode::UnknownField, DiagnosticCode::MissingResolver]);
 ```
+
+## Schema files
+
+`ServerBuilder` loads SDL from strings or disk and merges multiple sources:
+
+- `sdl_named("inventory.graphql", include_str!("../schema/inventory.graphql"))`:
+  embeds the SDL in the binary while keeping the file name in startup
+  diagnostics (`examples/subgraph` uses this). Prefer `include_str!` when
+  the schema ships with the binary and you want no runtime file-path
+  dependencies.
+- `sdl_path(path)` / `sdl_paths([a, b])`: reads a file or recursively loads
+  every `.graphql`, `.graphqls`, and `.gql` file under a directory at
+  startup, reporting read failures as `DiagnosticCode::SdlRead` in `build`.
+  Prefer runtime paths when schemas are mounted or composed outside the
+  binary.
 
 ## Testing it
 
@@ -121,7 +141,9 @@ async fn main() -> std::io::Result<()> {
 ```
 
 Attach per-request data from HTTP headers or middleware extensions with
-`GraphQL::context`, which accepts either a synchronous or an async hook.
+`GraphQL::context`, which accepts either a synchronous or an async hook
+(see [HTTP and context](http-and-context.md) for context hooks, response
+headers, GraphiQL and graceful shutdown).
 
 `examples/subgraph` is a complete service. It is a federated inventory
 subgraph with dataloaders, a custom scalar, mapped errors, per-request
@@ -130,7 +152,9 @@ context from a header, a subscription over SSE and WebSocket, and `@defer`
 
 ## Next
 
-- [Schema-first resolvers](resolvers.md): the three ways to write them
+- [Schema-first resolvers](resolvers.md): the three schema-first ways to write them
+- [Code-first schemas](code-first.md): the fourth way, defining the schema in Rust
+- [HTTP and context](http-and-context.md): context hooks, response headers, caching and shutdown
 - [Dataloaders](dataloaders.md)
 - [Federation](federation.md)
 - [Errors](errors.md)

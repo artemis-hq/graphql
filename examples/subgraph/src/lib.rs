@@ -166,7 +166,7 @@ pub fn viewer_from_init(init: ConnectionInit) -> Result<ConnectionData, Connecti
 /// The HTTP routes over `server`: GraphQL over HTTP and SSE at `/graphql`,
 /// GraphQL over WebSocket at `/graphql/ws`, a liveness probe at `/health`.
 /// When `shutdown` is triggered, WebSocket connections are closed with
-/// `1001` and event streams end with `complete`. Shared by the three
+/// `1001` and event streams end with `complete`. Shared by the four
 /// example subgraphs, which differ only in how `server` is built.
 pub fn routes(server: Server, shutdown: &Shutdown) -> Router {
     let ws = GraphQLWs::new(server.clone())

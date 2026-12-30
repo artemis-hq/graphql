@@ -32,6 +32,8 @@ pub mod getting_started {}
 pub mod resolvers {}
 #[doc = include_str!("../code-first.md")]
 pub mod code_first {}
+#[doc = include_str!("../http-and-context.md")]
+pub mod http_and_context {}
 #[doc = include_str!("../dataloaders.md")]
 pub mod dataloaders {}
 #[doc = include_str!("../federation.md")]
