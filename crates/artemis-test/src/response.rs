@@ -38,7 +38,7 @@ use crate::path::{self, PathError, describe, truncate};
 /// ```
 #[derive(Clone, PartialEq)]
 pub struct TestResponse {
-    response: Response,
+    response: Box<Response>,
 }
 
 impl fmt::Debug for TestResponse {
@@ -56,7 +56,9 @@ impl From<Response> for TestResponse {
 impl TestResponse {
     /// Wrap a response.
     pub fn new(response: Response) -> Self {
-        Self { response }
+        Self {
+            response: Box::new(response),
+        }
     }
 
     /// The response.
@@ -66,7 +68,7 @@ impl TestResponse {
 
     /// The response, unwrapped.
     pub fn into_response(self) -> Response {
-        self.response
+        *self.response
     }
 
     /// The response as compact JSON (what a transport sends).

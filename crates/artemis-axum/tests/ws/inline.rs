@@ -4,14 +4,13 @@
 //! `spec/WsOpTable.tla` or `spec/ShutdownWait.tla` against the real
 //! connection, over the in-memory socket with tokio's clock paused.
 
-use std::any::Any;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
 
 use artemis_axum::ws::GraphQLWs;
-use artemis_core::{ObjectField, OrderedMap, TypedObject, Value};
+use artemis_core::{TypedObject, Value};
 use artemis_server::Server;
 use artemis_server::stream::Stream;
 use tokio::sync::mpsc;
@@ -30,6 +29,7 @@ struct PanicsOnDrop {
 impl PanicsOnDrop {
     fn new(probe: &Arc<Probe>) -> Self {
         probe.live.fetch_add(1, Ordering::SeqCst);
+        probe.notify_changed();
         Self {
             probe: Arc::clone(probe),
         }
@@ -39,6 +39,7 @@ impl PanicsOnDrop {
 impl Drop for PanicsOnDrop {
     fn drop(&mut self) {
         self.probe.live.fetch_sub(1, Ordering::SeqCst);
+        self.probe.notify_changed();
         panic!("source panicked while dropped");
     }
 }
@@ -117,30 +118,6 @@ async fn a_source_panicking_in_drop_on_close_still_gets_the_close_frame() {
     settle_to(&probe, 0).await;
 }
 
-struct PanickingTyped;
-
-impl TypedObject for PanickingTyped {
-    fn type_name(&self) -> &'static str {
-        "PanickingTyped"
-    }
-
-    fn field(&self, _name: &str) -> Option<ObjectField<'_>> {
-        None
-    }
-
-    fn to_value_object(&self) -> OrderedMap<String, Value> {
-        panic!("boom during WS frame serialization");
-    }
-
-    fn as_any(&self) -> &(dyn Any + Send + Sync) {
-        self
-    }
-
-    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
-        self
-    }
-}
-
 /// `spec/WsFrameBuf.tla` `NoCorruptedFrame` / `IdleBufIsEmpty`: a caught panic
 /// inside `write_json_bytes` (after `OperationFrames::next_into` wrote
 /// `{"id":"boom","type":"next","payload":` and a 2 KiB+ chunk into the
@@ -148,6 +125,8 @@ impl TypedObject for PanickingTyped {
 /// to corrupt the next surviving operation's `next` or `complete` frame.
 #[tokio::test(start_paused = true)]
 async fn a_serialization_panic_in_one_op_does_not_corrupt_the_next_op_frame() {
+    use crate::streaming_support::PanickingTyped;
+
     let (tx, rx) = mpsc::unbounded_channel::<i64>();
     let rx = Arc::new(std::sync::Mutex::new(Some(rx)));
     let server = Server::builder()
@@ -162,7 +141,10 @@ async fn a_serialization_panic_in_one_op_does_not_corrupt_the_next_op_frame() {
                 ("pad", Value::from("a".repeat(3000))),
                 (
                     "boom",
-                    Value::Typed(Arc::new(PanickingTyped) as Arc<dyn TypedObject>),
+                    Value::Typed(
+                        Arc::new(PanickingTyped("boom during WS frame serialization"))
+                            as Arc<dyn TypedObject>,
+                    ),
                 ),
             ]);
             Ok(artemis_server::stream::iter(vec![payload]))

@@ -401,14 +401,7 @@ impl GraphQLRequest {
                 GraphQLResponse::new(mutation_over_get_response(), self.format)
             }
             Stage::Executing(Delivery::Single(format)) => {
-                if self.request.timer.is_none()
-                    && server.timer().is_none()
-                    && (self.request.timeout.is_some()
-                        || self.request.deadline.is_some()
-                        || server.timeout().is_some())
-                {
-                    self.request.timer = Some(crate::timer::transport_timer());
-                }
+                crate::timer::attach_if_needed(&mut self.request, server);
                 let response = if params::unsupported_persisted(&self.request, server) {
                     persisted_query_not_supported_response()
                 } else {

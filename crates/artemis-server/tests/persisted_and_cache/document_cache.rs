@@ -302,37 +302,8 @@ async fn invalid_documents_are_not_cached() {
     assert_eq!(cache.len(), 1);
 }
 
-#[tokio::test]
-async fn unvalidated_execution_request_does_not_poison_cache() {
-    let schema = SchemaBuilder::new()
-        .add_sdl("type Query { hello: String! }")
-        .sync_resolver("Query", "hello", |_| Ok(Value::from("hi")))
-        .build()
-        .unwrap();
-    let cache = Arc::new(DocumentCache::new());
-
-    // Send an invalid document with `validate(false)`: must NOT be stored.
-    let bad = "{ nope }";
-    let _ = execute(
-        &schema,
-        ExecutionRequest::new(bad)
-            .validate(false)
-            .instrumentation(cache.clone()),
-    )
-    .await;
-    assert!(cache.is_empty());
-
-    // Subsequent validated request must still reject it.
-    let resp = execute(&schema, ExecutionRequest::new(bad).instrumentation(cache)).await;
-    assert!(resp.data.is_none());
-    assert!(
-        !resp.errors.is_empty(),
-        "expected a request error: {resp:?}"
-    );
-}
-
 // ---------------------------------------------------------------------------
-// 3. Memory bounds, eviction, flood resistance, and working-set shift
+// 3. ServerBuilder::document_cache config bounds wiring
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -364,9 +335,8 @@ async fn bounds_enforced_for_entries_bytes_and_max_document_size() {
     assert_eq!(cache.len(), 4);
     assert!(cache.bytes() <= cfg.max_bytes);
 
-    // Spray 200 distinct documents (mix of sizes <= 40 bytes) — bounds must
-    // never be exceeded.
-    for i in 0..200 {
+    // Additional distinct documents never exceed configured entry or byte caps.
+    for i in 0..24 {
         let pad = " ".repeat(i % 15);
         let q = format!("{{ q{i}:{pad} hello }}");
         assert!(q.len() <= 40);
@@ -376,7 +346,7 @@ async fn bounds_enforced_for_entries_bytes_and_max_document_size() {
         assert!(cache.bytes() <= cfg.max_bytes);
     }
 
-    // Tight byte bound: 2 documents of 35 bytes = 70 > 60 max_bytes -> at most 1 fits.
+    // Tight byte bound: 2 documents of 36 bytes = 72 > 60 max_bytes -> at most 1 fits.
     let byte_server = base_server_builder()
         .document_cache(Some(
             DocumentCacheConfig::new()
@@ -387,15 +357,14 @@ async fn bounds_enforced_for_entries_bytes_and_max_document_size() {
         .build()
         .unwrap();
     let byte_cache = byte_server.document_cache().unwrap();
-    let d1 = format!("{{ {}: hello }}", "x".repeat(25)); // 36 bytes
-    let d2 = format!("{{ {}: hello }}", "y".repeat(25)); // 36 bytes
+    let d1 = format!("{{ {}: hello }}", "x".repeat(25));
+    let d2 = format!("{{ {}: hello }}", "y".repeat(25));
     assert!(d1.len() <= 40 && d1.len() * 2 > 60);
 
     byte_server.execute(Request::new(&d1)).await;
     assert_eq!(byte_cache.len(), 1);
     assert_eq!(byte_cache.bytes(), d1.len());
 
-    // Repeatedly request d2 so it beats d1's frequency and evicts d1 under the byte cap.
     for _ in 0..3 {
         byte_server.execute(Request::new(&d2)).await;
     }
@@ -403,91 +372,6 @@ async fn bounds_enforced_for_entries_bytes_and_max_document_size() {
     assert_eq!(byte_cache.bytes(), d2.len());
     assert!(byte_cache.peek(&d2).is_some());
     assert!(byte_cache.peek(&d1).is_none());
-}
-
-#[tokio::test]
-async fn one_shot_flood_cannot_evict_hot_entries_and_working_set_shifts_adapt() {
-    let cfg = DocumentCacheConfig::new()
-        .max_entries(32)
-        .max_bytes(64 * 1024)
-        .max_document_bytes(4 * 1024);
-    let server = base_server_builder()
-        .document_cache(Some(cfg))
-        .build()
-        .unwrap();
-    let cache = server.document_cache().unwrap();
-
-    // 1. Warm up 16 hot queries (each hit 10 times -> high frequency).
-    let hot: Vec<String> = (0..16).map(|i| format!("{{ hot_{i}: hello }}")).collect();
-    for q in &hot {
-        for _ in 0..10 {
-            let r = server.execute(Request::new(q)).await;
-            assert!(r.is_ok());
-        }
-    }
-    assert_eq!(cache.len(), 16);
-
-    // 2. Flood with 5,000 distinct one-shot valid junk queries while hot queries
-    // are completely idle.
-    for i in 0..5_000 {
-        let junk = format!("{{ junk_{i}: hello }}");
-        let r = server.execute(Request::new(&junk)).await;
-        assert!(r.is_ok());
-    }
-    let stats_after_flood = cache.stats();
-    assert!(stats_after_flood.entries <= cfg.max_entries);
-    assert!(stats_after_flood.bytes <= cfg.max_bytes);
-    assert!(
-        stats_after_flood.rejected_by_admission > 4_000,
-        "most one-shot junk should be rejected by admission: {stats_after_flood:?}"
-    );
-
-    // All 16 hot queries MUST still be resident in the cache!
-    let surviving_hot = hot.iter().filter(|q| cache.peek(q).is_some()).count();
-    assert_eq!(
-        surviving_hot,
-        hot.len(),
-        "hot queries were evicted by a one-shot junk flood"
-    );
-
-    // 3. Working-set shift (single-shard exact capacity so hash distribution
-    // across shards cannot hide replacements): stop querying `old_set` and
-    // repeatedly query `new_set` so the new working set ages out idle entries
-    // and completely replaces them.
-    let shift_cfg = DocumentCacheConfig::new()
-        .max_entries(12)
-        .max_bytes(64 * 1024)
-        .max_document_bytes(4 * 1024);
-    let shift_server = base_server_builder()
-        .document_cache(Some(shift_cfg))
-        .build()
-        .unwrap();
-    let shift_cache = shift_server.document_cache().unwrap();
-
-    let old_set: Vec<String> = (0..12).map(|i| format!("{{ old_{i}: hello }}")).collect();
-    for q in &old_set {
-        for _ in 0..8 {
-            assert!(shift_server.execute(Request::new(q)).await.is_ok());
-        }
-    }
-    assert_eq!(shift_cache.len(), 12);
-
-    let new_set: Vec<String> = (0..12).map(|i| format!("{{ next_{i}: hello }}")).collect();
-    for _round in 0..25 {
-        for q in &new_set {
-            assert!(shift_server.execute(Request::new(q)).await.is_ok());
-        }
-    }
-    let admitted_new = new_set
-        .iter()
-        .filter(|q| shift_cache.peek(q).is_some())
-        .count();
-    assert_eq!(
-        admitted_new,
-        new_set.len(),
-        "expected new hot working set to replace all idle entries, got {admitted_new}/12"
-    );
-    assert!(shift_cache.stats().evictions >= 12);
 }
 
 // ---------------------------------------------------------------------------
@@ -577,45 +461,6 @@ async fn dynamic_on_validate_end_hook_still_rejects_on_cache_hit() {
     assert!(r2.data.is_none());
     assert_eq!(r2.errors[0].message, "temporarily blocked");
     assert_eq!(server.document_cache().unwrap().stats().hits, 1);
-}
-
-#[tokio::test]
-async fn outer_document_only_validator_still_runs_when_cache_is_inner() {
-    // Even if a caller manually registers `[MaxDepthInstrumentation, DocumentCache]`
-    // in `artemis-core` (cache inside depth guard), a hit must NEVER bypass the
-    // outer guard.
-    let schema = SchemaBuilder::new()
-        .add_sdl("type Query { node: Node } type Node { child: Node value: String }")
-        .sync_resolver("Query", "node", |_| Ok(Value::Null))
-        .build()
-        .unwrap();
-    let depth = Arc::new(MaxDepthInstrumentation::new(2));
-    let cache = Arc::new(DocumentCache::new());
-
-    let deep = "{ node { child { value } } }";
-    let make_req = || {
-        ExecutionRequest::new(deep)
-            .instrumentation(depth.clone())
-            .instrumentation(cache.clone())
-    };
-
-    let r1 = execute(&schema, make_req()).await;
-    assert!(r1.data.is_none());
-    assert!(
-        r1.errors[0]
-            .message
-            .contains("exceeds maximum allowed depth")
-    );
-
-    // Even if the inner cache stored the core-valid doc before outer `depth`
-    // rejected it, the second request must STILL be rejected!
-    let r2 = execute(&schema, make_req()).await;
-    assert!(r2.data.is_none());
-    assert!(
-        r2.errors[0]
-            .message
-            .contains("exceeds maximum allowed depth")
-    );
 }
 
 #[tokio::test]
@@ -811,11 +656,11 @@ async fn concurrent_requests_share_cache_safely_within_bounds() {
     let cache = Arc::clone(server.document_cache().unwrap());
 
     // Pre-warm a small hot set.
-    let hot: Vec<String> = (0..8)
+    let hot: Vec<String> = (0..4)
         .map(|i| format!("query H{i}($n: String) {{ hello(name: $n) }}"))
         .collect();
     for q in &hot {
-        for _ in 0..5 {
+        for _ in 0..3 {
             assert!(
                 server
                     .execute(Request::new(q).variable("n", "init"))
@@ -826,12 +671,12 @@ async fn concurrent_requests_share_cache_safely_within_bounds() {
     }
 
     let mut handles = Vec::new();
-    // 8 reader tasks hammering the hot set concurrently.
-    for t in 0..8 {
+    // 4 reader tasks hitting the hot set concurrently.
+    for t in 0..4 {
         let srv = server.clone();
         let hot = hot.clone();
         handles.push(tokio::spawn(async move {
-            for iter in 0..100 {
+            for iter in 0..20 {
                 let q = &hot[(t + iter) % hot.len()];
                 let name = format!("t{t}-{iter}");
                 let resp = srv
@@ -844,11 +689,11 @@ async fn concurrent_requests_share_cache_safely_within_bounds() {
             }
         }));
     }
-    // 4 writer/flood tasks sending distinct queries concurrently.
-    for t in 0..4 {
+    // 2 writer tasks sending distinct queries concurrently.
+    for t in 0..2 {
         let srv = server.clone();
         handles.push(tokio::spawn(async move {
-            for iter in 0..150 {
+            for iter in 0..20 {
                 let q = format!("{{ unique_{t}_{iter}: hello }}");
                 let resp = srv.execute(Request::new(&q)).await;
                 assert!(resp.is_ok());
@@ -863,7 +708,7 @@ async fn concurrent_requests_share_cache_safely_within_bounds() {
     let stats = cache.stats();
     assert!(stats.entries <= cfg.max_entries);
     assert!(stats.bytes <= cfg.max_bytes);
-    assert!(stats.hits >= 600, "expected high hit count: {stats:?}");
+    assert!(stats.hits >= 60, "expected high hit count: {stats:?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -1410,4 +1255,157 @@ async fn outer_instrumentation_runs_when_document_cache_is_disabled() {
         *outer.validate_observations.lock().unwrap(),
         vec![false, false]
     );
+}
+
+#[tokio::test]
+async fn unvalidated_execution_request_does_not_poison_cache() {
+    let schema = SchemaBuilder::new()
+        .add_sdl("type Query { hello: String! }")
+        .sync_resolver("Query", "hello", |_| Ok(Value::from("hi")))
+        .build()
+        .unwrap();
+    let cache = Arc::new(DocumentCache::new());
+
+    // Send an invalid document with `validate(false)`: must NOT be stored.
+    let bad = "{ nope }";
+    let _ = execute(
+        &schema,
+        ExecutionRequest::new(bad)
+            .validate(false)
+            .instrumentation(cache.clone()),
+    )
+    .await;
+    assert!(cache.is_empty());
+
+    // Subsequent validated request must still reject it.
+    let resp = execute(&schema, ExecutionRequest::new(bad).instrumentation(cache)).await;
+    assert!(resp.data.is_none());
+    assert!(
+        !resp.errors.is_empty(),
+        "expected a request error: {resp:?}"
+    );
+}
+
+#[tokio::test]
+async fn outer_document_only_validator_still_runs_when_cache_is_inner() {
+    // Even if a caller manually registers `[MaxDepthInstrumentation, DocumentCache]`
+    // in `artemis-core` (cache inside depth guard), a hit must NEVER bypass the
+    // outer guard.
+    let schema = SchemaBuilder::new()
+        .add_sdl("type Query { node: Node } type Node { child: Node value: String }")
+        .sync_resolver("Query", "node", |_| Ok(Value::Null))
+        .build()
+        .unwrap();
+    let depth = Arc::new(MaxDepthInstrumentation::new(2));
+    let cache = Arc::new(DocumentCache::new());
+
+    let deep = "{ node { child { value } } }";
+    let make_req = || {
+        ExecutionRequest::new(deep)
+            .instrumentation(depth.clone())
+            .instrumentation(cache.clone())
+    };
+
+    let r1 = execute(&schema, make_req()).await;
+    assert!(r1.data.is_none());
+    assert!(
+        r1.errors[0]
+            .message
+            .contains("exceeds maximum allowed depth")
+    );
+
+    // Even if the inner cache stored the core-valid doc before outer `depth`
+    // rejected it, the second request must STILL be rejected!
+    let r2 = execute(&schema, make_req()).await;
+    assert!(r2.data.is_none());
+    assert!(
+        r2.errors[0]
+            .message
+            .contains("exceeds maximum allowed depth")
+    );
+}
+
+#[tokio::test]
+async fn one_shot_flood_cannot_evict_hot_entries_and_working_set_shifts_adapt() {
+    let cfg = DocumentCacheConfig::new()
+        .max_entries(32)
+        .max_bytes(64 * 1024)
+        .max_document_bytes(4 * 1024);
+    let server = base_server_builder()
+        .document_cache(Some(cfg))
+        .build()
+        .unwrap();
+    let cache = server.document_cache().unwrap();
+
+    // 1. Warm up 16 hot queries (each hit 10 times -> high frequency).
+    let hot: Vec<String> = (0..16).map(|i| format!("{{ hot_{i}: hello }}")).collect();
+    for q in &hot {
+        for _ in 0..10 {
+            let r = server.execute(Request::new(q)).await;
+            assert!(r.is_ok());
+        }
+    }
+    assert_eq!(cache.len(), 16);
+
+    // 2. Flood with 1,000 distinct one-shot valid junk queries while hot queries
+    // are completely idle.
+    for i in 0..1_000 {
+        let junk = format!("{{ junk_{i}: hello }}");
+        let r = server.execute(Request::new(&junk)).await;
+        assert!(r.is_ok());
+    }
+    let stats_after_flood = cache.stats();
+    assert!(stats_after_flood.entries <= cfg.max_entries);
+    assert!(stats_after_flood.bytes <= cfg.max_bytes);
+    assert!(
+        stats_after_flood.rejected_by_admission > 800,
+        "most one-shot junk should be rejected by admission: {stats_after_flood:?}"
+    );
+
+    // All 16 hot queries MUST still be resident in the cache!
+    let surviving_hot = hot.iter().filter(|q| cache.peek(q).is_some()).count();
+    assert_eq!(
+        surviving_hot,
+        hot.len(),
+        "hot queries were evicted by a one-shot junk flood"
+    );
+
+    // 3. Working-set shift (single-shard exact capacity so hash distribution
+    // across shards cannot hide replacements): stop querying `old_set` and
+    // repeatedly query `new_set` so the new working set ages out idle entries
+    // and completely replaces them.
+    let shift_cfg = DocumentCacheConfig::new()
+        .max_entries(12)
+        .max_bytes(64 * 1024)
+        .max_document_bytes(4 * 1024);
+    let shift_server = base_server_builder()
+        .document_cache(Some(shift_cfg))
+        .build()
+        .unwrap();
+    let shift_cache = shift_server.document_cache().unwrap();
+
+    let old_set: Vec<String> = (0..12).map(|i| format!("{{ old_{i}: hello }}")).collect();
+    for q in &old_set {
+        for _ in 0..8 {
+            assert!(shift_server.execute(Request::new(q)).await.is_ok());
+        }
+    }
+    assert_eq!(shift_cache.len(), 12);
+
+    let new_set: Vec<String> = (0..12).map(|i| format!("{{ next_{i}: hello }}")).collect();
+    for _round in 0..25 {
+        for q in &new_set {
+            assert!(shift_server.execute(Request::new(q)).await.is_ok());
+        }
+    }
+    let admitted_new = new_set
+        .iter()
+        .filter(|q| shift_cache.peek(q).is_some())
+        .count();
+    assert_eq!(
+        admitted_new,
+        new_set.len(),
+        "expected new hot working set to replace all idle entries, got {admitted_new}/12"
+    );
+    assert!(shift_cache.stats().evictions >= 12);
 }

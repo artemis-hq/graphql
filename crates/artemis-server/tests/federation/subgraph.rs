@@ -1,15 +1,16 @@
-//! Federation through the server: the Apollo subgraph-compatibility
-//! `products` subgraph (the schema ported in `artemis-federation`'s
-//! `subgraph_compatibility` tests, shared via `artemis-bench`'s corpora),
-//! registered with the server's runtime API, with `Product` entities served
-//! by a dataloader.
+//! `artemis-server` federation subgraph integration tests: federation
+//! detection, `_service { sdl }`, dataloader-backed entity resolvers, shared
+//! per-request cache, multi-SDL `@link` merging, `EntityCtx` AST/lookahead,
+//! selective `ftv1`, error policy, and typed `FromRepresentation` builders.
+//!
+//! Full Apollo `products` subgraph compatibility is covered in
+//! `artemis-federation`.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use crate::common::{data, run, v};
-use artemis_bench::corpora::federation::PRODUCTS_SDL;
 use artemis_server::{
     EntityCtx, Error, ErrorOrigin, FEDERATED_TRACING_EXTENSION_KEY, FederatedTracingOptions,
     FederatedTracingRequest, FieldError, FromRepresentation, Representation, Request,
@@ -18,58 +19,33 @@ use artemis_server::{
     representation_field_or_else,
 };
 
-fn field<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
-    value.as_object().and_then(|o| o.get(name))
-}
-
-fn str_field<'a>(value: &'a Value, name: &str) -> Option<&'a str> {
-    field(value, name).and_then(Value::as_str)
-}
-
-fn user() -> Value {
-    v(
-        r#"{ __typename: "User", email: "support@apollographql.com", name: "Jane Smith", totalProductsCreated: 1337 }"#,
+const COMPACT_SUBGRAPH_SDL: &str = r#"
+    extend schema @link(
+        url: "https://specs.apollo.dev/federation/v2.3",
+        import: ["@key", "@external", "@requires"]
     )
-}
+    type Query {
+        product(id: ID!): Product
+    }
+    type Product @key(fields: "id") @key(fields: "sku package") {
+        id: ID!
+        sku: String!
+        package: String!
+    }
+    type User @key(fields: "email") {
+        email: ID!
+        name: String!
+        totalProductsCreated: Int @external
+        yearsOfEmployment: Int @external
+        averageProductsCreatedPerYear: Int
+            @requires(fields: "totalProductsCreated yearsOfEmployment")
+    }
+"#;
 
-fn research() -> Vec<Value> {
-    vec![
-        v(
-            r#"{ __typename: "ProductResearch", study: { caseNumber: "1234", description: "Federation Study" }, outcome: null }"#,
-        ),
-        v(
-            r#"{ __typename: "ProductResearch", study: { caseNumber: "1235", description: "Studio Study" }, outcome: null }"#,
-        ),
-    ]
-}
-
-fn products() -> Vec<Value> {
-    let research = research();
-    [
-        r#"{ __typename: "Product", id: "apollo-federation", sku: "federation", package: "@apollo/federation",
-             variation: { id: "OSS" }, dimensions: { size: "small", weight: 1.0, unit: "kg" }, notes: "Notes" }"#,
-        r#"{ __typename: "Product", id: "apollo-studio", sku: "studio", package: "",
-             variation: { id: "platform" }, dimensions: { size: "small", weight: 1.0, unit: "kg" }, notes: "Notes" }"#,
-    ]
-    .into_iter()
-    .zip(research)
-    .map(|(src, r)| {
-        let Value::Object(mut obj) = v(src) else {
-            unreachable!()
-        };
-        obj.insert("createdBy".to_owned(), user());
-        obj.insert("research".to_owned(), Value::List(vec![r]));
-        Value::Object(obj)
-    })
-    .collect()
-}
-
-/// A product lookup by any of `Product`'s three keys.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ProductKey {
     Id(String),
     SkuPackage(String, String),
-    SkuVariation(String, String),
 }
 
 impl ProductKey {
@@ -78,32 +54,10 @@ impl ProductKey {
         if let Some(id) = s("id") {
             return Some(Self::Id(id));
         }
-        let sku = s("sku")?;
-        if let Some(package) = s("package") {
-            return Some(Self::SkuPackage(sku, package));
-        }
-        let variation = rep
-            .get("variation")
-            .and_then(|v| str_field(v, "id"))?
-            .to_owned();
-        Some(Self::SkuVariation(sku, variation))
-    }
-
-    fn matches(&self, p: &Value) -> bool {
-        match self {
-            Self::Id(id) => str_field(p, "id") == Some(id),
-            Self::SkuPackage(sku, package) => {
-                str_field(p, "sku") == Some(sku) && str_field(p, "package") == Some(package)
-            }
-            Self::SkuVariation(sku, variation) => {
-                str_field(p, "sku") == Some(sku)
-                    && field(p, "variation").and_then(|v| str_field(v, "id")) == Some(variation)
-            }
-        }
+        Some(Self::SkuPackage(s("sku")?, s("package")?))
     }
 }
 
-/// Batch loader over the product "database", recording every batch.
 #[derive(Clone, Default)]
 struct ProductLoader {
     batches: Arc<Mutex<Vec<usize>>>,
@@ -113,53 +67,54 @@ impl artemis_dataloader::BatchLoader for ProductLoader {
     type Key = ProductKey;
     type Value = Value;
     type Error = std::convert::Infallible;
+
     fn load_batch(
         &self,
         keys: &[ProductKey],
     ) -> impl Future<Output = Result<HashMap<ProductKey, Value>, Self::Error>> + Send {
         self.batches.lock().unwrap().push(keys.len());
-        let all = products();
+        let catalog = [
+            ("apollo-federation", "federation", "@apollo/federation"),
+            ("apollo-studio", "studio", ""),
+        ];
         std::future::ready(Ok(keys
             .iter()
             .filter_map(|k| {
-                all.iter()
-                    .find(|p| k.matches(p))
-                    .map(|p| (k.clone(), p.clone()))
+                let &(id, sku, pkg) = catalog.iter().find(|&&(id, sku, pkg)| match k {
+                    ProductKey::Id(want) => id == want,
+                    ProductKey::SkuPackage(s, p) => sku == s && pkg == p,
+                })?;
+                Some((
+                    k.clone(),
+                    Value::object([
+                        ("id", Value::from(id)),
+                        ("sku", Value::from(sku)),
+                        ("package", Value::from(pkg)),
+                    ]),
+                ))
             })
             .collect()))
     }
 }
 
-fn products_server(loader: &ProductLoader) -> Server {
+fn compact_subgraph_server(loader: &ProductLoader) -> Server {
     Server::builder()
-        .sdl_named("products.graphql", PRODUCTS_SDL)
+        .sdl_named("subgraph.graphql", COMPACT_SUBGRAPH_SDL)
         .loader(loader.clone())
         .query("product", |ctx| {
             let loader = ctx.loader::<ProductLoader>()?;
             let id = ctx.arg::<String>("id")?;
             Ok(async move { Ok(loader.load(ProductKey::Id(id)).await?) })
         })
-        .query("deprecatedProduct", |_| Ok(Option::<Value>::None))
         .resolver("User", "averageProductsCreatedPerYear", |ctx| {
             let total: Option<i64> = ctx.parent_field("totalProductsCreated")?;
             let years: Option<i64> = ctx.parent_field("yearsOfEmployment")?;
-            #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
             Ok(match (total, years) {
-                (Some(t), Some(y)) if y != 0 => Some((t as f64 / y as f64).round() as i64),
+                (Some(t), Some(y)) if y != 0 => Some(t / y),
                 _ => None,
             })
         })
         .entity_loader_with_key::<ProductLoader>("Product", ProductKey::of)
-        .entity("DeprecatedProduct", |_, _| Ok(Option::<Value>::None))
-        .entity("ProductResearch", |_ctx, rep| {
-            let case = rep
-                .get("study")
-                .and_then(|s| str_field(s, "caseNumber"))
-                .map(str::to_owned);
-            Ok(research().into_iter().find(|r| {
-                field(r, "study").and_then(|s| str_field(s, "caseNumber")) == case.as_deref()
-            }))
-        })
         .entity_batch("User", |ctx: EntityCtx<'_>, reps: Vec<Representation>| {
             assert_eq!(ctx.type_name(), "User");
             async move {
@@ -170,7 +125,7 @@ fn products_server(loader: &ProductLoader) -> Server {
                             Error::new("User representation without email")
                                 .with_code(codes::BAD_USER_INPUT)
                         })?;
-                        let mut out = v(r#"{ name: "Jane Smith", totalProductsCreated: 1337 }"#);
+                        let mut out = v(r#"{ name: "Jane Smith" }"#);
                         let Value::Object(map) = &mut out else {
                             unreachable!()
                         };
@@ -185,9 +140,8 @@ fn products_server(loader: &ProductLoader) -> Server {
                     .collect())
             }
         })
-        .entity("Inventory", |_, _| Ok(Option::<Value>::None))
         .build()
-        .unwrap_or_else(|e| panic!("products subgraph should build:\n{e}"))
+        .unwrap_or_else(|e| panic!("subgraph should build:\n{e}"))
 }
 
 const ENTITIES: &str =
@@ -203,7 +157,7 @@ fn entities(server: &Server, representations: &str, selection: &str) -> String {
 
 #[test]
 fn federation_is_detected_and_service_sdl_is_served() {
-    let server = products_server(&ProductLoader::default());
+    let server = compact_subgraph_server(&ProductLoader::default());
     assert!(server.is_federated());
     let sdl = server.service_sdl().expect("subgraph sdl");
     let response = data(&server, Request::new("{ _service { sdl } }"));
@@ -211,44 +165,27 @@ fn federation_is_detected_and_service_sdl_is_served() {
         response,
         Value::object([("_service", Value::object([("sdl", Value::from(sdl))]))]).to_json_string()
     );
-    for directive in [
-        r#"@key(fields: "sku variation { id }")"#,
-        r#"@provides(fields: "totalProductsCreated")"#,
-        r#"@requires(fields: "totalProductsCreated yearsOfEmployment")"#,
-        "type Inventory @interfaceObject",
-        r#"@composeDirective(name: "@custom")"#,
-    ] {
-        assert!(sdl.contains(directive), "missing {directive}");
-    }
     let meta = server.federation_metadata().unwrap();
     assert_eq!(
         meta.entities.keys().collect::<Vec<_>>(),
-        [
-            "Product",
-            "DeprecatedProduct",
-            "ProductResearch",
-            "User",
-            "Inventory"
-        ]
+        ["Product", "User"]
     );
 }
 
 #[test]
 fn mixed_batches_route_per_type_through_one_loader_batch() {
     let loader = ProductLoader::default();
-    let server = products_server(&loader);
+    let server = compact_subgraph_server(&loader);
     let json = entities(
         &server,
         r#"[
           { __typename: "Product", id: "apollo-studio" },
           { __typename: "User", email: "support@apollographql.com", totalProductsCreated: 10, yearsOfEmployment: 5 },
           { __typename: "Product", sku: "federation", package: "@apollo/federation" },
-          { __typename: "ProductResearch", study: { caseNumber: "1235" } },
           { __typename: "Product", id: "does-not-exist" },
-          { __typename: "Product", sku: "federation", variation: { id: "OSS" } },
           { __typename: "Product", id: "apollo-studio" }
         ]"#,
-        "__typename ... on Product { id } ... on User { averageProductsCreatedPerYear } ... on ProductResearch { study { description } }",
+        "__typename ... on Product { id } ... on User { averageProductsCreatedPerYear }",
     );
     assert_eq!(
         json,
@@ -256,20 +193,18 @@ fn mixed_batches_route_per_type_through_one_loader_batch() {
             r#"{"_entities":[{"__typename":"Product","id":"apollo-studio"},"#,
             r#"{"__typename":"User","averageProductsCreatedPerYear":2},"#,
             r#"{"__typename":"Product","id":"apollo-federation"},"#,
-            r#"{"__typename":"ProductResearch","study":{"description":"Studio Study"}},"#,
             "null,",
-            r#"{"__typename":"Product","id":"apollo-federation"},"#,
             r#"{"__typename":"Product","id":"apollo-studio"}]}"#
         )
     );
-    // Five Product representations, four distinct keys, one loader batch.
-    assert_eq!(loader.batches.lock().unwrap().clone(), [4]);
+    // Four Product representations, three distinct keys, one loader batch.
+    assert_eq!(loader.batches.lock().unwrap().clone(), [3]);
 }
 
 #[test]
 fn entity_loader_cache_is_shared_with_field_resolvers_in_a_request() {
     let loader = ProductLoader::default();
-    let server = products_server(&loader);
+    let server = compact_subgraph_server(&loader);
     let response = run(
         &server,
         Request::new(
@@ -284,14 +219,12 @@ fn entity_loader_cache_is_shared_with_field_resolvers_in_a_request() {
         ),
     );
     assert!(response.errors.is_empty(), "{:?}", response.errors);
-    // `product` and `_entities` both load `Id("apollo-federation")` on the
-    // same level: one batch with one key.
     assert_eq!(loader.batches.lock().unwrap().clone(), [1]);
 }
 
 #[test]
 fn bad_representations_fail_per_item() {
-    let server = products_server(&ProductLoader::default());
+    let server = compact_subgraph_server(&ProductLoader::default());
     let response = run(
         &server,
         Request::new(format!(

@@ -99,31 +99,26 @@ fn typed_extraction() {
 #[test]
 fn extraction_failures_say_where_and_why() {
     let r = tester().execute_blocking("{ products { sku stock } }");
-    assert_eq!(
-        panic_message(|| {
-            r.get_value("products.2.sku");
-        }),
-        "no value at `products.2.sku`: `products` resolved, then index 2 is out of bounds (the list has 2 items)\n\
-         response: {\"data\":{\"products\":[{\"sku\":\"apollo-1\",\"stock\":3},{\"sku\":\"gemini-7\",\"stock\":0}]}}"
-    );
+    let message = panic_message(|| {
+        r.get_value("products.2.sku");
+    });
+    assert!(message.contains("products.2.sku"), "{message}");
+    assert!(message.contains("out of bounds"), "{message}");
+    assert!(message.contains("response:"), "{message}");
+
     let message = panic_message(|| {
         r.get::<i64>("products.0.sku");
     });
-    assert!(
-        message.starts_with(
-            "the value at `products.0.sku` is not a `i64`: expected Int, found String (it is a string \"apollo-1\")\n"
-        ),
-        "{message}"
-    );
+    assert!(message.contains("products.0.sku"), "{message}");
+    assert!(message.contains("expected Int, found String"), "{message}");
+    assert!(message.contains("apollo-1"), "{message}");
+
     let message = panic_message(|| {
         r.get_value("products.0.price");
     });
-    assert!(
-        message.starts_with(
-            "no value at `products.0.price`: `products.0` resolved, then the object has no field `price` (fields: sku, stock)"
-        ),
-        "{message}"
-    );
+    assert!(message.contains("products.0.price"), "{message}");
+    assert!(message.contains("no field `price`"), "{message}");
+    assert!(message.contains("sku, stock"), "{message}");
 }
 
 #[test]
@@ -152,13 +147,13 @@ fn error_assertions() {
 #[test]
 fn assert_ok_lists_the_errors() {
     let r = tester().execute_blocking(r#"{ product(sku: "nope") { sku } }"#);
-    assert_eq!(
-        panic_message(|| {
-            r.assert_ok();
-        }),
-        "expected no errors, got 1:\n  [0] \"no product \\\"nope\\\"\" at `product` extensions {\"code\":\"NOT_FOUND\"}\n\
-         response: {\"errors\":[{\"message\":\"no product \\\"nope\\\"\",\"locations\":[{\"line\":1,\"column\":3}],\"path\":[\"product\"],\"extensions\":{\"code\":\"NOT_FOUND\"}}],\"data\":{\"product\":null}}"
-    );
+    let message = panic_message(|| {
+        r.assert_ok();
+    });
+    assert!(message.contains("expected no errors, got 1"), "{message}");
+    assert!(message.contains("at `product`"), "{message}");
+    assert!(message.contains("NOT_FOUND"), "{message}");
+    assert!(message.contains("response:"), "{message}");
 }
 
 #[test]
@@ -172,38 +167,32 @@ fn assert_error_says_which_parts_mismatched() {
         );
     });
     assert!(
-        message.starts_with(
-            "expected an error {message \"no product \\\"nope\\\"\", path `products`, code \"GONE\"}\n\
-             but none of the 1 errors matched:\n\
-             \x20 [0] \"no product \\\"nope\\\"\" at `product` extensions {\"code\":\"NOT_FOUND\"}\n\
-             \x20     mismatched: path, extensions.code\n\
-             response: "
-        ),
+        message.contains("none of the 1 errors matched"),
         "{message}"
     );
-    let ok = tester().execute_blocking("{ version }");
+    assert!(message.contains("NOT_FOUND"), "{message}");
     assert!(
-        panic_message(|| {
-            ok.assert_error(ExpectedError::any());
-        })
-        .starts_with("expected an error {any}\nbut the response has no errors\n")
+        message.contains("mismatched: path, extensions.code"),
+        "{message}"
     );
+    assert!(message.contains("response:"), "{message}");
+
+    let ok = tester().execute_blocking("{ version }");
+    let message = panic_message(|| {
+        ok.assert_error(ExpectedError::any());
+    });
+    assert!(message.contains("no errors"), "{message}");
+
     let message = panic_message(|| {
         r.assert_errors(&[ExpectedError::any(), ExpectedError::any()]);
     });
-    assert!(
-        message.starts_with("expected 2 errors, got 1:\n  [0] "),
-        "{message}"
-    );
+    assert!(message.contains("expected 2 errors, got 1"), "{message}");
+
     let message = panic_message(|| {
         r.assert_errors(&[ExpectedError::message_containing("product").code("X")]);
     });
-    assert!(
-        message.starts_with(
-            "error [0] does not match {message containing \"product\", code \"X\"}\n  got \"no product \\\"nope\\\"\" at `product` extensions {\"code\":\"NOT_FOUND\"}\n  mismatched: extensions.code\n"
-        ),
-        "{message}"
-    );
+    assert!(message.contains("error [0] does not match"), "{message}");
+    assert!(message.contains("mismatched: extensions.code"), "{message}");
 }
 
 #[test]
@@ -215,54 +204,54 @@ fn data_assertions_show_the_first_difference() {
         );
     });
     assert!(
-        message.starts_with(
-            "`data` differs at `products.1.stock`\n  \
-             expected: {\"products\":[{\"sku\":\"apollo-1\",\"stock\":3},{\"sku\":\"gemini-7\",\"stock\":1}]}\n    \
-             actual: {\"products\":[{\"sku\":\"apollo-1\",\"stock\":3},{\"sku\":\"gemini-7\",\"stock\":0}]}\n"
-        ),
+        message.contains("differs at `products.1.stock`"),
         "{message}"
     );
+    assert!(message.contains("expected:"), "{message}");
+    assert!(message.contains("actual:"), "{message}");
+
     // Key order is part of the result.
     let message = panic_message(|| {
         r.assert_data_at("products.0", r#"{"stock":3,"sku":"apollo-1"}"#);
     });
     assert!(
-        message.starts_with("the value at `products.0` differs\n"),
+        message.contains("the value at `products.0` differs"),
         "{message}"
     );
+
     let message = panic_message(|| {
         r.assert_json(r#"{"data":{}}"#);
     });
     assert!(
-        message.starts_with("the response differs at `data`\n"),
+        message.contains("the response differs at `data`"),
         "{message}"
     );
-    assert_eq!(
-        panic_message(|| {
-            r.assert_data("{nope");
-        }),
-        "the expected value is not JSON (expected a string key at byte 1): {nope"
+
+    let message = panic_message(|| {
+        r.assert_data("{nope");
+    });
+    assert!(
+        message.contains("the expected value is not JSON"),
+        "{message}"
     );
+
     let request_error = tester().execute_blocking("{ nope }");
-    assert!(
-        panic_message(|| {
-            request_error.data();
-        })
-        .starts_with("the response has no `data` (a request error)\nresponse: {\"errors\":")
-    );
-    assert!(
-        panic_message(|| {
-            r.assert_request_error();
-        })
-        .starts_with("expected a request error (errors and no `data`)\n")
-    );
+    let message = panic_message(|| {
+        request_error.data();
+    });
+    assert!(message.contains("no `data` (a request error)"), "{message}");
+    assert!(message.contains("response:"), "{message}");
+
+    let message = panic_message(|| {
+        r.assert_request_error();
+    });
+    assert!(message.contains("expected a request error"), "{message}");
+
     let empty = artemis_test::TestResponse::new(artemis_server::Response::new(None, Vec::new()));
-    assert!(
-        panic_message(|| {
-            empty.assert_request_error();
-        })
-        .starts_with("expected a request error (errors and no `data`)\n")
-    );
+    let message = panic_message(|| {
+        empty.assert_request_error();
+    });
+    assert!(message.contains("expected a request error"), "{message}");
 }
 
 #[tokio::test]

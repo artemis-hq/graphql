@@ -25,3 +25,18 @@ pub(crate) fn transport_timer() -> Arc<dyn Timer> {
     static SHARED: std::sync::OnceLock<Arc<dyn Timer>> = std::sync::OnceLock::new();
     Arc::clone(SHARED.get_or_init(|| Arc::new(TokioTimer)))
 }
+
+/// Install [`TokioTimer`] on `request` when neither `request` nor `server`
+/// supplies a custom timer and any timeout or deadline is active.
+#[inline]
+pub(crate) fn attach_if_needed(
+    request: &mut artemis_server::Request,
+    server: &artemis_server::Server,
+) {
+    if request.timer.is_none()
+        && server.timer().is_none()
+        && (request.timeout.is_some() || request.deadline.is_some() || server.timeout().is_some())
+    {
+        request.timer = Some(transport_timer());
+    }
+}

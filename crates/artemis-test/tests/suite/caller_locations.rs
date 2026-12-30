@@ -1,96 +1,27 @@
-//! Caller-location tests: panics in `artemis-test` helpers must report the
-//! caller's file and line rather than an internal line inside `artemis-test`.
+//! Caller-location tests: panics in `artemis-test` async helpers must name the
+//! caller's file in their message rather than an internal line inside
+//! `artemis-test`.
+//!
+//! Sync `#[track_caller]` checks live in unit tests (`src/runtime.rs`,
+//! `src/http.rs`, `src/stream.rs`, `src/ws/mod.rs`) sharing one panic-location
+//! hook.
 
-use std::cell::{Cell, RefCell};
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Once;
+#[cfg(any(feature = "http", feature = "ws"))]
+use std::future::Future;
 
-use artemis_server::Server;
-use artemis_test::{Tester, block_on};
-
-thread_local! {
-    static CAPTURING: Cell<bool> = const { Cell::new(false) };
-    static LAST_LOCATION: RefCell<Option<(String, u32)>> = const { RefCell::new(None) };
-}
-
-fn install_hook() {
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
-        let prev = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            if CAPTURING.with(Cell::get) {
-                if let Some(loc) = info.location() {
-                    LAST_LOCATION.with(|slot| {
-                        *slot.borrow_mut() = Some((loc.file().to_owned(), loc.line()));
-                    });
-                }
-            } else {
-                prev(info);
-            }
-        }));
-    });
-}
-
-fn capture_panic(f: impl FnOnce()) -> (String, String, u32) {
-    install_hook();
-    LAST_LOCATION.with(|slot| *slot.borrow_mut() = None);
-    CAPTURING.with(|c| c.set(true));
-    let res = catch_unwind(AssertUnwindSafe(f));
-    CAPTURING.with(|c| c.set(false));
-    let payload = res.expect_err("expected a panic");
-    let message = payload
-        .downcast_ref::<String>()
-        .cloned()
-        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
-        .unwrap_or_default();
-    let (file, line) = LAST_LOCATION
-        .with(|slot| slot.borrow_mut().take())
-        .expect("panic hook recorded a location");
-    (message, file, line)
-}
-
-#[test]
-fn block_on_reports_caller_location() {
-    let mut expected_line = 0;
-    let (msg, file, line) = capture_panic(|| {
-        expected_line = line!() + 1;
-        block_on(std::future::pending::<()>());
-    });
-    assert!(msg.contains("can never complete"), "{msg}");
-    assert_eq!(file, file!());
-    assert_eq!(line, expected_line);
-}
-
-#[test]
-fn execute_blocking_reports_caller_location() {
-    let server = Server::builder()
-        .sdl("type Query { stall: String }")
-        .query("stall", |_| async {
-            std::future::pending::<()>().await;
-            Ok::<_, artemis_server::Error>(Some("never"))
-        })
-        .build()
-        .unwrap();
-    let tester = Tester::new(server);
-
-    let mut expected_line = 0;
-    let (msg, file, line) = capture_panic(|| {
-        expected_line = line!() + 1;
-        let _ = tester.execute_blocking("{ stall }");
-    });
-    assert!(msg.contains("can never complete"), "{msg}");
-    assert_eq!(file, file!());
-    assert_eq!(line, expected_line);
-
-    let mut expected_line = 0;
-    let (msg, file, line) = capture_panic(|| {
-        let req = tester.query("{ stall }");
-        expected_line = line!() + 1;
-        let _ = req.execute_blocking();
-    });
-    assert!(msg.contains("can never complete"), "{msg}");
-    assert_eq!(file, file!());
-    assert_eq!(line, expected_line);
+/// Run `future`, which must panic with a message containing `expected` and
+/// this file's name.
+#[cfg(any(feature = "http", feature = "ws"))]
+async fn assert_panics_here(what: &str, expected: &str, future: impl Future + Send + 'static) {
+    let panic = tokio::spawn(async move {
+        future.await;
+    })
+    .await
+    .expect_err(what)
+    .into_panic();
+    let msg = panic.downcast_ref::<String>().cloned().unwrap_or_default();
+    assert!(msg.contains(expected), "{what}: {msg}");
+    assert!(msg.contains(file!()), "{what} names the caller: {msg}");
 }
 
 #[cfg(feature = "http")]
@@ -104,7 +35,7 @@ mod http_locations {
     use axum::http::header;
     use axum::routing::post;
 
-    use super::capture_panic;
+    use super::assert_panics_here;
 
     struct FailingBody;
 
@@ -123,95 +54,44 @@ mod http_locations {
         ))
     }
 
-    #[test]
-    fn http_request_into_request_reports_caller_location() {
-        let http = HttpTester::new(Router::new()).at("/bad uri");
-        let req = http.post("{ ok }");
-        let mut expected_line = 0;
-        let (msg, file, line) = capture_panic(|| {
-            expected_line = line!() + 1;
-            let _ = req.into_request();
-        });
-        assert!(msg.contains("a valid request"), "{msg}");
-        assert_eq!(file, file!());
-        assert_eq!(line, expected_line);
-    }
-
     #[tokio::test]
-    async fn http_tester_send_reports_caller_location() {
+    async fn send_reports_caller_location() {
         let http = HttpTester::new(Router::new().route(
             "/graphql",
             post(|| async { Body::from_stream(FailingBody) }),
         ));
         let req = http.post("{ ok }").into_request();
-        let expected_line = line!() + 2;
-        let err = tokio::spawn(async move {
-            let _ = http.send(req).await;
+        assert_panics_here("send", "reading the response body", async move {
+            http.send(req).await
         })
-        .await
-        .expect_err("expected body read panic")
-        .into_panic();
-        let msg = err.downcast_ref::<String>().cloned().unwrap_or_default();
-        assert!(msg.contains("reading the response body"), "{msg}");
-        assert!(
-            msg.contains(&format!("{}:{expected_line}:", file!())),
-            "{msg}"
-        );
+        .await;
     }
 
     #[tokio::test]
     async fn sse_stream_methods_report_caller_location() {
-        // next_event on truncated SSE event
-        let http = sse_tester("event: next\ndata: {\"da");
-        let mut s = http.post("subscription { a }").sse().await;
-        let expected_line = line!() + 2;
-        let err = tokio::spawn(async move {
-            let _ = s.next_event().await;
-        })
-        .await
-        .expect_err("expected truncated event panic")
-        .into_panic();
-        let msg = err.downcast_ref::<String>().cloned().unwrap_or_default();
-        assert!(msg.contains("ends inside an event"), "{msg}");
-        assert!(
-            msg.contains(&format!("{}:{expected_line}:", file!())),
-            "{msg}"
-        );
+        const TRUNCATED: &str = "event: next\ndata: {\"da";
 
-        // next_response on stream ending without `complete`
+        let http = sse_tester(TRUNCATED);
+        let mut s = http.post("subscription { a }").sse().await;
+        assert_panics_here("next_event", "ends inside an event", async move {
+            s.next_event().await
+        })
+        .await;
+
+        let s = http.post("subscription { a }").sse().await;
+        assert_panics_here("collect", "ends inside an event", async move {
+            s.collect().await
+        })
+        .await;
+
+        // The stream ends without `complete`.
         let http = sse_tester("event: next\ndata: {\"data\":{\"a\":1}}\n\n");
         let mut s = http.post("subscription { a }").sse().await;
         assert!(s.next_response().await.is_some());
-        let expected_line = line!() + 2;
-        let err = tokio::spawn(async move {
-            let _ = s.next_response().await;
+        assert_panics_here("next_response", "without `complete`", async move {
+            s.next_response().await
         })
-        .await
-        .expect_err("expected missing complete panic")
-        .into_panic();
-        let msg = err.downcast_ref::<String>().cloned().unwrap_or_default();
-        assert!(msg.contains("without `complete`"), "{msg}");
-        assert!(
-            msg.contains(&format!("{}:{expected_line}:", file!())),
-            "{msg}"
-        );
-
-        // collect on truncated SSE event
-        let http = sse_tester("event: next\ndata: {\"da");
-        let s = http.post("subscription { a }").sse().await;
-        let expected_line = line!() + 2;
-        let err = tokio::spawn(async move {
-            let _ = s.collect().await;
-        })
-        .await
-        .expect_err("expected truncated event panic")
-        .into_panic();
-        let msg = err.downcast_ref::<String>().cloned().unwrap_or_default();
-        assert!(msg.contains("ends inside an event"), "{msg}");
-        assert!(
-            msg.contains(&format!("{}:{expected_line}:", file!())),
-            "{msg}"
-        );
+        .await;
     }
 }
 
@@ -221,70 +101,34 @@ mod ws_locations {
     use artemis_server::Server;
     use artemis_test::ws::WsClient;
 
-    use super::capture_panic;
+    use super::assert_panics_here;
 
-    fn ws() -> GraphQLWs {
-        GraphQLWs::new(
+    async fn ended_client() -> WsClient {
+        let ws = GraphQLWs::new(
             Server::builder()
                 .sdl("type Query { ok: Boolean }")
                 .query("ok", |_| Ok(true))
                 .build()
                 .unwrap(),
-        )
+        );
+        let mut client = WsClient::connect(&ws);
+        client.hang_up();
+        while client.recv().await.is_some() {}
+        client
     }
 
     #[tokio::test]
     async fn ws_client_methods_report_caller_location() {
-        // collect_for: unsubscribed check reports caller location directly
-        let mut client = WsClient::connect(&ws());
-        assert_eq!(client.init(None).await, r#"{"type":"connection_ack"}"#);
-        let mut expected_line = 0;
-        let (msg, file, line) = capture_panic(|| {
-            expected_line = line!() + 1;
-            drop(client.collect_for("nope"));
-        });
-        assert!(
-            msg.starts_with(r#"collect_for("nope"): operation "nope" has no active subscription"#),
-            "{msg}"
-        );
-        assert_eq!(file, file!());
-        assert_eq!(line, expected_line);
-        client.close().await;
-
-        // recv_text on ended connection
-        let mut client = WsClient::connect(&ws());
-        client.hang_up();
-        while client.recv().await.is_some() {}
-        let expected_line = line!() + 2;
-        let err = tokio::spawn(async move {
-            let _ = client.recv_text().await;
+        let mut client = ended_client().await;
+        assert_panics_here("recv_text", "the connection ended", async move {
+            client.recv_text().await
         })
-        .await
-        .expect_err("expected ended connection panic")
-        .into_panic();
-        let msg = err.downcast_ref::<String>().cloned().unwrap_or_default();
-        assert!(msg.contains("the connection ended"), "{msg}");
-        assert!(
-            msg.contains(&format!("{}:{expected_line}:", file!())),
-            "{msg}"
-        );
+        .await;
 
-        // init on ended connection
-        let mut client = WsClient::connect(&ws());
-        client.hang_up();
-        while client.recv().await.is_some() {}
-        let expected_line = line!() + 2;
-        let err = tokio::spawn(async move {
-            let _ = client.init(None).await;
+        let mut client = ended_client().await;
+        assert_panics_here("init", "the connection ended", async move {
+            client.init(None).await
         })
-        .await
-        .expect_err("expected ended connection panic")
-        .into_panic();
-        let msg = err.downcast_ref::<String>().cloned().unwrap_or_default();
-        assert!(msg.contains("the connection ended"), "{msg}");
-        assert!(
-            msg.contains(&format!("{}:{expected_line}:", file!())),
-            "{msg}"
-        );
+        .await;
     }
 }

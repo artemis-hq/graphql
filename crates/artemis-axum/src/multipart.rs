@@ -42,12 +42,9 @@
 //! work at once.
 
 use std::convert::Infallible;
-use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use artemis_core::GraphQLError;
-use artemis_server::stream::Stream;
 use artemis_server::{Response as GraphQLResponseBody, ResponseStream};
 use axum::body::Body;
 use axum::response::Response;
@@ -56,7 +53,7 @@ use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use http_body::Frame;
 
-use crate::frame_buf::{FrameBuf, ReservePolicy};
+use crate::frame_buf::{FrameBuf, encode_frame_isolated, poll_response_isolated};
 
 /// `Content-Type` of a multipart response.
 pub(crate) const MULTIPART_CONTENT_TYPE: &str = "multipart/mixed; boundary=\"-\"";
@@ -136,25 +133,6 @@ impl Stage {
     }
 }
 
-/// One part: the delimiter, its headers and the payload's JSON.
-fn part_into(
-    frame_buf: &mut FrameBuf,
-    parts_emitted: &mut u8,
-    response: &GraphQLResponseBody,
-) -> Bytes {
-    let emitted = *parts_emitted;
-    let frame = frame_buf.write_json_frame(
-        ReservePolicy::StreamAmortized {
-            frames_emitted: emitted,
-        },
-        PART_HEAD,
-        response,
-        b"",
-    );
-    *parts_emitted = parts_emitted.saturating_add(1);
-    frame
-}
-
 struct MultipartBody {
     stage: Stage,
     parts_emitted: u8,
@@ -169,7 +147,16 @@ impl MultipartBody {
         self.stage = stage;
         match write {
             Write::Nothing => None,
-            Write::Part => response.map(|r| self.encode_part(r)),
+            Write::Part => response.map(|r| {
+                encode_frame_isolated(
+                    &mut self.stream,
+                    &mut self.frame_buf,
+                    &mut self.parts_emitted,
+                    PART_HEAD,
+                    r,
+                    b"",
+                )
+            }),
             Write::Close => {
                 self.stream = ResponseStream::finished();
                 self.shutdown.release_wait();
@@ -177,41 +164,6 @@ impl MultipartBody {
                 Some(Bytes::from_static(CLOSE))
             }
         }
-    }
-
-    /// Encode one part, catching a mid-serialization panic (e.g. a user
-    /// `TypedObject::to_value_object()`) symmetrically with [`Self::poll_payload`]:
-    /// finishes the stream and emits a clean terminal `Internal server error`
-    /// part into the already-cleaned framing buffer.
-    fn encode_part(&mut self, response: &GraphQLResponseBody) -> Bytes {
-        if let Ok(frame) = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            part_into(&mut self.frame_buf, &mut self.parts_emitted, response)
-        })) {
-            return frame;
-        }
-        let old = std::mem::replace(&mut self.stream, ResponseStream::finished());
-        let _ = std::panic::catch_unwind(AssertUnwindSafe(move || drop(old)));
-        let err =
-            GraphQLResponseBody::from_errors(vec![GraphQLError::new("Internal server error")]);
-        part_into(&mut self.frame_buf, &mut self.parts_emitted, &err)
-    }
-
-    /// Poll the response stream, turning a panic into a last payload
-    /// carrying an error (the stream is finished after a panic).
-    fn poll_payload(&mut self, cx: &mut Context<'_>) -> Poll<Option<GraphQLResponseBody>> {
-        if self.stream.is_finished() {
-            return Poll::Ready(None);
-        }
-        if let Ok(poll) = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            Pin::new(&mut self.stream).poll_next(cx)
-        })) {
-            return poll;
-        }
-        let old = std::mem::replace(&mut self.stream, ResponseStream::finished());
-        let _ = std::panic::catch_unwind(AssertUnwindSafe(move || drop(old)));
-        Poll::Ready(Some(GraphQLResponseBody::from_errors(vec![
-            GraphQLError::new("Internal server error"),
-        ])))
     }
 }
 
@@ -234,7 +186,7 @@ impl http_body::Body for MultipartBody {
             let data = this.on(Event::Shutdown, None);
             return Poll::Ready(data.map(|bytes| Ok(Frame::data(bytes))));
         }
-        let data = match this.poll_payload(cx) {
+        let data = match poll_response_isolated(&mut this.stream, cx) {
             Poll::Ready(Some(payload)) => this.on(Event::Payload, Some(&payload)),
             Poll::Ready(None) => this.on(Event::Ended, None),
             Poll::Pending => {
@@ -285,7 +237,15 @@ pub(crate) fn response(stream: ResponseStream, shutdown: Option<&crate::Shutdown
 
 #[cfg(test)]
 mod tests {
+    use artemis_core::GraphQLError;
+    use artemis_server::stream::Stream;
+
     use super::*;
+    use crate::frame_buf::encode_frame;
+
+    fn part_into(buf: &mut FrameBuf, emitted: &mut u8, response: &GraphQLResponseBody) -> Bytes {
+        encode_frame(buf, emitted, PART_HEAD, response, b"")
+    }
 
     /// Pins the slab buffer rows of `spec/MultipartBody.tla` (`WritePart`):
     /// reclaiming when no frame is kept, allocating a fresh slab (at least
@@ -322,84 +282,6 @@ mod tests {
         for frame in [&second, &third, &fourth] {
             assert_eq!(frame.to_vec(), first_copy);
         }
-    }
-
-    #[test]
-    fn part_into_bounds_oversized_hint_and_cleans_up_on_panic() {
-        use std::any::Any;
-        use std::panic::{AssertUnwindSafe, catch_unwind};
-        use std::sync::Arc;
-
-        use artemis_core::{ObjectField, OrderedMap, TypedObject, Value};
-
-        use crate::frame_buf::FRAME_SLAB_MAX_RETAIN;
-
-        struct PanickingTyped;
-        impl TypedObject for PanickingTyped {
-            fn type_name(&self) -> &'static str {
-                "PanickingTyped"
-            }
-            fn field(&self, _name: &str) -> Option<ObjectField<'_>> {
-                None
-            }
-            fn to_value_object(&self) -> OrderedMap<String, Value> {
-                panic!("multipart panic");
-            }
-            fn as_any(&self) -> &(dyn Any + Send + Sync) {
-                self
-            }
-            fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
-                self
-            }
-        }
-
-        let mut frame_buf = FrameBuf::new();
-        let mut emitted = 0u8;
-        let ok = GraphQLResponseBody::new(Some(Value::object([("a", Value::from(1))])), vec![]);
-        let _ = part_into(&mut frame_buf, &mut emitted, &ok);
-        assert_eq!(emitted, 1);
-
-        let bad = GraphQLResponseBody::new(
-            Some(Value::object([
-                ("pad", Value::from("a".repeat(3000))),
-                (
-                    "boom",
-                    Value::Typed(Arc::new(PanickingTyped) as Arc<dyn TypedObject>),
-                ),
-            ])),
-            vec![],
-        );
-        assert!(
-            catch_unwind(AssertUnwindSafe(|| part_into(
-                &mut frame_buf,
-                &mut emitted,
-                &bad
-            )))
-            .is_err()
-        );
-        assert_eq!(emitted, 1);
-        assert_eq!(frame_buf.len(), 0);
-        assert!(frame_buf.capacity() <= FRAME_SLAB_MAX_RETAIN);
-
-        let clean = part_into(&mut frame_buf, &mut emitted, &ok);
-        assert_eq!(emitted, 2);
-        assert_eq!(
-            &clean[..],
-            b"\r\n---\r\nContent-Type: application/json; charset=utf-8\r\n\r\n{\"data\":{\"a\":1}}"
-        );
-
-        // Oversized part does not retain oversized slab or unbounded hint.
-        let big = GraphQLResponseBody::new(
-            Some(Value::object([(
-                "blob",
-                Value::from("x".repeat(FRAME_SLAB_MAX_RETAIN + 8192)),
-            )])),
-            vec![],
-        );
-        let big_frame = part_into(&mut frame_buf, &mut emitted, &big);
-        assert!(big_frame.len() > FRAME_SLAB_MAX_RETAIN);
-        assert!((frame_buf.hint() as usize) <= FRAME_SLAB_MAX_RETAIN);
-        assert!(frame_buf.capacity() <= FRAME_SLAB_MAX_RETAIN);
     }
 
     #[tokio::test]

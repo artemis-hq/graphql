@@ -1,6 +1,5 @@
-//! The `stockChanged` subscription over both transports, on a loopback
-//! socket: what a client sees, absolutely (the macro and codegen examples
-//! compare their own transcripts with this one).
+//! The `stockChanged` subscription and incremental delivery over both
+//! transports on a loopback socket (and in-process via `artemis-test`).
 
 #[path = "support/streaming.rs"]
 mod streaming;

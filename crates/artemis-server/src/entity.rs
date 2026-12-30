@@ -18,7 +18,7 @@ use crate::error::{Error, ErrorOrigin, ErrorPolicy, codes};
 use crate::handler::{
     AsyncEntityBatchCtxFn, AsyncEntityCtxFn, AsyncTypedEntityBatchCtxFn, AsyncTypedEntityCtxFn,
 };
-use crate::join::{JoinAction, JoinEvent, JoinPhase, join_transition};
+use crate::join::{JoinDriver, JoinSlots};
 use crate::local::IntoResolvedValue;
 use crate::representation::FromRepresentation;
 use crate::value::FromValue;
@@ -30,36 +30,117 @@ fn entity_timeout_error() -> FieldError {
         .with_extension("code", Value::from(artemis_core::codes::REQUEST_TIMEOUT))
 }
 
+#[inline]
+fn map_entity_item<T: IntoResolvedValue, E: Into<Error>>(
+    res: Result<T, E>,
+    policy: &ErrorPolicy,
+) -> Result<ResolvedValue, FieldError> {
+    match res {
+        Ok(v) => Ok(v.into_resolved_value()),
+        Err(e) => Err(policy.map(e.into())),
+    }
+}
+
+#[inline]
+fn map_batch_results<T: IntoResolvedValue>(
+    res: Result<Vec<Result<T, Error>>, Error>,
+    policy: &ErrorPolicy,
+) -> EntityBatchResult {
+    let items = res.map_err(|e| policy.map(e))?;
+    Ok(items
+        .into_iter()
+        .map(|item| map_entity_item(item, policy))
+        .collect())
+}
+
+#[inline]
+fn single_item_future<Fut, T>(fut: Fut, policy: &ErrorPolicy) -> BoxFuture<'_, EntityBatchResult>
+where
+    Fut: Future<Output = Result<T, Error>> + Send + 'static,
+    T: IntoResolvedValue + Send + 'static,
+{
+    Box::pin(fut.map(move |res| Ok(vec![map_entity_item(res, policy)])))
+}
+
+#[inline]
+fn ready_err(err: Error, policy: &ErrorPolicy) -> BoxFuture<'static, EntityBatchResult> {
+    Box::pin(std::future::ready(Ok(vec![Err(policy.map(err))])))
+}
+
+enum BatchShape {
+    Empty,
+    One(Representation),
+    Many(Vec<Representation>),
+}
+
+#[inline]
+fn classify_batch(mut representations: Vec<Representation>) -> BatchShape {
+    match representations.len() {
+        0 => BatchShape::Empty,
+        1 => match representations.pop() {
+            Some(rep) => BatchShape::One(rep),
+            None => BatchShape::Empty,
+        },
+        _ => BatchShape::Many(representations),
+    }
+}
+
+fn resolve_sync_batch<T: IntoResolvedValue>(
+    ctx: EntityContext<'_>,
+    shared: &Shared,
+    representations: Vec<Representation>,
+    mut resolve_one: impl FnMut(EntityCtx<'_>, Representation) -> Result<T, Error>,
+) -> EntityBatchResult {
+    let ctx = EntityCtx::new(ctx, shared);
+    let cancellation = ctx.cancellation();
+    let mut out = Vec::with_capacity(representations.len());
+    for rep in representations {
+        if cancellation.is_some_and(artemis_core::Cancellation::is_cancelled) {
+            return Err(entity_timeout_error());
+        }
+        out.push(map_entity_item(resolve_one(ctx, rep), &shared.policy));
+    }
+    Ok(out)
+}
+
+fn resolve_try_async_batch<'a, Fut, T>(
+    ctx: EntityContext<'a>,
+    shared: &'a Shared,
+    representations: Vec<Representation>,
+    mut start: impl FnMut(EntityCtx<'_>, Representation) -> Result<Fut, Error>,
+) -> BoxFuture<'a, EntityBatchResult>
+where
+    Fut: Future<Output = Result<T, Error>> + Send + 'static,
+    T: IntoResolvedValue + Send + 'static,
+{
+    let policy = &shared.policy;
+    match classify_batch(representations) {
+        BatchShape::Empty => Box::pin(std::future::ready(Ok(Vec::new()))),
+        BatchShape::One(rep) => {
+            let ctx = EntityCtx::new(ctx, shared);
+            match start(ctx, rep) {
+                Ok(fut) => single_item_future(fut, policy),
+                Err(e) => ready_err(e, policy),
+            }
+        }
+        BatchShape::Many(reps) => {
+            let ctx = EntityCtx::new(ctx, shared);
+            let slots: Vec<Slot<Fut>> = reps
+                .into_iter()
+                .map(|r| match start(ctx, r) {
+                    Ok(fut) => Slot::Pending(Box::pin(fut)),
+                    Err(e) => Slot::Ready(Err(policy.map(e))),
+                })
+                .collect();
+            Box::pin(JoinAll::from_slots(slots, policy))
+        }
+    }
+}
+
 /// One representation at a time, synchronously.
 pub(crate) struct EntityFn<F> {
     pub(crate) f: F,
     pub(crate) shared: Arc<Shared>,
-}
-
-impl<F, T> EntityFn<F>
-where
-    F: Fn(EntityCtx<'_>, Representation) -> Result<T, Error> + Send + Sync,
-    T: IntoResolvedValue,
-{
-    fn resolve_batch_sync(
-        &self,
-        ctx: EntityContext<'_>,
-        representations: Vec<Representation>,
-    ) -> EntityBatchResult {
-        let ctx = EntityCtx::new(ctx, &self.shared);
-        let cancellation = ctx.cancellation();
-        let mut out = Vec::with_capacity(representations.len());
-        for r in representations {
-            if cancellation.is_some_and(artemis_core::Cancellation::is_cancelled) {
-                return Err(entity_timeout_error());
-            }
-            out.push(match (self.f)(ctx, r) {
-                Ok(v) => Ok(v.into_resolved_value()),
-                Err(e) => Err(self.shared.policy.map(e)),
-            });
-        }
-        Ok(out)
-    }
 }
 
 impl<F, T> EntityResolver for EntityFn<F>
@@ -72,9 +153,12 @@ where
         ctx: EntityContext<'a>,
         representations: Vec<Representation>,
     ) -> BoxFuture<'a, EntityBatchResult> {
-        Box::pin(std::future::ready(
-            self.resolve_batch_sync(ctx, representations),
-        ))
+        Box::pin(std::future::ready(resolve_sync_batch(
+            ctx,
+            &self.shared,
+            representations,
+            &self.f,
+        )))
     }
 
     #[inline]
@@ -83,7 +167,12 @@ where
         ctx: EntityContext<'_>,
         representations: Vec<Representation>,
     ) -> Result<EntityBatchResult, Vec<Representation>> {
-        Ok(self.resolve_batch_sync(ctx, representations))
+        Ok(resolve_sync_batch(
+            ctx,
+            &self.shared,
+            representations,
+            &self.f,
+        ))
     }
 }
 
@@ -103,28 +192,11 @@ where
     fn resolve_entities<'a>(
         &'a self,
         ctx: EntityContext<'a>,
-        mut representations: Vec<Representation>,
+        representations: Vec<Representation>,
     ) -> BoxFuture<'a, EntityBatchResult> {
-        if representations.is_empty() {
-            return Box::pin(std::future::ready(Ok(Vec::new())));
-        }
-        let ctx = EntityCtx::new(ctx, &self.shared);
-        let policy = &self.shared.policy;
-        if representations.len() == 1 {
-            let fut = (self.f)(ctx, representations.pop().expect("len == 1"));
-            return Box::pin(fut.map(move |res| {
-                let item = match res {
-                    Ok(v) => Ok(v.into_resolved_value()),
-                    Err(e) => Err(policy.map(e)),
-                };
-                Ok(vec![item])
-            }));
-        }
-        let futures: Vec<Slot<Fut>> = representations
-            .into_iter()
-            .map(|r| Slot::Pending(Box::pin((self.f)(ctx, r))))
-            .collect();
-        Box::pin(JoinAll::new(futures, policy))
+        resolve_try_async_batch(ctx, &self.shared, representations, |ctx, r| {
+            Ok((self.f)(ctx, r))
+        })
     }
 }
 
@@ -146,33 +218,9 @@ where
     fn resolve_entities<'a>(
         &'a self,
         ctx: EntityContext<'a>,
-        mut representations: Vec<Representation>,
+        representations: Vec<Representation>,
     ) -> BoxFuture<'a, EntityBatchResult> {
-        if representations.is_empty() {
-            return Box::pin(std::future::ready(Ok(Vec::new())));
-        }
-        let ctx = EntityCtx::new(ctx, &self.shared);
-        let policy = &self.shared.policy;
-        if representations.len() == 1 {
-            return match (self.f)(ctx, representations.pop().expect("len == 1")) {
-                Ok(fut) => Box::pin(fut.map(move |res| {
-                    let item = match res {
-                        Ok(v) => Ok(v.into_resolved_value()),
-                        Err(e) => Err(policy.map(e)),
-                    };
-                    Ok(vec![item])
-                })),
-                Err(e) => Box::pin(std::future::ready(Ok(vec![Err(policy.map(e))]))),
-            };
-        }
-        let futures: Vec<Slot<Fut>> = representations
-            .into_iter()
-            .map(|r| match (self.f)(ctx, r) {
-                Ok(fut) => Slot::Pending(Box::pin(fut)),
-                Err(e) => Slot::Ready(Err(policy.map(e))),
-            })
-            .collect();
-        Box::pin(JoinAll::new(futures, policy))
+        resolve_try_async_batch(ctx, &self.shared, representations, &self.f)
     }
 }
 
@@ -180,14 +228,14 @@ where
 /// [`FuturesUnordered`] so staggered completions stay O(N) instead of O(N²).
 const JOIN_ALL_UNORDERED_THRESHOLD: usize = 16;
 
-enum Slot<Fut: Future> {
+pub(crate) enum Slot<Fut: Future> {
     Pending(Pin<Box<Fut>>),
     Ready(Result<ResolvedValue, FieldError>),
 }
 
 /// Associates a boxed child future with its output index inside
 /// [`FuturesUnordered`] so completed results are stored in exact input order.
-struct IndexedFuture<Fut> {
+pub(crate) struct IndexedFuture<Fut> {
     index: usize,
     fut: Pin<Box<Fut>>,
 }
@@ -204,36 +252,92 @@ impl<Fut: Future> Future for IndexedFuture<Fut> {
     }
 }
 
-/// Polls every future of a batch until all are ready, mapping outputs directly
-/// into `Result<ResolvedValue, FieldError>` without an intermediate `Vec`.
-///
-/// Small batches (`<= 16`) use a flat linear scan with zero waker-queue
-/// overhead; larger batches use [`FuturesUnordered`] so staggered completions
-/// poll in O(N) instead of O(N²) while preserving exact output order.
-///
-/// Governed by [`join_transition`](crate::join::join_transition) and
-/// model-checked by `spec/JoinAllFutures.tla`. `Running*` is moved out via
-/// `std::mem::replace(this, Self::Completed)` before polling so any panic
-/// unwinds with `self` already `Completed` and immediately drops every sibling
-/// future, any already-resolved value, and all backing allocations.
-enum JoinAll<'a, Fut: Future> {
-    RunningSmall {
+/// Slot storage for [`JoinAll`]: small batches (`<= 16`) use a flat linear scan
+/// with zero waker-queue overhead; larger batches use [`FuturesUnordered`] so
+/// staggered completions stay O(N) while preserving exact input order.
+pub(crate) enum EntityJoinSlots<'a, Fut: Future> {
+    Small {
         slots: Vec<Slot<Fut>>,
         policy: &'a ErrorPolicy,
     },
-    RunningLarge {
+    Large {
         pending: FuturesUnordered<IndexedFuture<Fut>>,
         results: Vec<Option<Result<ResolvedValue, FieldError>>>,
         policy: &'a ErrorPolicy,
     },
-    Completed,
 }
+
+impl<Fut, T, E> JoinSlots for EntityJoinSlots<'_, Fut>
+where
+    Fut: Future<Output = Result<T, E>>,
+    T: IntoResolvedValue,
+    E: Into<Error>,
+{
+    type Output = EntityBatchResult;
+    const NAME: &'static str = "JoinAll";
+
+    fn poll_slots(&mut self, cx: &mut Context<'_>) -> bool {
+        match self {
+            Self::Small { slots, policy } => {
+                let policy = *policy;
+                let mut pending = false;
+                for slot in slots.iter_mut() {
+                    if let Slot::Pending(fut) = slot {
+                        match fut.as_mut().poll(cx) {
+                            Poll::Ready(res) => *slot = Slot::Ready(map_entity_item(res, policy)),
+                            Poll::Pending => pending = true,
+                        }
+                    }
+                }
+                pending
+            }
+            Self::Large {
+                pending,
+                results,
+                policy,
+            } => {
+                let policy = *policy;
+                loop {
+                    match Pin::new(&mut *pending).poll_next(cx) {
+                        Poll::Ready(Some((index, res))) => {
+                            results[index] = Some(map_entity_item(res, policy));
+                        }
+                        Poll::Ready(None) => return false,
+                        Poll::Pending => return true,
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> EntityBatchResult {
+        match self {
+            Self::Small { slots, .. } => Ok(slots
+                .into_iter()
+                .map(|slot| match slot {
+                    Slot::Ready(v) => v,
+                    Slot::Pending(_) => unreachable!("JoinAll FinishReady with pending slot"),
+                })
+                .collect()),
+            Self::Large { results, .. } => Ok(results
+                .into_iter()
+                .map(|res| {
+                    res.unwrap_or_else(|| unreachable!("JoinAll FinishReady with missing slot"))
+                })
+                .collect()),
+        }
+    }
+}
+
+/// Polls every future of a batch until all are ready, mapping outputs directly
+/// into `Result<ResolvedValue, FieldError>` without an intermediate `Vec`.
+pub(crate) type JoinAll<'a, Fut> = JoinDriver<EntityJoinSlots<'a, Fut>>;
 
 impl<'a, Fut: Future> JoinAll<'a, Fut> {
     #[inline]
-    fn new(slots: Vec<Slot<Fut>>, policy: &'a ErrorPolicy) -> Self {
+    pub(crate) fn from_slots(slots: Vec<Slot<Fut>>, policy: &'a ErrorPolicy) -> Self {
         if slots.len() <= JOIN_ALL_UNORDERED_THRESHOLD {
-            return Self::RunningSmall { slots, policy };
+            return Self::new(EntityJoinSlots::Small { slots, policy });
         }
         let mut results = Vec::with_capacity(slots.len());
         let pending = FuturesUnordered::new();
@@ -248,145 +352,11 @@ impl<'a, Fut: Future> JoinAll<'a, Fut> {
                 }
             }
         }
-        Self::RunningLarge {
+        Self::new(EntityJoinSlots::Large {
             pending,
             results,
             policy,
-        }
-    }
-
-    #[inline]
-    const fn phase(&self) -> JoinPhase {
-        match self {
-            Self::RunningSmall { .. } | Self::RunningLarge { .. } => JoinPhase::Running,
-            Self::Completed => JoinPhase::Completed,
-        }
-    }
-}
-
-impl<Fut: Future> Unpin for JoinAll<'_, Fut> {}
-
-impl<Fut, T, E> JoinAll<'_, Fut>
-where
-    Fut: Future<Output = Result<T, E>>,
-    T: IntoResolvedValue,
-    E: Into<Error>,
-{
-    fn poll_running(&mut self, cx: &mut Context<'_>) -> bool {
-        match self {
-            Self::RunningSmall { slots, policy } => {
-                let policy = *policy;
-                let mut pending = false;
-                for slot in slots.iter_mut() {
-                    if let Slot::Pending(fut) = slot {
-                        match fut.as_mut().poll(cx) {
-                            Poll::Ready(Ok(v)) => {
-                                *slot = Slot::Ready(Ok(v.into_resolved_value()));
-                            }
-                            Poll::Ready(Err(e)) => {
-                                *slot = Slot::Ready(Err(policy.map(e.into())));
-                            }
-                            Poll::Pending => pending = true,
-                        }
-                    }
-                }
-                pending
-            }
-            Self::RunningLarge {
-                pending,
-                results,
-                policy,
-            } => {
-                let policy = *policy;
-                loop {
-                    match Pin::new(&mut *pending).poll_next(cx) {
-                        Poll::Ready(Some((index, Ok(v)))) => {
-                            results[index] = Some(Ok(v.into_resolved_value()));
-                        }
-                        Poll::Ready(Some((index, Err(e)))) => {
-                            results[index] = Some(Err(policy.map(e.into())));
-                        }
-                        Poll::Ready(None) => return false,
-                        Poll::Pending => return true,
-                    }
-                }
-            }
-            Self::Completed => unreachable!("PollSlots requires Running state"),
-        }
-    }
-
-    fn into_ready_batch(self) -> Vec<Result<ResolvedValue, FieldError>> {
-        match self {
-            Self::RunningSmall { slots, .. } => slots
-                .into_iter()
-                .map(|slot| match slot {
-                    Slot::Ready(v) => v,
-                    Slot::Pending(_) => unreachable!("JoinAll FinishReady with pending slot"),
-                })
-                .collect(),
-            Self::RunningLarge { results, .. } => results
-                .into_iter()
-                .map(|res| {
-                    res.unwrap_or_else(|| unreachable!("JoinAll FinishReady with missing slot"))
-                })
-                .collect(),
-            Self::Completed => unreachable!("FinishReady requires Running state"),
-        }
-    }
-}
-
-impl<Fut, T, E> Future for JoinAll<'_, Fut>
-where
-    Fut: Future<Output = Result<T, E>>,
-    T: IntoResolvedValue,
-    E: Into<Error>,
-{
-    type Output = EntityBatchResult;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.as_mut().get_mut();
-        // Move `Running*` out before polling: if any representation future
-        // panics and the caller catches the unwind, `this` is already
-        // `Completed` and all sibling futures + ready values drop immediately.
-        let mut prev = std::mem::replace(this, Self::Completed);
-        let Some((phase, action)) = join_transition(prev.phase(), JoinEvent::PollEntered) else {
-            unreachable!("JoinAll::poll invalid phase on PollEntered");
-        };
-        match action {
-            JoinAction::Trap => panic!("JoinAll polled after completion"),
-            JoinAction::PollSlots => {
-                let event = if prev.poll_running(cx) {
-                    JoinEvent::PassPending
-                } else {
-                    JoinEvent::PassAllReady
-                };
-                let Some((next_phase, next_action)) = join_transition(phase, event) else {
-                    unreachable!("JoinAll::poll invalid pass outcome");
-                };
-                match next_action {
-                    JoinAction::RestorePending => {
-                        *this = prev;
-                        debug_assert_eq!(this.phase(), next_phase);
-                        Poll::Pending
-                    }
-                    JoinAction::FinishReady => {
-                        // `this` is already `Self::Completed`; consume `prev`
-                        // by value so backing allocations are freed immediately.
-                        let out = prev.into_ready_batch();
-                        debug_assert_eq!(this.phase(), next_phase);
-                        Poll::Ready(Ok(out))
-                    }
-                    JoinAction::PollSlots
-                    | JoinAction::UnwindCompleted
-                    | JoinAction::Dispose
-                    | JoinAction::Trap => unreachable!("unexpected action after PollSlots"),
-                }
-            }
-            JoinAction::RestorePending
-            | JoinAction::FinishReady
-            | JoinAction::UnwindCompleted
-            | JoinAction::Dispose => unreachable!("unexpected action on PollEntered"),
-        }
+        })
     }
 }
 
@@ -446,30 +416,25 @@ impl<R: AsyncEntityResolver> EntityResolver for BorrowingEntityAsyncFn<R> {
     fn resolve_entities<'a>(
         &'a self,
         ctx: EntityContext<'a>,
-        mut representations: Vec<Representation>,
+        representations: Vec<Representation>,
     ) -> BoxFuture<'a, EntityBatchResult> {
-        if representations.is_empty() {
-            return Box::pin(std::future::ready(Ok(Vec::new())));
-        }
-        if representations.len() == 1 {
-            let rep = representations.pop().expect("len == 1");
-            return Box::pin(async move {
+        match classify_batch(representations) {
+            BatchShape::Empty => Box::pin(std::future::ready(Ok(Vec::new()))),
+            BatchShape::One(rep) => Box::pin(async move {
                 let ctx = EntityCtx::new(ctx, &self.shared);
-                let item = match self.resolver.resolve(&ctx, rep).await {
-                    Ok(v) => Ok(v.into_resolved_value()),
-                    Err(e) => Err(self.shared.policy.map(e)),
-                };
+                let item =
+                    map_entity_item(self.resolver.resolve(&ctx, rep).await, &self.shared.policy);
                 Ok(vec![item])
-            });
+            }),
+            BatchShape::Many(reps) => Box::pin(async move {
+                let ctx = EntityCtx::new(ctx, &self.shared);
+                let slots: Vec<Slot<_>> = reps
+                    .into_iter()
+                    .map(|r| Slot::Pending(Box::pin(self.resolver.resolve(&ctx, r))))
+                    .collect();
+                JoinAll::from_slots(slots, &self.shared.policy).await
+            }),
         }
-        Box::pin(async move {
-            let ctx = EntityCtx::new(ctx, &self.shared);
-            let slots: Vec<Slot<_>> = representations
-                .into_iter()
-                .map(|r| Slot::Pending(Box::pin(self.resolver.resolve(&ctx, r))))
-                .collect();
-            JoinAll::new(slots, &self.shared.policy).await
-        })
     }
 }
 
@@ -492,16 +457,7 @@ where
     ) -> BoxFuture<'a, EntityBatchResult> {
         let fut = (self.f)(EntityCtx::new(ctx, &self.shared), representations);
         let policy = &self.shared.policy;
-        Box::pin(fut.map(move |res| {
-            let items = res.map_err(|e| policy.map(e))?;
-            Ok(items
-                .into_iter()
-                .map(|r| match r {
-                    Ok(v) => Ok(v.into_resolved_value()),
-                    Err(e) => Err(policy.map(e)),
-                })
-                .collect())
-        }))
+        Box::pin(fut.map(move |res| map_batch_results(res, policy)))
     }
 }
 
@@ -527,16 +483,7 @@ where
     ) -> BoxFuture<'a, EntityBatchResult> {
         Box::pin(async move {
             let ctx = EntityCtx::new(ctx, &self.shared);
-            let items = (self.f)(&ctx, representations)
-                .await
-                .map_err(|e| self.shared.policy.map(e))?;
-            Ok(items
-                .into_iter()
-                .map(|r| match r {
-                    Ok(v) => Ok(v.into_resolved_value()),
-                    Err(e) => Err(self.shared.policy.map(e)),
-                })
-                .collect())
+            map_batch_results((self.f)(&ctx, representations).await, &self.shared.policy)
         })
     }
 }
@@ -669,10 +616,7 @@ fn merge_typed_batch_result<T: IntoResolvedValue>(
         .into_iter()
         .filter_map(|slot| match slot {
             Some(err) => Some(Err(err)),
-            None => items.next().map(|item| match item {
-                Ok(v) => Ok(v.into_resolved_value()),
-                Err(e) => Err(policy.map(e)),
-            }),
+            None => items.next().map(|item| map_entity_item(item, policy)),
         })
         .collect()
 }
@@ -682,34 +626,6 @@ pub(crate) struct TypedEntityFn<F, K> {
     pub(crate) f: F,
     pub(crate) shared: Arc<Shared>,
     pub(crate) _key: PhantomData<fn() -> K>,
-}
-
-impl<F, K, T> TypedEntityFn<F, K>
-where
-    F: Fn(EntityCtx<'_>, K) -> Result<T, Error> + Send + Sync,
-    K: FromRepresentation,
-    T: IntoResolvedValue,
-{
-    fn resolve_batch_sync(
-        &self,
-        ctx: EntityContext<'_>,
-        representations: Vec<Representation>,
-    ) -> EntityBatchResult {
-        let ctx = EntityCtx::new(ctx, &self.shared);
-        let cancellation = ctx.cancellation();
-        let mut out = Vec::with_capacity(representations.len());
-        for r in representations {
-            if cancellation.is_some_and(artemis_core::Cancellation::is_cancelled) {
-                return Err(entity_timeout_error());
-            }
-            let res = K::from_representation_owned(r).and_then(|k| (self.f)(ctx, k));
-            out.push(match res {
-                Ok(v) => Ok(v.into_resolved_value()),
-                Err(e) => Err(self.shared.policy.map(e)),
-            });
-        }
-        Ok(out)
-    }
 }
 
 impl<F, K, T> EntityResolver for TypedEntityFn<F, K>
@@ -723,9 +639,12 @@ where
         ctx: EntityContext<'a>,
         representations: Vec<Representation>,
     ) -> BoxFuture<'a, EntityBatchResult> {
-        Box::pin(std::future::ready(
-            self.resolve_batch_sync(ctx, representations),
-        ))
+        Box::pin(std::future::ready(resolve_sync_batch(
+            ctx,
+            &self.shared,
+            representations,
+            |ctx, r| K::from_representation_owned(r).and_then(|k| (self.f)(ctx, k)),
+        )))
     }
 
     #[inline]
@@ -734,7 +653,12 @@ where
         ctx: EntityContext<'_>,
         representations: Vec<Representation>,
     ) -> Result<EntityBatchResult, Vec<Representation>> {
-        Ok(self.resolve_batch_sync(ctx, representations))
+        Ok(resolve_sync_batch(
+            ctx,
+            &self.shared,
+            representations,
+            |ctx, r| K::from_representation_owned(r).and_then(|k| (self.f)(ctx, k)),
+        ))
     }
 }
 
@@ -756,36 +680,11 @@ where
     fn resolve_entities<'a>(
         &'a self,
         ctx: EntityContext<'a>,
-        mut representations: Vec<Representation>,
+        representations: Vec<Representation>,
     ) -> BoxFuture<'a, EntityBatchResult> {
-        if representations.is_empty() {
-            return Box::pin(std::future::ready(Ok(Vec::new())));
-        }
-        let ctx = EntityCtx::new(ctx, &self.shared);
-        let policy = &self.shared.policy;
-        if representations.len() == 1 {
-            return match K::from_representation_owned(representations.pop().expect("len == 1")) {
-                Ok(k) => {
-                    let fut = (self.f)(ctx, k);
-                    Box::pin(fut.map(move |res| {
-                        let item = match res {
-                            Ok(v) => Ok(v.into_resolved_value()),
-                            Err(e) => Err(policy.map(e)),
-                        };
-                        Ok(vec![item])
-                    }))
-                }
-                Err(e) => Box::pin(std::future::ready(Ok(vec![Err(policy.map(e))]))),
-            };
-        }
-        let futures: Vec<Slot<Fut>> = representations
-            .into_iter()
-            .map(|r| match K::from_representation_owned(r) {
-                Ok(k) => Slot::Pending(Box::pin((self.f)(ctx, k))),
-                Err(e) => Slot::Ready(Err(policy.map(e))),
-            })
-            .collect();
-        Box::pin(JoinAll::new(futures, policy))
+        resolve_try_async_batch(ctx, &self.shared, representations, |ctx, r| {
+            K::from_representation_owned(r).map(|k| (self.f)(ctx, k))
+        })
     }
 }
 
@@ -807,37 +706,11 @@ where
     fn resolve_entities<'a>(
         &'a self,
         ctx: EntityContext<'a>,
-        mut representations: Vec<Representation>,
+        representations: Vec<Representation>,
     ) -> BoxFuture<'a, EntityBatchResult> {
-        if representations.is_empty() {
-            return Box::pin(std::future::ready(Ok(Vec::new())));
-        }
-        let ctx = EntityCtx::new(ctx, &self.shared);
-        let policy = &self.shared.policy;
-        if representations.len() == 1 {
-            let res = K::from_representation_owned(representations.pop().expect("len == 1"))
-                .and_then(|k| (self.f)(ctx, k));
-            return match res {
-                Ok(fut) => Box::pin(fut.map(move |res| {
-                    let item = match res {
-                        Ok(v) => Ok(v.into_resolved_value()),
-                        Err(e) => Err(policy.map(e)),
-                    };
-                    Ok(vec![item])
-                })),
-                Err(e) => Box::pin(std::future::ready(Ok(vec![Err(policy.map(e))]))),
-            };
-        }
-        let futures: Vec<Slot<Fut>> = representations
-            .into_iter()
-            .map(
-                |r| match K::from_representation_owned(r).and_then(|k| (self.f)(ctx, k)) {
-                    Ok(fut) => Slot::Pending(Box::pin(fut)),
-                    Err(e) => Slot::Ready(Err(policy.map(e))),
-                },
-            )
-            .collect();
-        Box::pin(JoinAll::new(futures, policy))
+        resolve_try_async_batch(ctx, &self.shared, representations, |ctx, r| {
+            K::from_representation_owned(r).and_then(|k| (self.f)(ctx, k))
+        })
     }
 }
 
@@ -859,36 +732,30 @@ where
     fn resolve_entities<'a>(
         &'a self,
         ctx: EntityContext<'a>,
-        mut representations: Vec<Representation>,
+        representations: Vec<Representation>,
     ) -> BoxFuture<'a, EntityBatchResult> {
-        if representations.is_empty() {
-            return Box::pin(std::future::ready(Ok(Vec::new())));
-        }
-        if representations.len() == 1 {
-            let rep = representations.pop().expect("len == 1");
-            return match K::from_representation_owned(rep) {
+        match classify_batch(representations) {
+            BatchShape::Empty => Box::pin(std::future::ready(Ok(Vec::new()))),
+            BatchShape::One(rep) => match K::from_representation_owned(rep) {
                 Ok(k) => Box::pin(async move {
                     let ctx = EntityCtx::new(ctx, &self.shared);
-                    let item = match (self.f)(&ctx, k).await {
-                        Ok(v) => Ok(v.into_resolved_value()),
-                        Err(e) => Err(self.shared.policy.map(e)),
-                    };
+                    let item = map_entity_item((self.f)(&ctx, k).await, &self.shared.policy);
                     Ok(vec![item])
                 }),
-                Err(e) => Box::pin(std::future::ready(Ok(vec![Err(self.shared.policy.map(e))]))),
-            };
+                Err(e) => ready_err(e, &self.shared.policy),
+            },
+            BatchShape::Many(reps) => Box::pin(async move {
+                let ctx = EntityCtx::new(ctx, &self.shared);
+                let slots: Vec<Slot<_>> = reps
+                    .into_iter()
+                    .map(|r| match K::from_representation_owned(r) {
+                        Ok(k) => Slot::Pending(Box::pin((self.f)(&ctx, k))),
+                        Err(e) => Slot::Ready(Err(self.shared.policy.map(e))),
+                    })
+                    .collect();
+                JoinAll::from_slots(slots, &self.shared.policy).await
+            }),
         }
-        Box::pin(async move {
-            let ctx = EntityCtx::new(ctx, &self.shared);
-            let slots: Vec<Slot<_>> = representations
-                .into_iter()
-                .map(|r| match K::from_representation_owned(r) {
-                    Ok(k) => Slot::Pending(Box::pin((self.f)(&ctx, k))),
-                    Err(e) => Slot::Ready(Err(self.shared.policy.map(e))),
-                })
-                .collect();
-            JoinAll::new(slots, &self.shared.policy).await
-        })
     }
 }
 
@@ -916,16 +783,7 @@ where
             ParsedBatch::AllInvalid(errors) => all_invalid(errors),
             ParsedBatch::AllValid(keys) => {
                 let fut = (self.f)(EntityCtx::new(ctx, &self.shared), keys);
-                Box::pin(fut.map(move |res| {
-                    let items = res.map_err(|e| policy.map(e))?;
-                    Ok(items
-                        .into_iter()
-                        .map(|r| match r {
-                            Ok(v) => Ok(v.into_resolved_value()),
-                            Err(e) => Err(policy.map(e)),
-                        })
-                        .collect())
-                }))
+                Box::pin(fut.map(move |res| map_batch_results(res, policy)))
             }
             ParsedBatch::Partial { valid, slots } => {
                 let type_name = ctx.type_name;
@@ -966,21 +824,11 @@ where
         ctx: EntityContext<'a>,
         representations: Vec<Representation>,
     ) -> BoxFuture<'a, EntityBatchResult> {
-        let parsed = parse_typed_batch::<K>(representations, &self.shared.policy);
-        match parsed {
+        match parse_typed_batch::<K>(representations, &self.shared.policy) {
             ParsedBatch::AllInvalid(errors) => all_invalid(errors),
             ParsedBatch::AllValid(keys) => Box::pin(async move {
                 let ctx = EntityCtx::new(ctx, &self.shared);
-                let items = (self.f)(&ctx, keys)
-                    .await
-                    .map_err(|e| self.shared.policy.map(e))?;
-                Ok(items
-                    .into_iter()
-                    .map(|r| match r {
-                        Ok(v) => Ok(v.into_resolved_value()),
-                        Err(e) => Err(self.shared.policy.map(e)),
-                    })
-                    .collect())
+                map_batch_results((self.f)(&ctx, keys).await, &self.shared.policy)
             }),
             ParsedBatch::Partial { valid, slots } => Box::pin(async move {
                 let valid_count = valid.len();
@@ -1186,7 +1034,7 @@ where
                     KeyExtraction::Error(e) => Slot::Ready(Err(policy.map(e))),
                 })
                 .collect();
-            return Box::pin(JoinAll::new(slots, policy));
+            return Box::pin(JoinAll::from_slots(slots, policy));
         }
         match parse_batch(representations, |r| match self.key.extract_owned(r) {
             KeyExtraction::Key(k) => Ok(k),
@@ -1225,243 +1073,18 @@ where
 }
 
 #[cfg(test)]
-mod join_all_tests {
-    use std::any::Any;
-    use std::panic::{AssertUnwindSafe, catch_unwind};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::Waker;
 
-    use artemis_core::TypedObject;
+    use artemis_core::{LocalContext, OrderedMap, RequestData, ResponseHeaderSink, SchemaBuilder};
+    use artemis_parser as ast;
 
     use super::*;
 
-    struct DropFlag(Arc<AtomicBool>);
-    impl Drop for DropFlag {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::SeqCst);
-        }
-    }
-
-    struct TrackedObject {
-        _drop_flag: DropFlag,
-    }
-    impl TypedObject for TrackedObject {
-        fn type_name(&self) -> &'static str {
-            "Tracked"
-        }
-        fn field(&self, _name: &str) -> Option<ObjectField<'_>> {
-            None
-        }
-        fn to_value_object(&self) -> artemis_core::OrderedMap<String, Value> {
-            artemis_core::OrderedMap::new()
-        }
-        fn as_any(&self) -> &(dyn Any + Send + Sync) {
-            self
-        }
-        fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
-            self
-        }
-    }
-
-    enum TestChild {
-        Ready(Option<Result<ResolvedValue, Error>>),
-        Delayed {
-            ready: Arc<AtomicBool>,
-            value: Option<Result<ResolvedValue, Error>>,
-        },
-        Pending {
-            _drop_flag: DropFlag,
-        },
-        Panic(Arc<AtomicUsize>),
-    }
-
-    impl Future for TestChild {
-        type Output = Result<ResolvedValue, Error>;
-
-        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
-            let this = self.get_mut();
-            match this {
-                Self::Ready(val) => Poll::Ready(val.take().expect("ready polled once")),
-                Self::Delayed { ready, value } => {
-                    if ready.load(Ordering::SeqCst) {
-                        Poll::Ready(value.take().expect("delayed ready once"))
-                    } else {
-                        Poll::Pending
-                    }
-                }
-                Self::Pending { .. } => Poll::Pending,
-                Self::Panic(polls) => {
-                    polls.fetch_add(1, Ordering::SeqCst);
-                    panic!("boom in entity child");
-                }
-            }
-        }
-    }
-
-    fn panic_message(payload: &(dyn Any + Send)) -> String {
-        if let Some(s) = payload.downcast_ref::<&str>() {
-            (*s).to_owned()
-        } else if let Some(s) = payload.downcast_ref::<String>() {
-            s.clone()
-        } else {
-            String::new()
-        }
-    }
-
-    /// Bug 4a: A caught panic inside `JoinAll::poll` must immediately drop
-    /// sibling pending futures during unwind and trap subsequent re-polls
-    /// without re-polling the panicked child.
-    #[test]
-    fn join_all_caught_panic_drops_sibling_pending_future_and_traps_repoll() {
-        let sibling_dropped = Arc::new(AtomicBool::new(false));
-        let panicker_polls = Arc::new(AtomicUsize::new(0));
-        let policy = ErrorPolicy::default();
-
-        let mut fut = JoinAll::new(
-            vec![
-                Slot::Pending(Box::pin(TestChild::Panic(Arc::clone(&panicker_polls)))),
-                Slot::Pending(Box::pin(TestChild::Pending {
-                    _drop_flag: DropFlag(Arc::clone(&sibling_dropped)),
-                })),
-            ],
-            &policy,
-        );
-        let mut cx = Context::from_waker(Waker::noop());
-
-        let first = catch_unwind(AssertUnwindSafe(|| Pin::new(&mut fut).poll(&mut cx)));
-        assert!(first.is_err(), "expected panic from slot 0");
-        assert_eq!(fut.phase(), JoinPhase::Completed);
-        assert!(
-            sibling_dropped.load(Ordering::SeqCst),
-            "sibling pending future must be dropped immediately during unwind while JoinAll is still alive"
-        );
-
-        let repoll = catch_unwind(AssertUnwindSafe(|| Pin::new(&mut fut).poll(&mut cx)));
-        let payload = repoll.expect_err("re-poll after caught panic must panic");
-        let msg = panic_message(payload.as_ref());
-        assert!(
-            msg.contains("JoinAll polled after completion"),
-            "expected completed panic, got {msg:?}"
-        );
-        assert_eq!(
-            panicker_polls.load(Ordering::SeqCst),
-            1,
-            "panicked child future must never be re-polled"
-        );
-    }
-
-    /// Bug 4b: When slot 0 already resolved (`Slot::Ready`) and slot 1 panics
-    /// during `JoinAll::poll`, slot 0's resolved value must also drop
-    /// immediately during unwind while `JoinAll` is still alive.
-    #[test]
-    fn join_all_caught_panic_drops_already_resolved_values_immediately() {
-        let ready_dropped = Arc::new(AtomicBool::new(false));
-        let panicker_polls = Arc::new(AtomicUsize::new(0));
-        let policy = ErrorPolicy::default();
-
-        let tracked = ResolvedValue::new(Value::Typed(Arc::new(TrackedObject {
-            _drop_flag: DropFlag(Arc::clone(&ready_dropped)),
-        })));
-        let mut fut = JoinAll::new(
-            vec![
-                Slot::Pending(Box::pin(TestChild::Ready(Some(Ok(tracked))))),
-                Slot::Pending(Box::pin(TestChild::Panic(Arc::clone(&panicker_polls)))),
-            ],
-            &policy,
-        );
-        let mut cx = Context::from_waker(Waker::noop());
-
-        let first = catch_unwind(AssertUnwindSafe(|| Pin::new(&mut fut).poll(&mut cx)));
-        assert!(first.is_err(), "expected panic from slot 1");
-        assert_eq!(fut.phase(), JoinPhase::Completed);
-        assert!(
-            ready_dropped.load(Ordering::SeqCst),
-            "already-resolved Slot::Ready value must drop immediately during unwind"
-        );
-
-        let repoll = catch_unwind(AssertUnwindSafe(|| Pin::new(&mut fut).poll(&mut cx)));
-        let payload = repoll.expect_err("re-poll after caught panic must panic");
-        let msg = panic_message(payload.as_ref());
-        assert!(
-            msg.contains("JoinAll polled after completion"),
-            "expected completed panic, got {msg:?}"
-        );
-        assert_eq!(
-            panicker_polls.load(Ordering::SeqCst),
-            1,
-            "panicked child future must never be re-polled"
-        );
-    }
-
-    /// Normal multi-poll completion, `EntityTryAsyncFn` pre-ready slots, and
-    /// empty-batch completion all transition to `Completed` and trap re-polls.
-    #[test]
-    fn join_all_completion_pre_ready_and_repoll_trap() {
-        let policy = ErrorPolicy::default();
-        let ready = Arc::new(AtomicBool::new(false));
-        let mut cx = Context::from_waker(Waker::noop());
-
-        let mut fut = JoinAll::new(
-            vec![
-                Slot::Pending(Box::pin(TestChild::Delayed {
-                    ready: Arc::clone(&ready),
-                    value: Some(Ok(ResolvedValue::new(Value::Int(1)))),
-                })),
-                Slot::Ready(Err(FieldError::new("setup error"))),
-            ],
-            &policy,
-        );
-
-        assert!(matches!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending));
-        assert_eq!(fut.phase(), JoinPhase::Running);
-
-        ready.store(true, Ordering::SeqCst);
-        let Poll::Ready(Ok(items)) = Pin::new(&mut fut).poll(&mut cx) else {
-            panic!("expected Ready(Ok(_))");
-        };
-        assert_eq!(fut.phase(), JoinPhase::Completed);
-        assert_eq!(items.len(), 2);
-        assert!(items[0].is_ok());
-        assert!(items[1].is_err());
-
-        let repoll = catch_unwind(AssertUnwindSafe(|| Pin::new(&mut fut).poll(&mut cx)));
-        let payload = repoll.expect_err("re-poll after completion must panic");
-        assert!(panic_message(payload.as_ref()).contains("JoinAll polled after completion"));
-
-        // All-pre-ready slots (e.g. EntityTryAsyncFn where all setup calls errored).
-        let mut all_ready: JoinAll<'_, TestChild> = JoinAll::new(
-            vec![
-                Slot::Ready(Err(FieldError::new("e1"))),
-                Slot::Ready(Err(FieldError::new("e2"))),
-            ],
-            &policy,
-        );
-        let Poll::Ready(Ok(items)) = Pin::new(&mut all_ready).poll(&mut cx) else {
-            panic!("expected Ready(Ok(_)) for all-pre-ready slots");
-        };
-        assert_eq!(items.len(), 2);
-        assert_eq!(all_ready.phase(), JoinPhase::Completed);
-        assert!(catch_unwind(AssertUnwindSafe(|| Pin::new(&mut all_ready).poll(&mut cx))).is_err());
-
-        // Empty batch also completes once and traps on re-poll.
-        let mut empty: JoinAll<'_, TestChild> = JoinAll::new(Vec::new(), &policy);
-        assert!(matches!(
-            Pin::new(&mut empty).poll(&mut cx),
-            Poll::Ready(Ok(ref v)) if v.is_empty()
-        ));
-        assert!(catch_unwind(AssertUnwindSafe(|| Pin::new(&mut empty).poll(&mut cx))).is_err());
-    }
-
     #[test]
     fn entity_fn_sync_batch_fast_path_maps_errors_and_matches_fallback() {
-        use std::collections::HashMap;
-        use std::sync::atomic::AtomicUsize;
-
-        use artemis_core::{
-            LocalContext, OrderedMap, RequestData, ResponseHeaderSink, SchemaBuilder,
-        };
-        use artemis_parser as ast;
-
         let schema = SchemaBuilder::new()
             .add_sdl("type Query { ok: Boolean }")
             .build()
@@ -1508,7 +1131,6 @@ mod join_all_tests {
             .expect("valid representation")
         };
 
-        // 1. Happy path + per-item error mapping through `resolve_entities_sync`.
         let data = RequestData::new();
         let ectx = EntityContext {
             type_name: "Item",
@@ -1533,7 +1155,6 @@ mod join_all_tests {
         assert_eq!(batch[2].as_ref().unwrap().value, Value::Int(30));
         assert_eq!(calls.load(Ordering::SeqCst), 3);
 
-        // 2. `resolve_entities` fallback path matches `resolve_entities_sync`.
         let mut cx = Context::from_waker(Waker::noop());
         let Poll::Ready(Ok(fallback_batch)) = resolver
             .resolve_entities(ectx, vec![make_rep(4), make_rep(-2)])
@@ -1545,130 +1166,6 @@ mod join_all_tests {
         assert_eq!(fallback_batch.len(), 2);
         assert_eq!(fallback_batch[0].as_ref().unwrap().value, Value::Int(40));
         assert_eq!(fallback_batch[1].as_ref().unwrap_err().message, "bad id");
-    }
-
-    /// Large batches (`> 16`) use `FuturesUnordered` so staggered out-of-order
-    /// completions stay O(N) in poll count while preserving exact output order.
-    #[test]
-    fn join_all_large_batch_preserves_order_polls_linearly_and_traps_repoll() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("rt");
-        rt.block_on(async {
-            const N: usize = 24;
-            let policy = ErrorPolicy::default();
-            let poll_count = Arc::new(AtomicUsize::new(0));
-            let mut senders = Vec::with_capacity(N);
-            let mut slots: Vec<Slot<BoxFuture<'static, Result<ResolvedValue, Error>>>> =
-                Vec::with_capacity(N);
-
-            for i in 0..N {
-                if i == 5 {
-                    slots.push(Slot::Ready(Err(FieldError::new("pre-ready err"))));
-                    senders.push(None);
-                    continue;
-                }
-                let (tx, rx) = tokio::sync::oneshot::channel::<i64>();
-                senders.push(Some(tx));
-                let polls = Arc::clone(&poll_count);
-                let fut: BoxFuture<'static, Result<ResolvedValue, Error>> = Box::pin(async move {
-                    let mut rx = rx;
-                    let v = std::future::poll_fn(|cx| {
-                        polls.fetch_add(1, Ordering::SeqCst);
-                        Pin::new(&mut rx).poll(cx)
-                    })
-                    .await
-                    .expect("sender");
-                    Ok(ResolvedValue::new(Value::Int(v)))
-                });
-                slots.push(Slot::Pending(Box::pin(fut)));
-            }
-
-            let mut join = JoinAll::new(slots, &policy);
-            // Spawn a driver that resolves items in reverse order, yielding
-            // between each send to create worst-case staggered wakeups.
-            let feeder = tokio::spawn(async move {
-                for (i, tx) in senders.into_iter().enumerate().rev() {
-                    if let Some(tx) = tx {
-                        let _ = tx.send(i64::try_from(i).expect("idx fits i64"));
-                        tokio::task::yield_now().await;
-                    }
-                }
-            });
-
-            let items = (&mut join).await.expect("batch ok");
-            feeder.await.expect("feeder ok");
-            assert_eq!(join.phase(), JoinPhase::Completed);
-            assert_eq!(items.len(), N);
-            for (i, item) in items.iter().enumerate() {
-                if i == 5 {
-                    assert_eq!(item.as_ref().unwrap_err().message, "pre-ready err");
-                } else {
-                    assert_eq!(
-                        item.as_ref().unwrap().value,
-                        Value::Int(i64::try_from(i).expect("idx fits i64"))
-                    );
-                }
-            }
-            // O(N) polls (at most 2 polls per pending future: initial Pending + Ready),
-            // far below O(N^2) = ~276 polls.
-            assert!(
-                poll_count.load(Ordering::SeqCst) <= 2 * N,
-                "expected O(N) polls, got {}",
-                poll_count.load(Ordering::SeqCst)
-            );
-
-            let mut cx = Context::from_waker(Waker::noop());
-            let repoll = catch_unwind(AssertUnwindSafe(|| Pin::new(&mut join).poll(&mut cx)));
-            let payload = repoll.expect_err("re-poll after completion must panic");
-            assert!(panic_message(payload.as_ref()).contains("JoinAll polled after completion"));
-        });
-    }
-
-    /// Caught panic in a large batch (`> 16`) must drop sibling futures and
-    /// already-resolved values immediately during unwind and trap re-poll.
-    #[test]
-    fn join_all_large_batch_caught_panic_drops_siblings_and_ready_values() {
-        const N: usize = 20;
-        let sibling_dropped = Arc::new(AtomicBool::new(false));
-        let ready_dropped = Arc::new(AtomicBool::new(false));
-        let panicker_polls = Arc::new(AtomicUsize::new(0));
-        let policy = ErrorPolicy::default();
-
-        let tracked = ResolvedValue::new(Value::Typed(Arc::new(TrackedObject {
-            _drop_flag: DropFlag(Arc::clone(&ready_dropped)),
-        })));
-        let mut slots = Vec::with_capacity(N);
-        slots.push(Slot::Ready(Ok(tracked)));
-        slots.push(Slot::Pending(Box::pin(TestChild::Pending {
-            _drop_flag: DropFlag(Arc::clone(&sibling_dropped)),
-        })));
-        slots.push(Slot::Pending(Box::pin(TestChild::Panic(Arc::clone(
-            &panicker_polls,
-        )))));
-        for _ in 3..N {
-            slots.push(Slot::Ready(Ok(ResolvedValue::new(Value::Null))));
-        }
-
-        let mut fut = JoinAll::new(slots, &policy);
-        let mut cx = Context::from_waker(Waker::noop());
-
-        let first = catch_unwind(AssertUnwindSafe(|| Pin::new(&mut fut).poll(&mut cx)));
-        assert!(first.is_err(), "expected panic in large JoinAll");
-        assert_eq!(fut.phase(), JoinPhase::Completed);
-        assert!(
-            sibling_dropped.load(Ordering::SeqCst),
-            "sibling future must drop immediately on unwind"
-        );
-        assert!(
-            ready_dropped.load(Ordering::SeqCst),
-            "already-resolved value must drop immediately on unwind"
-        );
-
-        let repoll = catch_unwind(AssertUnwindSafe(|| Pin::new(&mut fut).poll(&mut cx)));
-        let payload = repoll.expect_err("re-poll after panic must trap");
-        assert!(panic_message(payload.as_ref()).contains("JoinAll polled after completion"));
-        assert_eq!(panicker_polls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -1686,9 +1183,7 @@ mod join_all_tests {
             KeyExtraction::Key(ref s) if s == "u-42"
         ));
 
-        // A copy-on-write representation (what `_Any` coercion produces) is
-        // read in place and leaves the other handle untouched.
-        let map: artemis_core::OrderedMap<String, Value> = [
+        let map: OrderedMap<String, Value> = [
             ("__typename".to_owned(), Value::from("User")),
             ("id".to_owned(), Value::from("u-43")),
         ]
@@ -1736,8 +1231,6 @@ mod parsed_batch_tests {
         batch
     }
 
-    /// Assert that valid slots hold `expected(i)` and the others their own
-    /// parse error.
     fn assert_merged(
         pattern: &[bool],
         slots: &[Option<FieldError>],
@@ -1763,8 +1256,6 @@ mod parsed_batch_tests {
         }
     }
 
-    /// Every valid/invalid sequence up to length 4, against every resolver
-    /// outcome: each slot keeps its own result whatever the order.
     #[test]
     fn every_parse_sequence_keeps_slots_aligned() {
         for len in 0..=4usize {

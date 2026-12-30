@@ -31,9 +31,11 @@ use crate::server::{
     AlignedInstStripe, BuiltSchema, INST_STRIPES, Server, ServerInner, StripedInstrumentations,
 };
 
+use super::registrations::{install_field_resolver, install_subscribe_resolver};
 use super::{
-    DocumentCacheSetting, FastHashSet, FederationMode, Make, SchemaInput, ServerBuilder,
-    SubscribeResolverMake, Target, TransformedInput,
+    DocumentCacheSetting, EntityMake, FastHashSet, FederationMode, InstallScalar,
+    InstallTypeResolver, Make, MultiEntityRegistration, PersistedConfig, SchemaInput,
+    ServerBuilder, SubscribeResolverMake, TransformedInput,
 };
 
 impl ServerBuilder {
@@ -48,7 +50,7 @@ impl ServerBuilder {
         let has_schema_wirers = !self.schema_wirers.is_empty();
 
         // 3. Verify static registrations.
-        let (masks, mappers) = self.verify_registrations(
+        let verified = self.verify_registrations(
             &index,
             stage,
             transformed.as_ref(),
@@ -65,7 +67,7 @@ impl ServerBuilder {
         let shared = Arc::new(Shared::new(
             std::mem::take(&mut self.app),
             ErrorPolicy::new(
-                mappers,
+                verified.mappers,
                 self.expose_internal,
                 self.internal_hook.take(),
                 self.fallback_error_mapper.take(),
@@ -74,19 +76,18 @@ impl ServerBuilder {
             std::mem::take(&mut self.loaders),
             loader_observer,
         ));
-        let registry = self.build_resolver_registry(
-            &index,
+        let registry = build_resolver_registry(
             &shared,
-            masks.fields,
-            masks.subscribe_resolvers,
-            masks.type_resolvers,
-            masks.keep_default_type_resolver,
+            verified.fields,
+            verified.subscribe_resolvers,
+            verified.type_resolvers,
+            verified.default_type_resolver,
         );
 
         // Release `SchemaIndex` before Step 4 allocates the executable `Schema`,
         // keeping startup peak live heap lower. Only retain declared directive
         // names when directive wirings actually need to check against them.
-        let declared_directives: Vec<String> = if self.directives.is_empty() {
+        let declared_directives: Vec<String> = if verified.directives.is_empty() {
             Vec::new()
         } else {
             index.directive_definitions().map(str::to_owned).collect()
@@ -99,10 +100,10 @@ impl ServerBuilder {
                 docs,
                 transformed,
                 registry,
-                keep_scalars: masks.scalars,
-                keep_entities: masks.entities,
-                keep_multi_entities: masks.multi_entities,
-                keep_default_entity: masks.keep_default_entity,
+                scalars: verified.scalars,
+                entities: verified.entities,
+                multi_entities: verified.multi_entities,
+                default_entity: verified.default_entity,
                 defer_entity_install: has_schema_wirers,
             },
             &shared,
@@ -113,7 +114,7 @@ impl ServerBuilder {
         //     runs once the merged, validated `Schema` is built, before
         //     missing-registration requirements are finalized and before
         //     directive wirings wrap field resolvers. Zero cost when unused.
-        let wired_coverage = if let Some(static_wiring) = masks.static_wiring
+        let wired_coverage = if let Some(static_wiring) = verified.static_wiring
             && let Some(built_schema) = built.as_mut()
         {
             Some(super::wire::apply_schema_wirers(
@@ -135,7 +136,7 @@ impl ServerBuilder {
         //     and the build already fails with the schema's own errors.
         if let Some(built) = &built {
             super::verify::report_held(
-                masks.held,
+                verified.held,
                 &self.requirements,
                 built.schema(),
                 built.federation_metadata(),
@@ -150,7 +151,7 @@ impl ServerBuilder {
         self.wire_directives(
             stage,
             &mut built,
-            masks.wirings,
+            verified.directives,
             &declared_directives,
             federated,
             &mut diags,
@@ -280,122 +281,6 @@ impl ServerBuilder {
         (stage, Vec::new(), SchemaIndex::default(), None, diags)
     }
 
-    fn build_resolver_registry(
-        &mut self,
-        index: &SchemaIndex,
-        shared: &Arc<Shared>,
-        keep_fields: Vec<bool>,
-        keep_subscribe_resolvers: Vec<bool>,
-        keep_type_resolvers: Vec<bool>,
-        keep_default_type_resolver: bool,
-    ) -> ResolverRegistry {
-        let mut registry = ResolverRegistry::new();
-        for (reg, kept) in std::mem::take(&mut self.fields)
-            .into_iter()
-            .zip(keep_fields)
-        {
-            if !kept {
-                continue;
-            }
-            let type_name = match reg.target {
-                Target::Type(t) => t,
-                Target::Root(op) => index
-                    .root(op)
-                    .expect("a kept registration's root type exists")
-                    .to_owned(),
-            };
-            match reg.make {
-                Make::Field(make) => {
-                    registry.register_resolver_impl(type_name, reg.field, make(shared));
-                }
-                Make::FieldReady(r) => {
-                    registry.register_resolver_impl(type_name, reg.field, r);
-                }
-                Make::ListStream(make) => {
-                    registry.register_list_stream_impl(type_name, reg.field, make(shared));
-                }
-                Make::ListStreamReady(r) => {
-                    registry.register_list_stream_impl(type_name, reg.field, r);
-                }
-            }
-        }
-        for (reg, kept) in std::mem::take(&mut self.subscribe_resolvers)
-            .into_iter()
-            .zip(keep_subscribe_resolvers)
-        {
-            if !kept {
-                continue;
-            }
-            let type_name = match reg.target {
-                Target::Type(t) => t,
-                Target::Root(op) => index
-                    .root(op)
-                    .expect("a kept registration's root type exists")
-                    .to_owned(),
-            };
-            let resolver = match reg.make {
-                SubscribeResolverMake::Factory(make) => make(shared),
-                SubscribeResolverMake::Ready(r) => r,
-            };
-            registry.register_subscription_impl(type_name, reg.field, resolver);
-        }
-        for ((_, install), kept) in std::mem::take(&mut self.type_resolvers)
-            .into_iter()
-            .zip(keep_type_resolvers)
-        {
-            if kept {
-                install(&mut registry);
-            }
-        }
-        if keep_default_type_resolver
-            && let Some(install) = std::mem::take(&mut self.default_type_resolvers)
-                .into_iter()
-                .next()
-        {
-            install(&mut registry);
-        }
-        registry
-    }
-
-    fn build_entity_registry(
-        &mut self,
-        shared: &Arc<Shared>,
-        keep_entities: Vec<bool>,
-        keep_multi_entities: Vec<Vec<bool>>,
-        keep_default_entity: bool,
-    ) -> EntityResolverRegistry {
-        let mut entity_registry = EntityResolverRegistry::new();
-        for (reg, kept) in std::mem::take(&mut self.entities)
-            .into_iter()
-            .zip(keep_entities)
-        {
-            if kept {
-                entity_registry.register_impl(reg.type_name, reg.make.make(shared));
-            }
-        }
-        for (group, group_keep) in std::mem::take(&mut self.multi_entities)
-            .into_iter()
-            .zip(keep_multi_entities)
-        {
-            if group_keep.iter().any(|&k| k) {
-                let resolver = group.make.make(shared);
-                for (type_name, kept) in group.type_names.into_iter().zip(group_keep) {
-                    if kept {
-                        entity_registry.register_impl(type_name, Arc::clone(&resolver));
-                    }
-                }
-            }
-        }
-        if keep_default_entity
-            && let Some(default_make) = std::mem::take(&mut self.default_entities)
-                .into_iter()
-                .next()
-        {
-            entity_registry.set_default(default_make.make(shared));
-        }
-        entity_registry
-    }
-
     fn build_executable_schema(
         &mut self,
         mut stage: Stage,
@@ -410,10 +295,10 @@ impl ServerBuilder {
             docs,
             transformed,
             registry,
-            keep_scalars,
-            keep_entities,
-            keep_multi_entities,
-            keep_default_entity,
+            scalars,
+            entities,
+            multi_entities,
+            default_entity,
             defer_entity_install,
         } = inputs;
         let mut built: Option<BuiltSchema> = None;
@@ -423,26 +308,19 @@ impl ServerBuilder {
                 .add_transformed(transformed.expect("a linked subgraph has its transform"));
             let scalar_shared = Arc::clone(shared);
             let incremental = self.incremental_delivery;
-            let scalars = std::mem::take(&mut self.scalars);
             sb = sb
                 .resolvers(registry)
                 .validation_options(self.schema_validation_options)
                 .federation_validation_options(self.federation_validation_options)
                 .map_schema_builder(move |mut b| {
                     b = b.incremental_delivery(incremental);
-                    for (reg, kept) in scalars.into_iter().zip(keep_scalars) {
-                        if kept {
-                            b = (reg.install)(&scalar_shared, b);
-                        }
+                    for install in scalars {
+                        b = install(&scalar_shared, b);
                     }
                     b
                 });
-            let entity_registry = self.build_entity_registry(
-                shared,
-                keep_entities,
-                keep_multi_entities,
-                keep_default_entity,
-            );
+            let entity_registry =
+                build_entity_registry(shared, entities, multi_entities, default_entity);
             if defer_entity_install {
                 deferred_entities = entity_registry;
             } else {
@@ -459,13 +337,8 @@ impl ServerBuilder {
             for doc in docs {
                 sb = sb.add_ast(doc);
             }
-            for (reg, kept) in std::mem::take(&mut self.scalars)
-                .into_iter()
-                .zip(keep_scalars)
-            {
-                if kept {
-                    sb = (reg.install)(shared, sb);
-                }
+            for install in scalars {
+                sb = install(shared, sb);
             }
             match sb
                 .resolvers(registry)
@@ -491,15 +364,15 @@ impl ServerBuilder {
     }
 
     fn wire_directives(
-        &mut self,
+        &self,
         stage: Stage,
         built: &mut Option<BuiltSchema>,
-        keep_wirings: Vec<bool>,
+        directives: Vec<(String, Arc<dyn DirectiveWiring>)>,
         declared_directives: &[String],
         federated: bool,
         diags: &mut Vec<Diagnostic>,
     ) {
-        if self.directives.is_empty() {
+        if directives.is_empty() {
             return;
         }
         let knowledge = stage.directives();
@@ -525,13 +398,7 @@ impl ServerBuilder {
             }
         }
         let mut valid_wirings = Vec::new();
-        for ((name, wiring), kept) in std::mem::take(&mut self.directives)
-            .into_iter()
-            .zip(keep_wirings)
-        {
-            if !kept {
-                continue;
-            }
+        for (name, wiring) in directives {
             if knowledge != DirectiveKnowledge::Unknown && !known_directives.contains(name.as_str())
             {
                 diags.push(
@@ -555,57 +422,79 @@ impl ServerBuilder {
         }
     }
 
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn resolve_persisted_operations(
         &mut self,
         diags: &mut Vec<Diagnostic>,
     ) -> Option<Arc<PersistedOperations>> {
-        let persisted_operations = self.persisted_operations.take();
-        let trusted_operations = self.trusted_operations.take();
-        let apq = self.apq.take();
-        let trusted_setting = match &trusted_operations {
-            None => TrustedSetting::None,
-            Some(t) if t.is_allow_list() => TrustedSetting::AllowList,
-            Some(_) => TrustedSetting::Permissive,
+        let trusted_setting = |t: &artemis_core::TrustedOperationsConfig| {
+            if t.is_allow_list() {
+                TrustedSetting::AllowList
+            } else {
+                TrustedSetting::Permissive
+            }
         };
-        let decision = decide_persisted(
-            persisted_operations.is_some(),
-            trusted_setting,
-            apq.is_some(),
-        );
-        match (decision, persisted_operations, trusted_operations, apq) {
-            (PersistedDecision::Explicit, Some(persisted), _, _) => Some(persisted),
-            (PersistedDecision::Trusted, _, Some(trusted), _) => {
+        match std::mem::take(&mut self.persisted_config) {
+            PersistedConfig::None => {
+                debug_assert_eq!(
+                    decide_persisted(false, TrustedSetting::None, false),
+                    PersistedDecision::Off
+                );
+                None
+            }
+            PersistedConfig::Explicit(persisted) => {
+                debug_assert_eq!(
+                    decide_persisted(true, TrustedSetting::None, false),
+                    PersistedDecision::Explicit
+                );
+                Some(persisted)
+            }
+            PersistedConfig::Trusted(trusted) => {
+                debug_assert_eq!(
+                    decide_persisted(false, trusted_setting(&trusted), false),
+                    PersistedDecision::Trusted
+                );
                 Some(Arc::new(PersistedOperations::trusted(trusted)))
             }
-            (PersistedDecision::Apq, _, _, Some(apq)) => {
+            PersistedConfig::Apq(apq) => {
+                debug_assert_eq!(
+                    decide_persisted(false, TrustedSetting::None, true),
+                    PersistedDecision::Apq
+                );
                 Some(Arc::new(PersistedOperations::apq(apq)))
             }
-            (PersistedDecision::TrustedAndApq, _, Some(trusted), Some(apq)) => {
-                let persisted = PersistedOperations::trusted_and_apq(trusted, apq)
-                    .expect("decide_persisted only combines a permissive store with APQ");
-                Some(Arc::new(persisted))
+            PersistedConfig::TrustedAndApq(trusted, apq) => {
+                debug_assert_eq!(
+                    decide_persisted(false, trusted_setting(&trusted), true),
+                    if trusted.is_allow_list() {
+                        PersistedDecision::RejectAllowListWithApq
+                    } else {
+                        PersistedDecision::TrustedAndApq
+                    }
+                );
+                match PersistedOperations::trusted_and_apq(trusted, apq) {
+                    Ok(persisted) => Some(Arc::new(persisted)),
+                    Err(message) => {
+                        diags.push(Diagnostic::new(
+                            DiagnosticCode::InvalidPersistedOperations,
+                            message,
+                        ));
+                        None
+                    }
+                }
             }
-            (PersistedDecision::RejectExplicitCombined, ..) => {
+            PersistedConfig::ConflictExplicitCombined => {
+                debug_assert_eq!(
+                    decide_persisted(true, TrustedSetting::None, true),
+                    PersistedDecision::RejectExplicitCombined
+                );
                 diags.push(Diagnostic::new(
                     DiagnosticCode::InvalidPersistedOperations,
                     "ServerBuilder::persisted_operations cannot be combined with \
-                         apq or trusted_operations",
+                     apq or trusted_operations",
                 ));
                 None
             }
-            (PersistedDecision::RejectAllowListWithApq, _, Some(trusted), Some(apq)) => {
-                // `artemis-core` words the conflict.
-                let message = PersistedOperations::trusted_and_apq(trusted, apq)
-                    .err()
-                    .unwrap_or("cannot combine allow-list mode with APQ");
-                diags.push(Diagnostic::new(
-                    DiagnosticCode::InvalidPersistedOperations,
-                    message,
-                ));
-                None
-            }
-            (PersistedDecision::Off, ..) => None,
-            (decision, ..) => unreachable!("{decision:?} without its setting"),
         }
     }
 
@@ -677,11 +566,56 @@ struct SchemaBuildInputs {
     docs: Vec<ast::Document>,
     transformed: Option<TransformedSubgraph>,
     registry: ResolverRegistry,
-    keep_scalars: Vec<bool>,
-    keep_entities: Vec<bool>,
-    keep_multi_entities: Vec<Vec<bool>>,
-    keep_default_entity: bool,
+    scalars: Vec<InstallScalar>,
+    entities: Vec<(String, EntityMake)>,
+    multi_entities: Vec<MultiEntityRegistration>,
+    default_entity: Option<EntityMake>,
     defer_entity_install: bool,
+}
+
+fn build_resolver_registry(
+    shared: &Arc<Shared>,
+    fields: Vec<(String, String, Make)>,
+    subscribe_resolvers: Vec<(String, String, SubscribeResolverMake)>,
+    type_resolvers: Vec<InstallTypeResolver>,
+    default_type_resolver: Option<InstallTypeResolver>,
+) -> ResolverRegistry {
+    let mut registry = ResolverRegistry::new();
+    for (type_name, field, make) in fields {
+        install_field_resolver(&mut registry, shared, type_name, field, make);
+    }
+    for (type_name, field, make) in subscribe_resolvers {
+        install_subscribe_resolver(&mut registry, shared, type_name, field, make);
+    }
+    for install in type_resolvers {
+        install(&mut registry);
+    }
+    if let Some(install) = default_type_resolver {
+        install(&mut registry);
+    }
+    registry
+}
+
+fn build_entity_registry(
+    shared: &Arc<Shared>,
+    entities: Vec<(String, EntityMake)>,
+    multi_entities: Vec<MultiEntityRegistration>,
+    default_entity: Option<EntityMake>,
+) -> EntityResolverRegistry {
+    let mut entity_registry = EntityResolverRegistry::new();
+    for (type_name, make) in entities {
+        entity_registry.register_impl(type_name, make.make(shared));
+    }
+    for group in multi_entities {
+        let resolver = group.make.make(shared);
+        for type_name in group.type_names {
+            entity_registry.register_impl(type_name, Arc::clone(&resolver));
+        }
+    }
+    if let Some(default_make) = default_entity {
+        entity_registry.set_default(default_make.make(shared));
+    }
+    entity_registry
 }
 
 /// Stage 1: parse every user and default SDL source (AST sources pass through

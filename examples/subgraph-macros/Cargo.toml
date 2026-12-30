@@ -25,11 +25,4 @@ axum = { workspace = true, features = ["http1", "tokio"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
 
 [dev-dependencies]
-artemis-test = { workspace = true, features = ["ws"] }
-bytes = { workspace = true }
-http-body-util = { workspace = true }
-hyper = { workspace = true, features = ["client", "http1"] }
-hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
-futures-util = { workspace = true, features = ["sink"] }
-http = { workspace = true }
-tokio-tungstenite = { workspace = true }
+artemis-test = { workspace = true, features = ["http"] }

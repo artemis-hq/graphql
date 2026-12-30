@@ -525,20 +525,10 @@ mod operations {
         conn.expect(r#"{"id":"3","type":"error","payload":[{"message":"Too many operations on this connection (the limit is 2)"}]}"#)
             .await;
         conn.complete("1");
-        settle_to(&probe, 1).await;
+        crate::settle_to(&probe, 1).await;
         conn.subscribe("3", "{ hello }");
         conn.expect(&next("3", r#"{"data":{"hello":"world"}}"#))
             .await;
-    }
-
-    async fn settle_to(probe: &Probe, live: usize) {
-        for _ in 0..1000 {
-            if probe.live() == live {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
-        panic!("{} sources alive, expected {live}", probe.live());
     }
 
     #[tokio::test(start_paused = true)]

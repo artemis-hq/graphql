@@ -19,6 +19,13 @@
 //! - teardown (`FrameBuf::release`) immediately drops the backing slab and
 //!   resets metadata.
 
+use std::panic::AssertUnwindSafe;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use artemis_core::GraphQLError;
+use artemis_server::stream::Stream;
+use artemis_server::{Response as GraphQLResponseBody, ResponseStream};
 use bytes::{Bytes, BytesMut};
 
 /// Maximum framing slab capacity and frame size hint retained on a connection
@@ -67,7 +74,7 @@ pub(crate) enum Event {
     /// bytes and drops any oversized slab (`retained == false`).
     Abort { retained: bool },
     /// Batch-level rewind attempt before writing frames.
-    #[cfg_attr(not(feature = "ws"), allow(dead_code))]
+    #[cfg(feature = "ws")]
     Rewind,
     /// Connection or body teardown: drop the buffer and reset metadata.
     Release,
@@ -83,6 +90,7 @@ pub(crate) enum Action {
     /// Drop any oversized slab (`*buf = BytesMut::new()`, `slab_cap = 0`).
     DropSlab,
     /// Attempt to rewind the bounded slab to offset 0 via `try_reclaim`.
+    #[cfg(feature = "ws")]
     Reclaim,
     /// Drop buffer and reset metadata on teardown.
     Release,
@@ -101,12 +109,14 @@ pub(crate) const fn transition(stage: Stage, event: Event) -> Option<(Stage, Act
     Some(match stage {
         S::Empty => match event {
             E::BeginWrite => (S::Writing, A::Reserve),
+            #[cfg(feature = "ws")]
             E::Rewind => (S::Empty, A::Noop),
             E::Release => (S::Released, A::Release),
             E::Commit { .. } | E::Abort { .. } => return None,
         },
         S::Ready => match event {
             E::BeginWrite => (S::Writing, A::Reserve),
+            #[cfg(feature = "ws")]
             E::Rewind => (S::Ready, A::Reclaim),
             E::Release => (S::Released, A::Release),
             E::Commit { .. } | E::Abort { .. } => return None,
@@ -116,9 +126,12 @@ pub(crate) const fn transition(stage: Stage, event: Event) -> Option<(Stage, Act
             E::Commit { retained: false } => (S::Empty, A::DropSlab),
             E::Abort { retained: true } => (S::Ready, A::KeepSlab),
             E::Abort { retained: false } => (S::Empty, A::DropSlab),
-            E::BeginWrite | E::Rewind | E::Release => return None,
+            #[cfg(feature = "ws")]
+            E::Rewind => return None,
+            E::BeginWrite | E::Release => return None,
         },
         S::Released => match event {
+            #[cfg(feature = "ws")]
             E::Rewind => (S::Released, A::Noop),
             E::Release => (S::Released, A::Noop),
             E::BeginWrite | E::Commit { .. } | E::Abort { .. } => return None,
@@ -232,6 +245,14 @@ impl FrameBuf {
         }
     }
 
+    /// Whether the underlying slab or tracked slab capacity exceeds
+    /// [`FRAME_SLAB_MAX_RETAIN`].
+    #[inline]
+    fn is_oversized(&self) -> bool {
+        self.buf.capacity() > FRAME_SLAB_MAX_RETAIN
+            || (self.slab_cap as usize) > FRAME_SLAB_MAX_RETAIN
+    }
+
     /// Encode one frame into this buffer under an RAII [`FrameWriteGuard`].
     ///
     /// - `estimate` computes the needed byte count given the current `hint`
@@ -280,8 +301,7 @@ impl FrameBuf {
         // Check capacity BEFORE `split()`, because `split()` reduces the
         // remaining capacity view even when the underlying `Shared` allocation
         // grew past `FRAME_SLAB_MAX_RETAIN`.
-        let grew_oversized = guard.frame_buf.buf.capacity() > FRAME_SLAB_MAX_RETAIN
-            || (guard.frame_buf.slab_cap as usize) > FRAME_SLAB_MAX_RETAIN;
+        let grew_oversized = guard.frame_buf.is_oversized();
         let frame = guard.frame_buf.buf.split().freeze();
         if record_hint {
             guard.frame_buf.record_hint(frame.len());
@@ -334,9 +354,7 @@ impl FrameBuf {
                 vec.extend_from_slice(suffix);
                 let frame = Bytes::from(vec);
                 guard.frame_buf.record_hint(frame.len());
-                let oversized = guard.frame_buf.buf.capacity() > FRAME_SLAB_MAX_RETAIN
-                    || (guard.frame_buf.slab_cap as usize) > FRAME_SLAB_MAX_RETAIN;
-                let retained = !oversized
+                let retained = !guard.frame_buf.is_oversized()
                     && (prev_stage == Stage::Ready || guard.frame_buf.buf.capacity() > 0);
                 guard.commit(retained);
                 frame
@@ -355,8 +373,7 @@ impl FrameBuf {
                 guard.frame_buf.reserve_for(exact, policy);
                 guard.frame_buf.buf.extend_from_slice(prefix);
                 guard.frame_buf.buf.extend_from_slice(suffix);
-                let grew_oversized = guard.frame_buf.buf.capacity() > FRAME_SLAB_MAX_RETAIN
-                    || (guard.frame_buf.slab_cap as usize) > FRAME_SLAB_MAX_RETAIN;
+                let grew_oversized = guard.frame_buf.is_oversized();
                 let frame = guard.frame_buf.buf.split().freeze();
                 guard.frame_buf.record_hint(frame.len());
                 guard.commit(!grew_oversized);
@@ -367,8 +384,7 @@ impl FrameBuf {
                 // Check capacity BEFORE `split()`, because `split()` reduces the
                 // remaining capacity view even when the underlying `Shared`
                 // allocation grew past `FRAME_SLAB_MAX_RETAIN`.
-                let grew_oversized = guard.frame_buf.buf.capacity() > FRAME_SLAB_MAX_RETAIN
-                    || (guard.frame_buf.slab_cap as usize) > FRAME_SLAB_MAX_RETAIN;
+                let grew_oversized = guard.frame_buf.is_oversized();
                 let frame = guard.frame_buf.buf.split().freeze();
                 guard.frame_buf.record_hint(frame.len());
                 guard.commit(!grew_oversized);
@@ -389,19 +405,19 @@ impl FrameBuf {
     /// Ensure `self.buf` has at least `needed` bytes of *spare* capacity
     /// (`capacity() - len()`), reclaiming the current slab when unique.
     fn reserve_for(&mut self, needed: usize, policy: ReservePolicy) {
-        debug_assert!(self.buf.is_empty());
         let spare = self.buf.capacity().saturating_sub(self.buf.len());
         if spare >= needed {
             return;
         }
+        let empty = self.buf.is_empty();
         match policy {
             #[cfg(feature = "ws")]
             ReservePolicy::WsAmortized => {
                 let current_slab = self.slab_cap as usize;
-                if current_slab >= needed && self.buf.try_reclaim(current_slab) {
+                if empty && current_slab >= needed && self.buf.try_reclaim(current_slab) {
                     return;
                 }
-                if self.buf.try_reclaim(needed) {
+                if empty && self.buf.try_reclaim(needed) {
                     return;
                 }
                 let target = if current_slab > 0 {
@@ -425,7 +441,7 @@ impl FrameBuf {
                 }
             }
             ReservePolicy::StreamAmortized { frames_emitted } => {
-                if !self.buf.try_reclaim(needed) {
+                if !(empty && self.buf.try_reclaim(needed)) {
                     let reserve = if frames_emitted >= 2 {
                         needed.max(STREAM_SLAB_MIN)
                     } else {
@@ -576,7 +592,9 @@ impl FrameWriteGuard<'_> {
                 self.frame_buf.buf = BytesMut::new();
                 self.frame_buf.slab_cap = 0;
             }
-            Action::Reserve | Action::Reclaim | Action::Release | Action::Noop => {
+            #[cfg(feature = "ws")]
+            Action::Reclaim => unreachable!("unexpected action {action:?} on Commit"),
+            Action::Reserve | Action::Release | Action::Noop => {
                 unreachable!("unexpected action {action:?} on Commit")
             }
         }
@@ -588,8 +606,7 @@ impl Drop for FrameWriteGuard<'_> {
     #[cold]
     #[deny(clippy::wildcard_enum_match_arm)]
     fn drop(&mut self) {
-        let oversized = self.frame_buf.buf.capacity() > FRAME_SLAB_MAX_RETAIN
-            || (self.frame_buf.slab_cap as usize) > FRAME_SLAB_MAX_RETAIN;
+        let oversized = self.frame_buf.is_oversized();
         self.frame_buf.buf.clear();
         let has_slab = self.prev_stage == Stage::Ready
             || self.frame_buf.buf.capacity() > 0
@@ -605,11 +622,77 @@ impl Drop for FrameWriteGuard<'_> {
                 self.frame_buf.buf = BytesMut::new();
                 self.frame_buf.slab_cap = 0;
             }
-            Action::Reserve | Action::Reclaim | Action::Release | Action::Noop => {
+            #[cfg(feature = "ws")]
+            Action::Reclaim => unreachable!("unexpected action {action:?} on Abort"),
+            Action::Reserve | Action::Release | Action::Noop => {
                 unreachable!("unexpected action {action:?} on Abort")
             }
         }
     }
+}
+
+/// Poll an HTTP streaming transport's [`ResponseStream`], catching any panic
+/// and turning it into a terminal `Internal server error` payload after
+/// dropping the panicked stream in isolation.
+pub(crate) fn poll_response_isolated(
+    stream: &mut ResponseStream,
+    cx: &mut Context<'_>,
+) -> Poll<Option<GraphQLResponseBody>> {
+    if stream.is_finished() {
+        return Poll::Ready(None);
+    }
+    if let Ok(poll) =
+        std::panic::catch_unwind(AssertUnwindSafe(|| Pin::new(&mut *stream).poll_next(cx)))
+    {
+        return poll;
+    }
+    let old = std::mem::replace(stream, ResponseStream::finished());
+    let _ = std::panic::catch_unwind(AssertUnwindSafe(move || drop(old)));
+    Poll::Ready(Some(GraphQLResponseBody::from_errors(vec![
+        GraphQLError::new("Internal server error"),
+    ])))
+}
+
+/// Encode one HTTP streaming frame (`prefix + response JSON + suffix`) into
+/// `frame_buf`, catching any mid-serialization panic (e.g. a user
+/// `TypedObject::to_value_object()`) symmetrically with
+/// [`poll_response_isolated`]: finishes `stream` and emits a clean terminal
+/// `Internal server error` frame into the already-cleaned framing buffer.
+pub(crate) fn encode_frame_isolated(
+    stream: &mut ResponseStream,
+    frame_buf: &mut FrameBuf,
+    emitted: &mut u8,
+    prefix: &[u8],
+    response: &GraphQLResponseBody,
+    suffix: &[u8],
+) -> Bytes {
+    if let Ok(frame) = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        encode_frame(frame_buf, emitted, prefix, response, suffix)
+    })) {
+        return frame;
+    }
+    let old = std::mem::replace(stream, ResponseStream::finished());
+    let _ = std::panic::catch_unwind(AssertUnwindSafe(move || drop(old)));
+    let err = GraphQLResponseBody::from_errors(vec![GraphQLError::new("Internal server error")]);
+    encode_frame(frame_buf, emitted, prefix, &err, suffix)
+}
+
+/// Write one HTTP streaming frame (`prefix + response JSON + suffix`) into
+/// `frame_buf` and count it in `emitted`, which drives the slab reservation.
+/// Consecutive frames share one slab allocation until it is full.
+pub(crate) fn encode_frame(
+    frame_buf: &mut FrameBuf,
+    emitted: &mut u8,
+    prefix: &[u8],
+    response: &GraphQLResponseBody,
+    suffix: &[u8],
+) -> Bytes {
+    let policy = ReservePolicy::StreamAmortized {
+        frames_emitted: *emitted,
+    };
+    let frame = frame_buf.write_json_frame(policy, prefix, response, suffix);
+    *emitted = emitted.saturating_add(1);
+    frame
 }
 
 #[cfg(test)]
@@ -703,20 +786,16 @@ mod tests {
     fn reserve_for_checks_spare_capacity_not_total_capacity() {
         let mut fb = FrameBuf::new();
         fb.buf = BytesMut::with_capacity(64);
-        // Simulate 40 bytes already present: total capacity is 64 (>= 40) but
-        // spare capacity is only 24 (< 40).
+        // 40 bytes already present: total capacity is 64 (>= 40) but spare
+        // capacity is only 24 (< 40). `reserve_for(40, ...)` must still grow
+        // the buffer to provide >= 40 bytes of spare capacity while keeping
+        // the existing bytes intact.
         fb.buf.extend_from_slice(&[b'a'; 40]);
         assert!(fb.buf.capacity() >= 40);
         assert!(fb.buf.capacity() - fb.buf.len() < 40);
-        // Clear first for `reserve_for`'s debug_assert, or verify via spare arithmetic:
-        // Verify that spare capacity check distinguishes total vs spare.
-        let total = fb.buf.capacity();
-        let spare = total.saturating_sub(fb.buf.len());
-        assert_ne!(total, spare);
-        assert!(spare < 40);
-        fb.buf.clear();
-        fb.reserve_for(128, ReservePolicy::StreamAmortized { frames_emitted: 0 });
-        assert!(fb.buf.capacity() - fb.buf.len() >= 128);
+        fb.reserve_for(40, ReservePolicy::StreamAmortized { frames_emitted: 0 });
+        assert!(fb.buf.capacity() - fb.buf.len() >= 40);
+        assert_eq!(&fb.buf[..], &[b'a'; 40]);
     }
 
     #[test]

@@ -17,11 +17,23 @@
 //! are exactly those of `WsConnection.tla` (checked by `WsClient.tla`,
 //! with the control queue and operation frames it abstracts).
 
-use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 
-use artemis_core::json::DEFAULT_MAX_NESTING;
+use artemis_core::json::{TopLevel, parse_object_members};
+use artemis_core::{OrderedMap, Value};
 use axum::extract::ws::Message;
+
+/// How far initialisation got before a message that requires the connection
+/// to close.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExpectingPhase {
+    /// `connection_init` was never read.
+    BeforeInit,
+    /// `connection_init` was read, `connection_ack` not written yet.
+    InitRead,
+    /// `connection_ack` was already written.
+    Acked,
+}
 
 /// The connection, as far as the server's frames are concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,13 +44,9 @@ pub(crate) enum Conn {
     Initialising,
     /// `connection_ack` written.
     Ready,
-    /// A message was read that requires the connection to close with
-    /// `code` (4401, 4409, 4429); `init_read` / `acked` as before it.
-    Expecting {
-        code: u16,
-        init_read: bool,
-        acked: bool,
-    },
+    /// A message was read that requires the connection to close with `code`
+    /// (4401, 4409, 4429).
+    Expecting { code: u16, phase: ExpectingPhase },
     /// The server wrote its close frame.
     Closed,
     /// The server read the client's close frame (the socket answers it).
@@ -48,10 +56,10 @@ pub(crate) enum Conn {
 /// A client message, as the server decodes it (artemis-axum
 /// `ws::message::decode_general`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ClientMsg<'a> {
+pub(crate) enum ClientMsg {
     Init,
-    Subscribe(Cow<'a, str>),
-    Complete(Cow<'a, str>),
+    Subscribe(String),
+    Complete(String),
     CloseFrame,
     /// `ping`, `pong`, a WebSocket ping or pong, or a message the server
     /// closes with 4400.
@@ -60,48 +68,75 @@ pub(crate) enum ClientMsg<'a> {
 
 /// What a client message does to the connection. `streaming`: the
 /// subscribed id has an operation known to be running (it wrote `next`).
-pub(crate) fn conn_read(conn: Conn, msg: &ClientMsg<'_>, streaming: bool) -> Conn {
-    match (conn, msg) {
-        (Conn::Closed, _) => Conn::Closed,
-        (_, ClientMsg::CloseFrame) => Conn::PeerClosed,
-        (Conn::AwaitingInit, ClientMsg::Init) => Conn::Initialising,
-        (Conn::AwaitingInit, ClientMsg::Subscribe(_)) => Conn::Expecting {
-            code: 4401,
-            init_read: false,
-            acked: false,
+#[deny(clippy::wildcard_enum_match_arm)]
+pub(crate) fn conn_read(conn: Conn, msg: &ClientMsg, streaming: bool) -> Conn {
+    match conn {
+        Conn::Closed => match msg {
+            ClientMsg::Init
+            | ClientMsg::Subscribe(_)
+            | ClientMsg::Complete(_)
+            | ClientMsg::CloseFrame
+            | ClientMsg::Other => Conn::Closed,
         },
-        (Conn::Initialising, ClientMsg::Init) => Conn::Expecting {
-            code: 4429,
-            init_read: true,
-            acked: false,
+        Conn::PeerClosed => match msg {
+            ClientMsg::Init
+            | ClientMsg::Subscribe(_)
+            | ClientMsg::Complete(_)
+            | ClientMsg::CloseFrame
+            | ClientMsg::Other => Conn::PeerClosed,
         },
-        (Conn::Ready, ClientMsg::Init) => Conn::Expecting {
-            code: 4429,
-            init_read: true,
-            acked: true,
+        Conn::AwaitingInit => match msg {
+            ClientMsg::CloseFrame => Conn::PeerClosed,
+            ClientMsg::Init => Conn::Initialising,
+            ClientMsg::Subscribe(_) => Conn::Expecting {
+                code: 4401,
+                phase: ExpectingPhase::BeforeInit,
+            },
+            ClientMsg::Complete(_) | ClientMsg::Other => Conn::AwaitingInit,
         },
-        (Conn::Ready, ClientMsg::Subscribe(_)) if streaming => Conn::Expecting {
-            code: 4409,
-            init_read: true,
-            acked: true,
+        Conn::Initialising => match msg {
+            ClientMsg::CloseFrame => Conn::PeerClosed,
+            ClientMsg::Init => Conn::Expecting {
+                code: 4429,
+                phase: ExpectingPhase::InitRead,
+            },
+            // A subscribe while the hook runs is 4401 or, when the hook has
+            // just accepted (the ack queued, not written), registered: either.
+            ClientMsg::Subscribe(_) | ClientMsg::Complete(_) | ClientMsg::Other => {
+                Conn::Initialising
+            }
         },
-        // A subscribe while the hook runs is 4401 or, when the hook has
-        // just accepted (the ack queued, not written), registered: either.
-        (Conn::Initialising | Conn::Ready, ClientMsg::Subscribe(_))
-        | (_, ClientMsg::Complete(_) | ClientMsg::Other)
-        | (Conn::Expecting { .. } | Conn::PeerClosed, _) => conn,
+        Conn::Ready => match msg {
+            ClientMsg::CloseFrame => Conn::PeerClosed,
+            ClientMsg::Init => Conn::Expecting {
+                code: 4429,
+                phase: ExpectingPhase::Acked,
+            },
+            ClientMsg::Subscribe(_) if streaming => Conn::Expecting {
+                code: 4409,
+                phase: ExpectingPhase::Acked,
+            },
+            ClientMsg::Subscribe(_) | ClientMsg::Complete(_) | ClientMsg::Other => Conn::Ready,
+        },
+        Conn::Expecting { code, phase } => match msg {
+            ClientMsg::CloseFrame => Conn::PeerClosed,
+            ClientMsg::Init
+            | ClientMsg::Subscribe(_)
+            | ClientMsg::Complete(_)
+            | ClientMsg::Other => Conn::Expecting { code, phase },
+        },
     }
 }
 
 /// A frame the server wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ServerFrame<'a> {
+pub(crate) enum ServerFrame {
     Ack,
     /// `ping` / `pong`, or a WebSocket ping or pong.
     Control,
-    Next(Cow<'a, str>),
-    Complete(Cow<'a, str>),
-    Error(Cow<'a, str>),
+    Next(String),
+    Complete(String),
+    Error(String),
     Close(u16),
     /// Not a `graphql-transport-ws` server message.
     Unknown,
@@ -120,55 +155,86 @@ pub(crate) enum Write {
 }
 
 /// What a frame does to the connection, or why the server may not write it.
+#[deny(clippy::wildcard_enum_match_arm)]
 #[allow(clippy::match_same_arms)] // one row per protocol rule
 pub(crate) fn conn_write(conn: Conn, write: Write) -> Result<Conn, String> {
-    match (conn, write) {
-        (Conn::Closed, _) => Err("a frame after the server's close frame".to_owned()),
-        (Conn::PeerClosed, _) => {
-            Err("a frame after the server read the client's close frame".to_owned())
-        }
-        (_, Write::Unknown) => Err("not a graphql-transport-ws server message".to_owned()),
-        (_, Write::Control) => Ok(conn),
-        (Conn::AwaitingInit, Write::Ack) => {
-            Err("connection_ack before connection_init was read".to_owned())
-        }
-        (Conn::Initialising, Write::Ack) => Ok(Conn::Ready),
-        (Conn::Ready, Write::Ack) => Err("a second connection_ack".to_owned()),
-        (
-            Conn::Expecting {
-                code,
-                init_read,
-                acked,
-            },
-            Write::Ack,
-        ) => {
-            if init_read && !acked {
-                Ok(Conn::Expecting {
-                    code,
-                    init_read,
-                    acked: true,
-                })
-            } else if acked {
-                Err("a second connection_ack".to_owned())
-            } else {
-                Err("connection_ack before connection_init was read".to_owned())
+    match conn {
+        Conn::Closed => match write {
+            Write::Ack
+            | Write::Control
+            | Write::OpFrame
+            | Write::Error
+            | Write::Close(_)
+            | Write::Unknown => Err("a frame after the server's close frame".to_owned()),
+        },
+        Conn::PeerClosed => match write {
+            Write::Ack
+            | Write::Control
+            | Write::OpFrame
+            | Write::Error
+            | Write::Close(_)
+            | Write::Unknown => {
+                Err("a frame after the server read the client's close frame".to_owned())
             }
-        }
-        (Conn::Ready, Write::OpFrame | Write::Error) => Ok(conn),
-        (Conn::AwaitingInit | Conn::Initialising, Write::OpFrame | Write::Error)
-        | (Conn::Expecting { acked: false, .. }, Write::Error) => {
-            Err("an operation frame before connection_ack".to_owned())
-        }
-        (Conn::Expecting { code, .. }, Write::OpFrame) => Err(format!(
-            "an operation frame after a message that closes the connection with {code}"
-        )),
-        // Only refusals (control replies) may still go out; `op_event`
-        // checks it is one.
-        (Conn::Expecting { acked: true, .. }, Write::Error) => Ok(conn),
-        (Conn::Expecting { code, .. }, Write::Close(c)) if c != code && c != 1009 => Err(format!(
-            "closed with {c}, where the client's message requires {code}"
-        )),
-        (_, Write::Close(_)) => Ok(Conn::Closed),
+        },
+        Conn::AwaitingInit => match write {
+            Write::Unknown => Err("not a graphql-transport-ws server message".to_owned()),
+            Write::Control => Ok(Conn::AwaitingInit),
+            Write::Ack => Err("connection_ack before connection_init was read".to_owned()),
+            Write::OpFrame | Write::Error => {
+                Err("an operation frame before connection_ack".to_owned())
+            }
+            Write::Close(_) => Ok(Conn::Closed),
+        },
+        Conn::Initialising => match write {
+            Write::Unknown => Err("not a graphql-transport-ws server message".to_owned()),
+            Write::Control => Ok(Conn::Initialising),
+            Write::Ack => Ok(Conn::Ready),
+            Write::OpFrame | Write::Error => {
+                Err("an operation frame before connection_ack".to_owned())
+            }
+            Write::Close(_) => Ok(Conn::Closed),
+        },
+        Conn::Ready => match write {
+            Write::Unknown => Err("not a graphql-transport-ws server message".to_owned()),
+            Write::Control | Write::OpFrame | Write::Error => Ok(Conn::Ready),
+            Write::Ack => Err("a second connection_ack".to_owned()),
+            Write::Close(_) => Ok(Conn::Closed),
+        },
+        Conn::Expecting { code, phase } => match write {
+            Write::Unknown => Err("not a graphql-transport-ws server message".to_owned()),
+            Write::Control => Ok(Conn::Expecting { code, phase }),
+            Write::Ack => match phase {
+                ExpectingPhase::BeforeInit => {
+                    Err("connection_ack before connection_init was read".to_owned())
+                }
+                ExpectingPhase::InitRead => Ok(Conn::Expecting {
+                    code,
+                    phase: ExpectingPhase::Acked,
+                }),
+                ExpectingPhase::Acked => Err("a second connection_ack".to_owned()),
+            },
+            Write::OpFrame => Err(format!(
+                "an operation frame after a message that closes the connection with {code}"
+            )),
+            Write::Error => match phase {
+                ExpectingPhase::BeforeInit | ExpectingPhase::InitRead => {
+                    Err("an operation frame before connection_ack".to_owned())
+                }
+                // Only refusals (control replies) may still go out; `op_event`
+                // checks it is one.
+                ExpectingPhase::Acked => Ok(Conn::Expecting { code, phase }),
+            },
+            Write::Close(c) => {
+                if c != code && c != 1009 {
+                    Err(format!(
+                        "closed with {c}, where the client's message requires {code}"
+                    ))
+                } else {
+                    Ok(Conn::Closed)
+                }
+            }
+        },
     }
 }
 
@@ -213,34 +279,85 @@ pub(crate) type Owed = u8;
 /// So an owed refusal comes before any `error` for a later `subscribe` of
 /// the same id, and once a `next` or `complete` for the id is written
 /// every owed refusal has been written (or never will be).
+#[deny(clippy::wildcard_enum_match_arm)]
 #[allow(clippy::match_same_arms)] // one row per protocol rule
 pub(crate) fn op_event(op: Op, owed: Owed, event: OpEvent) -> Result<(Op, Owed), &'static str> {
     use Op::{Idle, Requested, Requested2, Streaming, Streaming2};
-    match (op, event) {
-        (Idle, OpEvent::Subscribe) => Ok((Requested, owed)),
-        (Requested | Requested2, OpEvent::Subscribe) => Ok((Requested2, owed)),
-        // A known-running id is a 4409 (`conn_read`), not a subscription.
-        (Streaming | Streaming2, OpEvent::Subscribe) => Ok((op, owed)),
-        (Idle | Streaming | Streaming2, OpEvent::Cancel) => Ok((Idle, owed)),
-        (Requested, OpEvent::Cancel) => Ok((Idle, (owed + 1).min(2))),
-        (Requested2, OpEvent::Cancel) => Ok((Idle, 2)),
-        (Idle, OpEvent::Next) => Err("`next` for an operation that is not running"),
-        (Requested | Streaming, OpEvent::Next) => Ok((Streaming, 0)),
-        (Requested2 | Streaming2, OpEvent::Next) => Ok((Streaming2, 0)),
-        (Idle, OpEvent::Complete) => Err("`complete` for an operation that is not running"),
-        (Requested | Streaming, OpEvent::Complete) => Ok((Idle, 0)),
-        (Requested2, OpEvent::Complete) => Ok((Requested, 0)),
-        (Streaming2, OpEvent::Complete) => Ok((Streaming, 0)),
-        (_, OpEvent::Error { .. }) if owed > 0 => Ok((op, owed - 1)),
-        (Requested, OpEvent::Error { .. }) | (Streaming, OpEvent::Error { closing: false }) => {
-            Ok((Idle, 0))
-        }
-        (Requested2, OpEvent::Error { .. }) => Ok((Requested, 0)),
-        (Streaming2, OpEvent::Error { closing: false }) => Ok((Streaming, 0)),
-        (Idle, OpEvent::Error { .. }) => Err("`error` for an operation that is not running"),
-        (Streaming | Streaming2, OpEvent::Error { closing: true }) => {
-            Err("`error` for a running operation after a message that closes the connection")
-        }
+    match op {
+        Idle => match event {
+            OpEvent::Subscribe => Ok((Requested, owed)),
+            OpEvent::Cancel => Ok((Idle, owed)),
+            OpEvent::Next => Err("`next` for an operation that is not running"),
+            OpEvent::Complete => Err("`complete` for an operation that is not running"),
+            OpEvent::Error { .. } => {
+                if owed > 0 {
+                    Ok((Idle, owed - 1))
+                } else {
+                    Err("`error` for an operation that is not running")
+                }
+            }
+        },
+        Requested => match event {
+            OpEvent::Subscribe => Ok((Requested2, owed)),
+            OpEvent::Cancel => Ok((Idle, (owed + 1).min(2))),
+            OpEvent::Next => Ok((Streaming, 0)),
+            OpEvent::Complete => Ok((Idle, 0)),
+            OpEvent::Error { .. } => {
+                if owed > 0 {
+                    Ok((Requested, owed - 1))
+                } else {
+                    Ok((Idle, 0))
+                }
+            }
+        },
+        Requested2 => match event {
+            OpEvent::Subscribe => Ok((Requested2, owed)),
+            OpEvent::Cancel => Ok((Idle, 2)),
+            OpEvent::Next => Ok((Streaming2, 0)),
+            OpEvent::Complete => Ok((Requested, 0)),
+            OpEvent::Error { .. } => {
+                if owed > 0 {
+                    Ok((Requested2, owed - 1))
+                } else {
+                    Ok((Requested, 0))
+                }
+            }
+        },
+        Streaming => match event {
+            // A known-running id is a 4409 (`conn_read`), not a subscription.
+            OpEvent::Subscribe => Ok((Streaming, owed)),
+            OpEvent::Cancel => Ok((Idle, owed)),
+            OpEvent::Next => Ok((Streaming, 0)),
+            OpEvent::Complete => Ok((Idle, 0)),
+            OpEvent::Error { closing } => {
+                if owed > 0 {
+                    Ok((Streaming, owed - 1))
+                } else if closing {
+                    Err(
+                        "`error` for a running operation after a message that closes the connection",
+                    )
+                } else {
+                    Ok((Idle, 0))
+                }
+            }
+        },
+        Streaming2 => match event {
+            OpEvent::Subscribe => Ok((Streaming2, owed)),
+            OpEvent::Cancel => Ok((Idle, owed)),
+            OpEvent::Next => Ok((Streaming2, 0)),
+            OpEvent::Complete => Ok((Streaming, 0)),
+            OpEvent::Error { closing } => {
+                if owed > 0 {
+                    Ok((Streaming2, owed - 1))
+                } else if closing {
+                    Err(
+                        "`error` for a running operation after a message that closes the connection",
+                    )
+                } else {
+                    Ok((Streaming, 0))
+                }
+            }
+        },
     }
 }
 
@@ -297,10 +414,12 @@ impl Checker {
         self.log(false, message);
         let streaming = match &msg {
             ClientMsg::Subscribe(id) => matches!(
-                self.ops.get(id.as_ref()),
+                self.ops.get(id.as_str()),
                 Some((Op::Streaming | Op::Streaming2, _))
             ),
-            _ => false,
+            ClientMsg::Init | ClientMsg::Complete(_) | ClientMsg::CloseFrame | ClientMsg::Other => {
+                false
+            }
         };
         let before = self.conn;
         self.conn = conn_read(before, &msg, streaming);
@@ -310,7 +429,11 @@ impl Checker {
             ClientMsg::Complete(id) if !matches!(before, Conn::Closed | Conn::PeerClosed) => {
                 self.op(&id, OpEvent::Cancel).ok()
             }
-            _ => None,
+            ClientMsg::Init
+            | ClientMsg::Subscribe(_)
+            | ClientMsg::Complete(_)
+            | ClientMsg::CloseFrame
+            | ClientMsg::Other => None,
         };
     }
 
@@ -342,7 +465,10 @@ impl Checker {
             ServerFrame::Next(id) => self.op(&id, OpEvent::Next),
             ServerFrame::Complete(id) => self.op(&id, OpEvent::Complete),
             ServerFrame::Error(id) => self.op(&id, OpEvent::Error { closing }),
-            _ => Ok(()),
+            ServerFrame::Ack
+            | ServerFrame::Control
+            | ServerFrame::Close(_)
+            | ServerFrame::Unknown => Ok(()),
         }
     }
 
@@ -362,333 +488,6 @@ fn show(message: &Message) -> String {
     }
 }
 
-/// Zero-allocation RFC 8259 JSON validator / top-level field scanner matching
-/// `artemis_core::json::parse` so `classify_client` and `classify_server`
-/// validate every message without allocating a `Value` tree for `payload`.
-struct JsonScanner<'a> {
-    bytes: &'a [u8],
-    src: &'a str,
-    pos: usize,
-    depth_left: usize,
-}
-
-impl<'a> JsonScanner<'a> {
-    const fn new(src: &'a str) -> Self {
-        Self {
-            bytes: src.as_bytes(),
-            src,
-            pos: 0,
-            depth_left: DEFAULT_MAX_NESTING,
-        }
-    }
-
-    #[inline]
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    #[inline]
-    fn skip_ws(&mut self) {
-        while let Some(b) = self.peek() {
-            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn finish(&mut self) -> Result<(), ()> {
-        self.skip_ws();
-        if self.pos == self.bytes.len() {
-            Ok(())
-        } else {
-            Err(())
-        }
-    }
-
-    fn string_cow(&mut self) -> Result<Cow<'a, str>, ()> {
-        if self.peek() != Some(b'"') {
-            return Err(());
-        }
-        self.pos += 1;
-        let start = self.pos;
-        while let Some(&b) = self.bytes.get(self.pos) {
-            if b == b'"' {
-                let s = &self.src[start..self.pos];
-                self.pos += 1;
-                return Ok(Cow::Borrowed(s));
-            }
-            if b == b'\\' {
-                return self.string_escaped(start);
-            }
-            if b < 0x20 {
-                return Err(());
-            }
-            self.pos += 1;
-        }
-        Err(())
-    }
-
-    #[cold]
-    fn string_escaped(&mut self, start: usize) -> Result<Cow<'a, str>, ()> {
-        let mut out = String::from(&self.src[start..self.pos]);
-        while let Some(&b) = self.bytes.get(self.pos) {
-            match b {
-                b'"' => {
-                    self.pos += 1;
-                    return Ok(Cow::Owned(out));
-                }
-                b'\\' => {
-                    self.pos += 1;
-                    let esc = *self.bytes.get(self.pos).ok_or(())?;
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{0008}'),
-                        b'f' => out.push('\u{000C}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let code = self.hex4()?;
-                            if (0xD800..=0xDBFF).contains(&code) {
-                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
-                                    return Err(());
-                                }
-                                self.pos += 2;
-                                let low = self.hex4()?;
-                                if !(0xDC00..=0xDFFF).contains(&low) {
-                                    return Err(());
-                                }
-                                let cp = 0x10000
-                                    + (((u32::from(code) - 0xD800) << 10)
-                                        | (u32::from(low) - 0xDC00));
-                                out.push(char::from_u32(cp).ok_or(())?);
-                            } else if (0xDC00..=0xDFFF).contains(&code) {
-                                return Err(());
-                            } else {
-                                out.push(char::from_u32(u32::from(code)).ok_or(())?);
-                            }
-                        }
-                        _ => return Err(()),
-                    }
-                }
-                0..=0x1F => return Err(()),
-                _ => {
-                    let seg_start = self.pos;
-                    self.pos += 1;
-                    while let Some(&c) = self.bytes.get(self.pos) {
-                        if c == b'"' || c == b'\\' || c < 0x20 {
-                            break;
-                        }
-                        self.pos += 1;
-                    }
-                    out.push_str(&self.src[seg_start..self.pos]);
-                }
-            }
-        }
-        Err(())
-    }
-
-    fn hex4(&mut self) -> Result<u16, ()> {
-        let slice = self.bytes.get(self.pos..self.pos + 4).ok_or(())?;
-        let mut val = 0u16;
-        for &b in slice {
-            let d = match b {
-                b'0'..=b'9' => u16::from(b - b'0'),
-                b'a'..=b'f' => u16::from(b - b'a' + 10),
-                b'A'..=b'F' => u16::from(b - b'A' + 10),
-                _ => return Err(()),
-            };
-            val = (val << 4) | d;
-        }
-        self.pos += 4;
-        Ok(val)
-    }
-
-    fn skip_string(&mut self) -> Result<(), ()> {
-        if self.peek() != Some(b'"') {
-            return Err(());
-        }
-        self.pos += 1;
-        while let Some(&b) = self.bytes.get(self.pos) {
-            if b == b'"' {
-                self.pos += 1;
-                return Ok(());
-            }
-            if b == b'\\' {
-                self.pos += 1;
-                let esc = *self.bytes.get(self.pos).ok_or(())?;
-                self.pos += 1;
-                match esc {
-                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
-                    b'u' => {
-                        let code = self.hex4()?;
-                        if (0xD800..=0xDBFF).contains(&code) {
-                            if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
-                                return Err(());
-                            }
-                            self.pos += 2;
-                            let low = self.hex4()?;
-                            if !(0xDC00..=0xDFFF).contains(&low) {
-                                return Err(());
-                            }
-                        } else if (0xDC00..=0xDFFF).contains(&code) {
-                            return Err(());
-                        }
-                    }
-                    _ => return Err(()),
-                }
-            } else if b < 0x20 {
-                return Err(());
-            } else {
-                self.pos += 1;
-            }
-        }
-        Err(())
-    }
-
-    fn skip_number(&mut self) -> Result<(), ()> {
-        let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        match self.peek() {
-            Some(b'0') => self.pos += 1,
-            Some(b'1'..=b'9') => {
-                self.pos += 1;
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.pos += 1;
-                }
-            }
-            _ => return Err(()),
-        }
-        let mut is_float = false;
-        if self.peek() == Some(b'.') {
-            is_float = true;
-            self.pos += 1;
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(());
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            is_float = true;
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(());
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-        }
-        // `artemis_core::json` accepts a number that is an `i64` or a finite
-        // double: every integer of up to 18 digits, anything else only if
-        // it parses to a finite `f64` (an integer of 309 digits does not).
-        let s = &self.src[start..self.pos];
-        if (is_float || s.len() > 18) && !s.parse::<f64>().is_ok_and(f64::is_finite) {
-            return Err(());
-        }
-        Ok(())
-    }
-
-    fn skip_value(&mut self) -> Result<(), ()> {
-        self.skip_ws();
-        match self.peek() {
-            Some(b'"') => self.skip_string(),
-            Some(b'{') => self.object(|_, p| p.skip_value()),
-            Some(b'[') => self.skip_array(),
-            Some(b't') => self.expect_bytes(b"true"),
-            Some(b'f') => self.expect_bytes(b"false"),
-            Some(b'n') => self.expect_bytes(b"null"),
-            Some(b'-' | b'0'..=b'9') => self.skip_number(),
-            _ => Err(()),
-        }
-    }
-
-    fn expect_bytes(&mut self, lit: &[u8]) -> Result<(), ()> {
-        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
-            self.pos += lit.len();
-            Ok(())
-        } else {
-            Err(())
-        }
-    }
-
-    fn skip_array(&mut self) -> Result<(), ()> {
-        if self.depth_left == 0 {
-            return Err(());
-        }
-        self.depth_left -= 1;
-        self.pos += 1;
-        self.skip_ws();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            self.depth_left += 1;
-            return Ok(());
-        }
-        loop {
-            self.skip_value()?;
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    self.depth_left += 1;
-                    return Ok(());
-                }
-                _ => return Err(()),
-            }
-        }
-    }
-
-    fn object(
-        &mut self,
-        mut on_field: impl FnMut(Cow<'a, str>, &mut Self) -> Result<(), ()>,
-    ) -> Result<(), ()> {
-        if self.peek() != Some(b'{') || self.depth_left == 0 {
-            return Err(());
-        }
-        self.depth_left -= 1;
-        self.pos += 1;
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            self.depth_left += 1;
-            return Ok(());
-        }
-        loop {
-            self.skip_ws();
-            let key = self.string_cow()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err(());
-            }
-            self.pos += 1;
-            self.skip_ws();
-            on_field(key, self)?;
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    self.depth_left += 1;
-                    return Ok(());
-                }
-                _ => return Err(()),
-            }
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PayloadShape {
     Absent,
@@ -698,96 +497,61 @@ enum PayloadShape {
     Invalid,
 }
 
-fn scan_subscribe_payload(p: &mut JsonScanner<'_>) -> Result<bool, ()> {
-    let mut has_query = false;
-    let mut query_ok = true;
-    let mut op_name_ok = true;
-    let mut vars_ok = true;
-    let mut ext_ok = true;
-    p.object(|key, p| match key.as_ref() {
-        "query" => {
-            has_query = true;
-            query_ok = p.peek() == Some(b'"');
-            p.skip_value()
-        }
-        "operationName" => {
-            op_name_ok = matches!(p.peek(), Some(b'"' | b'n'));
-            p.skip_value()
-        }
-        "variables" => {
-            vars_ok = matches!(p.peek(), Some(b'{' | b'n'));
-            p.skip_value()
-        }
-        "extensions" => {
-            ext_ok = matches!(p.peek(), Some(b'{' | b'n'));
-            p.skip_value()
-        }
-        _ => p.skip_value(),
-    })?;
-    Ok(has_query && query_ok && op_name_ok && vars_ok && ext_ok)
+fn is_valid_subscribe_payload(map: &OrderedMap<String, Value>) -> bool {
+    let query_ok = matches!(map.get("query"), Some(Value::String(_)));
+    let op_name_ok = matches!(
+        map.get("operationName"),
+        None | Some(Value::String(_) | Value::Null)
+    );
+    let vars_ok = matches!(
+        map.get("variables"),
+        None | Some(Value::Object(_) | Value::Null)
+    );
+    let ext_ok = matches!(
+        map.get("extensions"),
+        None | Some(Value::Object(_) | Value::Null)
+    );
+    query_ok && op_name_ok && vars_ok && ext_ok
 }
 
 /// The server's decoding of a client message (`decode_general`): an
 /// invalid message is `Other` (the server closes with 4400).
-pub(crate) fn classify_client(message: &Message) -> ClientMsg<'_> {
-    let text = match message {
+pub(crate) fn classify_client(message: &Message) -> ClientMsg {
+    let bytes = match message {
         Message::Close(_) => return ClientMsg::CloseFrame,
-        Message::Text(t) => t.as_str(),
-        Message::Binary(b) => match std::str::from_utf8(b) {
-            Ok(s) => s,
-            Err(_) => return ClientMsg::Other,
-        },
-        _ => return ClientMsg::Other,
+        Message::Text(t) => t.as_bytes(),
+        Message::Binary(b) => b.as_ref(),
+        Message::Ping(_) | Message::Pong(_) => return ClientMsg::Other,
     };
-    let mut p = JsonScanner::new(text);
-    p.skip_ws();
-    let mut kind: Option<Cow<'_, str>> = None;
-    let mut id: Option<Cow<'_, str>> = None;
+    let mut kind: Option<String> = None;
+    let mut id: Option<String> = None;
     let mut payload = PayloadShape::Absent;
-    let ok = p
-        .object(|key, p| match key.as_ref() {
-            "type" => {
-                if p.peek() == Some(b'"') {
-                    kind = Some(p.string_cow()?);
-                    Ok(())
-                } else {
-                    kind = None;
-                    p.skip_value()
+    let parsed = parse_object_members(bytes, |key, value| match key {
+        "type" => {
+            kind = match value {
+                Value::String(s) => Some(s),
+                _ => None,
+            };
+        }
+        "id" => {
+            id = match value {
+                Value::String(s) if !s.is_empty() => Some(s),
+                _ => None,
+            };
+        }
+        "payload" => {
+            payload = match value {
+                Value::Null => PayloadShape::Null,
+                Value::Object(map) if is_valid_subscribe_payload(&map) => {
+                    PayloadShape::ValidSubscribe
                 }
-            }
-            "id" => {
-                if p.peek() == Some(b'"') {
-                    let s = p.string_cow()?;
-                    id = if s.is_empty() { None } else { Some(s) };
-                    Ok(())
-                } else {
-                    id = None;
-                    p.skip_value()
-                }
-            }
-            "payload" => match p.peek() {
-                Some(b'n') => {
-                    payload = PayloadShape::Null;
-                    p.skip_value()
-                }
-                Some(b'{') => {
-                    payload = if scan_subscribe_payload(p)? {
-                        PayloadShape::ValidSubscribe
-                    } else {
-                        PayloadShape::OtherObject
-                    };
-                    Ok(())
-                }
-                _ => {
-                    payload = PayloadShape::Invalid;
-                    p.skip_value()
-                }
-            },
-            _ => p.skip_value(),
-        })
-        .and_then(|()| p.finish())
-        .is_ok();
-    if !ok {
+                Value::Object(_) => PayloadShape::OtherObject,
+                _ => PayloadShape::Invalid,
+            };
+        }
+        _ => {}
+    });
+    if !matches!(parsed, Ok(TopLevel::Object)) {
         return ClientMsg::Other;
     }
     match kind.as_deref() {
@@ -811,44 +575,33 @@ pub(crate) fn classify_client(message: &Message) -> ClientMsg<'_> {
 }
 
 /// A frame the server wrote.
-pub(crate) fn classify_server(message: &Message) -> ServerFrame<'_> {
-    let text = match message {
+pub(crate) fn classify_server(message: &Message) -> ServerFrame {
+    let bytes = match message {
         Message::Close(frame) => {
             return ServerFrame::Close(frame.as_ref().map_or(1005, |f| f.code));
         }
         Message::Ping(_) | Message::Pong(_) => return ServerFrame::Control,
         Message::Binary(_) => return ServerFrame::Unknown,
-        Message::Text(t) => t.as_str(),
+        Message::Text(t) => t.as_bytes(),
     };
-    let mut p = JsonScanner::new(text);
-    p.skip_ws();
-    let mut kind: Option<Cow<'_, str>> = None;
-    let mut id: Option<Cow<'_, str>> = None;
-    let ok = p
-        .object(|key, p| match key.as_ref() {
-            "type" => {
-                if p.peek() == Some(b'"') {
-                    kind = Some(p.string_cow()?);
-                    Ok(())
-                } else {
-                    kind = None;
-                    p.skip_value()
-                }
-            }
-            "id" => {
-                if p.peek() == Some(b'"') {
-                    id = Some(p.string_cow()?);
-                    Ok(())
-                } else {
-                    id = None;
-                    p.skip_value()
-                }
-            }
-            _ => p.skip_value(),
-        })
-        .and_then(|()| p.finish())
-        .is_ok();
-    if !ok {
+    let mut kind: Option<String> = None;
+    let mut id: Option<String> = None;
+    let parsed = parse_object_members(bytes, |key, value| match key {
+        "type" => {
+            kind = match value {
+                Value::String(s) => Some(s),
+                _ => None,
+            };
+        }
+        "id" => {
+            id = match value {
+                Value::String(s) => Some(s),
+                _ => None,
+            };
+        }
+        _ => {}
+    });
+    if !matches!(parsed, Ok(TopLevel::Object)) {
         return ServerFrame::Unknown;
     }
     match kind.as_deref() {
@@ -858,5 +611,135 @@ pub(crate) fn classify_server(message: &Message) -> ServerFrame<'_> {
         Some("complete") => id.map_or(ServerFrame::Unknown, ServerFrame::Complete),
         Some("error") => id.map_or(ServerFrame::Unknown, ServerFrame::Error),
         _ => ServerFrame::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn client(text: &str) -> ClientMsg {
+        classify_client(&Message::Text(text.into()))
+    }
+
+    fn server(text: &str) -> ServerFrame {
+        classify_server(&Message::Text(text.into()))
+    }
+
+    /// Text a JSON decoder must refuse as a whole: the server closes with 4400
+    /// for each, so the checker must not see a `subscribe` in it.
+    #[test]
+    fn malformed_json_is_never_a_protocol_message() {
+        let subscribe = |extra: &str| {
+            format!(r#"{{"id":"1","type":"subscribe","payload":{{"query":"{{ a }}"}}{extra}}}"#)
+        };
+        assert_eq!(client(&subscribe("")), ClientMsg::Subscribe("1".to_owned()));
+        for extra in [
+            ",",                      // trailing comma
+            r#","x""#,                // key without a value
+            r#","x":01"#,             // leading zero
+            r#","x":1."#,             // no fraction digits
+            r#","x":1e"#,             // no exponent digits
+            r#","x":1e999"#,          // not a finite number
+            r#","x":-"#,              // sign only
+            r#","x":tru"#,            // cut literal
+            r#","x":[1,]"#,           // trailing comma in a list
+            r#","x":"\q""#,           // unknown escape
+            r#","x":"\u12g4""#,       // bad hex digit
+            r#","x":"\ud800""#,       // lone high surrogate
+            r#","x":"\udc00""#,       // lone low surrogate
+            r#","x":"\ud800\u0041""#, // high surrogate without a low one
+            ",\"x\":\"\n\"",          // raw control character
+        ] {
+            let text = subscribe(extra);
+            assert_eq!(client(&text), ClientMsg::Other, "{text}");
+            let frame = text.replace("subscribe", "next");
+            assert_eq!(server(&frame), ServerFrame::Unknown, "{frame}");
+        }
+        for text in ["", "[]", "1", "{", r#"{"type":"complete","id":"1"} x"#] {
+            assert_eq!(client(text), ClientMsg::Other, "{text}");
+            assert_eq!(server(text), ServerFrame::Unknown, "{text}");
+        }
+        assert_eq!(
+            classify_client(&Message::Binary(vec![b'"', 0xff, b'"'].into())),
+            ClientMsg::Other
+        );
+    }
+
+    #[test]
+    fn nesting_is_limited_like_the_server() {
+        // The message object is one level itself.
+        let nested = |n: usize| {
+            format!(
+                r#"{{"type":"complete","id":"1","x":{}{}}}"#,
+                "[".repeat(n),
+                "]".repeat(n)
+            )
+        };
+        let max = artemis_core::json::DEFAULT_MAX_NESTING - 1;
+        assert_eq!(client(&nested(max)), ClientMsg::Complete("1".to_owned()));
+        assert_eq!(client(&nested(max + 1)), ClientMsg::Other);
+    }
+
+    #[test]
+    fn escapes_whitespace_and_duplicate_keys_decode() {
+        assert_eq!(
+            client(" {\t\"type\" : \"comp\\u006cete\", \"\\u0069d\":\"\\ud83d\\ude00\\n\"}\r\n"),
+            ClientMsg::Complete("\u{1f600}\n".to_owned())
+        );
+        // The last duplicate wins, also when it has the wrong type.
+        assert_eq!(
+            client(r#"{"id":"1","id":"2","type":"ping","type":"complete"}"#),
+            ClientMsg::Complete("2".to_owned())
+        );
+        assert_eq!(
+            client(r#"{"id":"1","id":2,"type":"complete"}"#),
+            ClientMsg::Other
+        );
+        // Only the server may write an empty id.
+        assert_eq!(client(r#"{"id":"","type":"complete"}"#), ClientMsg::Other);
+        assert_eq!(
+            server(r#"{"id":"","type":"complete"}"#),
+            ServerFrame::Complete(String::new())
+        );
+    }
+
+    #[test]
+    fn payload_shapes_are_checked_like_the_server() {
+        let subscribe = |payload: &str| {
+            client(&format!(
+                r#"{{"id":"1","type":"subscribe","payload":{payload}}}"#
+            ))
+        };
+        for payload in [
+            r#"{"query":"{ a }"}"#,
+            r#"{"query":"{ a }","operationName":null,"variables":null,"extensions":null}"#,
+            r#"{"query":"{ a }","operationName":"A","variables":{"x":1},"extensions":{}}"#,
+        ] {
+            assert_eq!(
+                subscribe(payload),
+                ClientMsg::Subscribe("1".to_owned()),
+                "{payload}"
+            );
+        }
+        for payload in [
+            "null",
+            "[]",
+            "{}",
+            r#"{"query":1}"#,
+            r#"{"query":"{ a }","operationName":1}"#,
+            r#"{"query":"{ a }","variables":[]}"#,
+            r#"{"query":"{ a }","extensions":"x"}"#,
+        ] {
+            assert_eq!(subscribe(payload), ClientMsg::Other, "{payload}");
+        }
+
+        let init = |payload: &str| client(&format!(r#"{{"type":"connection_init"{payload}}}"#));
+        for payload in ["", r#","payload":null"#, r#","payload":{"token":"t"}"#] {
+            assert_eq!(init(payload), ClientMsg::Init, "{payload}");
+        }
+        for payload in [r#","payload":1"#, r#","payload":[]"#] {
+            assert_eq!(init(payload), ClientMsg::Other, "{payload}");
+        }
     }
 }

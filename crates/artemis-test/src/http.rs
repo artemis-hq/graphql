@@ -436,23 +436,14 @@ impl HttpResponse {
     /// is not UTF-8.
     #[track_caller]
     pub fn sse_events(&self) -> Vec<SseEvent> {
-        let mut pos = 0;
-        let mut events = Vec::new();
-        loop {
-            match next_sse_block(&self.body, &mut pos, 0) {
-                Ok(Some(raw)) => {
-                    if let SseItem::Event(e) = parse_block(raw) {
-                        events.push(e);
-                    }
-                }
-                Ok(None) => break,
-                Err(e) => panic!("{e}: {self:?}"),
-            }
-        }
-        if let Err(e) = finish_sse(&self.body[pos..]) {
-            panic!("{e}: {self:?}");
-        }
-        events
+        let blocks = split_sse_blocks(&self.body).unwrap_or_else(|e| panic!("{e}: {self:?}"));
+        blocks
+            .into_iter()
+            .filter_map(|raw| match parse_block(raw) {
+                SseItem::Event(e) => Some(e),
+                SseItem::Comment => None,
+            })
+            .collect()
     }
 
     /// The GraphQL responses of a GraphQL-over-SSE body: the `next`
@@ -469,18 +460,7 @@ impl HttpResponse {
         // The whole body is split into events first, so that a framing
         // error (an event that is not UTF-8, a body cut inside an event) is
         // reported before anything the GraphQL-over-SSE checks would refuse.
-        let mut pos = 0;
-        let mut blocks = Vec::new();
-        loop {
-            match next_sse_block(&self.body, &mut pos, 0) {
-                Ok(Some(raw)) => blocks.push(raw),
-                Ok(None) => break,
-                Err(e) => panic!("{e}: {self:?}"),
-            }
-        }
-        if let Err(e) = finish_sse(&self.body[pos..]) {
-            panic!("{e}: {self:?}");
-        }
+        let blocks = split_sse_blocks(&self.body).unwrap_or_else(|e| panic!("{e}: {self:?}"));
         let mut state = SseState::Open;
         let mut out = Vec::new();
         let mut i = 0usize;
@@ -494,16 +474,7 @@ impl HttpResponse {
             if let SseItemRef::Event { event, data } = item
                 && input == SseInput::Next
             {
-                match response_from_json(&data) {
-                    Ok(r) => out.push(TestResponse::new(r)),
-                    Err(e) => {
-                        let ev = SseEvent {
-                            event: event.map(str::to_owned),
-                            data: data.into_owned(),
-                        };
-                        panic!("event data is not a GraphQL response ({e}): {ev:?}");
-                    }
-                }
+                out.push(decode_sse_response(event, data, None));
             }
             i += 1;
         }
@@ -612,6 +583,41 @@ fn finish_sse(remaining: &[u8]) -> Result<(), String> {
             "the body ends inside an event ({:?} left)",
             String::from_utf8_lossy(remaining)
         ))
+    }
+}
+
+/// Split a complete SSE body into its UTF-8 event blocks, verifying no
+/// trailing truncated event remains.
+fn split_sse_blocks(body: &[u8]) -> Result<Vec<&str>, String> {
+    let mut pos = 0;
+    let mut blocks = Vec::new();
+    while let Some(raw) = next_sse_block(body, &mut pos, 0)? {
+        blocks.push(raw);
+    }
+    finish_sse(&body[pos..])?;
+    Ok(blocks)
+}
+
+/// Decode a `next` SSE event's JSON payload into a [`TestResponse`], panicking
+/// with the event context (and optional caller location) on failure.
+#[track_caller]
+fn decode_sse_response(
+    event: Option<&str>,
+    data: Cow<'_, str>,
+    location: Option<&std::panic::Location<'_>>,
+) -> TestResponse {
+    match response_from_json(&data) {
+        Ok(r) => TestResponse::new(r),
+        Err(e) => {
+            let ev = SseEvent {
+                event: event.map(str::to_owned),
+                data: data.into_owned(),
+            };
+            if let Some(loc) = location {
+                panic!("event data is not a GraphQL response ({e}) (at {loc}): {ev:?}");
+            }
+            panic!("event data is not a GraphQL response ({e}): {ev:?}");
+        }
     }
 }
 
@@ -893,6 +899,29 @@ impl SseStream {
         &self.headers
     }
 
+    fn framing_error(&mut self, err: &str, location: &std::panic::Location<'_>) -> ! {
+        self.state = sse_stream_transition(self.state, SseStreamEvent::FramingError);
+        panic!("{err} ({} event stream, at {location})", self.status);
+    }
+
+    /// Pull the next body chunk into the decoder, or finalize at EOF and
+    /// return `false`.
+    async fn pull_body_chunk(&mut self, location: &std::panic::Location<'_>) -> bool {
+        let Some(frame) = self.body.frame().await else {
+            if let Err(e) = self.decoder.finish() {
+                self.framing_error(&e, location);
+            }
+            self.state = sse_stream_transition(self.state, SseStreamEvent::Input(SseInput::End));
+            return false;
+        };
+        let frame =
+            frame.unwrap_or_else(|e| panic!("reading the event stream (at {location}): {e}"));
+        if let Ok(data) = frame.into_data() {
+            self.decoder.push(&data);
+        }
+        true
+    }
+
     /// The next item, or `None` once the body ends.
     async fn next_item(&mut self, location: &std::panic::Location<'_>) -> Option<SseItem> {
         match self.state {
@@ -915,24 +944,10 @@ impl SseStream {
                     return Some(item.into_owned());
                 }
                 Ok(None) => {}
-                Err(e) => {
-                    self.state = sse_stream_transition(self.state, SseStreamEvent::FramingError);
-                    panic!("{e} ({} event stream, at {location})", self.status);
-                }
+                Err(e) => self.framing_error(&e, location),
             }
-            let Some(frame) = self.body.frame().await else {
-                if let Err(e) = self.decoder.finish() {
-                    self.state = sse_stream_transition(self.state, SseStreamEvent::FramingError);
-                    panic!("{e} ({} event stream, at {location})", self.status);
-                }
-                self.state =
-                    sse_stream_transition(self.state, SseStreamEvent::Input(SseInput::End));
+            if !self.pull_body_chunk(location).await {
                 return None;
-            };
-            let frame =
-                frame.unwrap_or_else(|e| panic!("reading the event stream (at {location}): {e}"));
-            if let Ok(data) = frame.into_data() {
-                self.decoder.push(&data);
             }
         }
     }
@@ -995,18 +1010,7 @@ impl SseStream {
                                 if let (SseInput::Next, SseItemRef::Event { event, data }) =
                                     (input, item)
                                 {
-                                    match response_from_json(&data) {
-                                        Ok(r) => return Some(TestResponse::new(r)),
-                                        Err(e) => {
-                                            let ev = SseEvent {
-                                                event: event.map(str::to_owned),
-                                                data: data.into_owned(),
-                                            };
-                                            panic!(
-                                                "event data is not a GraphQL response ({e}) (at {location}): {ev:?}"
-                                            );
-                                        }
-                                    }
+                                    return Some(decode_sse_response(event, data, Some(location)));
                                 }
                             }
                             // Drain to EOF after `complete` so trailing events,
@@ -1031,20 +1035,9 @@ impl SseStream {
                         continue;
                     }
                     Ok(None) => {}
-                    Err(e) => {
-                        self.state =
-                            sse_stream_transition(self.state, SseStreamEvent::FramingError);
-                        panic!("{e} ({} event stream, at {location})", self.status);
-                    }
+                    Err(e) => self.framing_error(&e, location),
                 }
-                let Some(frame) = self.body.frame().await else {
-                    if let Err(e) = self.decoder.finish() {
-                        self.state =
-                            sse_stream_transition(self.state, SseStreamEvent::FramingError);
-                        panic!("{e} ({} event stream, at {location})", self.status);
-                    }
-                    self.state =
-                        sse_stream_transition(self.state, SseStreamEvent::Input(SseInput::End));
+                if !self.pull_body_chunk(location).await {
                     match self.state {
                         SseStreamState::Ended => return None,
                         SseStreamState::EndedInvalid(e) | SseStreamState::ProtocolError(e) => {
@@ -1062,11 +1055,6 @@ impl SseStream {
                             )
                         }
                     }
-                };
-                let frame = frame
-                    .unwrap_or_else(|e| panic!("reading the event stream (at {location}): {e}"));
-                if let Ok(data) = frame.into_data() {
-                    self.decoder.push(&data);
                 }
             }
         }
@@ -1165,6 +1153,17 @@ fn percent_encode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn into_request_reports_caller_location() {
+        let http = HttpTester::new(axum::Router::new()).at("/bad uri");
+        let request = http.post("{ ok }");
+        let (msg, file, _) = crate::test_panic::capture(|| {
+            let _ = request.into_request();
+        });
+        assert!(msg.contains("a valid request"), "{msg}");
+        assert_eq!(file, file!());
+    }
 
     /// Verify `SseDecoder` maintains `0 <= pos <= scanned <= buf.len()` across
     /// split delimiters, compaction at >= 4096 bytes, and non-UTF-8 block errors.

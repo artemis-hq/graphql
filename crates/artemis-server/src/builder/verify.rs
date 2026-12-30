@@ -1,27 +1,438 @@
 //! Startup verification of [`ServerBuilder`] registrations against the parsed
-//! schema index and federation metadata.
+//! schema index and federation metadata, plus shared [`SchemaView`] checks
+//! reused by [`super::wire`] against the built [`Schema`].
 
 use std::any::TypeId;
 use std::collections::hash_map::Entry;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
-use artemis_core::{AppliedDirective, DirectiveScope, Schema, is_builtin_scalar};
+use artemis_core::{
+    AppliedDirective, DirectiveScope, Schema, TypeDef, is_builtin_scalar, is_introspection_type,
+};
 use artemis_federation::{
     FederationDirective, FederationType, FieldSetSelection, SubgraphMetadata, TransformedSubgraph,
 };
 use artemis_parser::OperationType;
 
 use crate::diagnostics::{Diagnostic, DiagnosticCode, hint};
+use crate::directive::DirectiveWiring;
 use crate::error::RegisteredMapper;
 use crate::lifecycle::{Federation, Stage};
 use crate::loaders::{LoaderFactory, LoaderKey};
 use crate::sdl::{FnvBuildHasher, Kind, PrimaryRoot, ResolvedRoot, SchemaIndex};
 
-use super::wire::{StaticWiringState, WiredCoverage};
+use super::wire::{CoordSet, StaticWiringState, WiredCoverage};
 use super::{
-    EntityMake, FastHashMap, FastHashSet, FieldKind, FilteredRequirements, RequirementContext,
-    Requirements, ScalarRegistrationMode, ServerBuilder, Target,
+    EntityMake, FastHashMap, FastHashSet, FieldKind, FilteredRequirements, InstallScalar,
+    InstallTypeResolver, Make, MultiEntityRegistration, RequirementContext, Requirements,
+    ScalarRegistration, ScalarRegistrationMode, ServerBuilder, SubscribeResolverMake, Target,
 };
+
+// ------------------------------------------------------------------
+// Unified schema view shared by `SchemaIndex` (Stage 3) and `Schema` (Stage 4a)
+// ------------------------------------------------------------------
+
+/// Read-only view of types, fields, interfaces, and root operations shared
+/// between [`SchemaIndex`] (static Stage 3 verification) and [`Schema`]
+/// (`wire_schema` Stage 4a verification) so verification rules and diagnostic
+/// wording live in one place.
+pub(super) trait SchemaView {
+    fn type_kind(&self, name: &str) -> Option<Kind>;
+    fn has_field(&self, type_name: &str, field: &str) -> bool;
+    fn field_is_list(&self, type_name: &str, field: &str) -> bool;
+    fn field_names(&self, type_name: &str) -> Vec<&str>;
+    fn type_names_list(&self) -> Vec<&str>;
+    fn implementers_list(&self, interface: &str) -> Vec<&str>;
+    fn resolve_root_op(&self, op: OperationType) -> ResolvedRoot<'_>;
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn root_name(&self, op: OperationType) -> Option<&str> {
+        match self.resolve_root_op(op) {
+            ResolvedRoot::Valid(name) => Some(name),
+            ResolvedRoot::Duplicate {
+                first,
+                duplicate: _,
+            } => match first {
+                PrimaryRoot::Valid(name) => Some(name),
+                PrimaryRoot::Missing(_) | PrimaryRoot::NotObject { .. } => None,
+            },
+            ResolvedRoot::Unset | ResolvedRoot::Missing(_) | ResolvedRoot::NotObject { .. } => None,
+        }
+    }
+}
+
+impl SchemaView for SchemaIndex {
+    fn type_kind(&self, name: &str) -> Option<Kind> {
+        self.get(name).map(|t| t.kind)
+    }
+
+    fn has_field(&self, type_name: &str, field: &str) -> bool {
+        self.get(type_name)
+            .and_then(|t| self.field(t, field))
+            .is_some()
+    }
+
+    fn field_is_list(&self, type_name: &str, field: &str) -> bool {
+        self.get(type_name)
+            .and_then(|t| self.field(t, field))
+            .is_some_and(|f| f.is_list)
+    }
+
+    fn field_names(&self, type_name: &str) -> Vec<&str> {
+        self.get(type_name)
+            .map(|t| self.type_fields(t).map(|f| self.field_name(f)).collect())
+            .unwrap_or_default()
+    }
+
+    fn type_names_list(&self) -> Vec<&str> {
+        self.type_names().collect()
+    }
+
+    fn implementers_list(&self, interface: &str) -> Vec<&str> {
+        self.implementers(interface).collect()
+    }
+
+    fn resolve_root_op(&self, op: OperationType) -> ResolvedRoot<'_> {
+        self.resolve_root(op)
+    }
+}
+
+#[deny(clippy::wildcard_enum_match_arm)]
+const fn type_def_kind(td: &TypeDef) -> Kind {
+    match td {
+        TypeDef::Object(_) => Kind::Object,
+        TypeDef::Interface(_) => Kind::Interface,
+        TypeDef::Union(_) => Kind::Union,
+        TypeDef::Scalar(_) => Kind::Scalar,
+        TypeDef::Enum(_) => Kind::Enum,
+        TypeDef::InputObject(_) => Kind::InputObject,
+    }
+}
+
+impl SchemaView for Schema {
+    fn type_kind(&self, name: &str) -> Option<Kind> {
+        (!is_introspection_type(name))
+            .then(|| self.type_def(name))
+            .flatten()
+            .map(type_def_kind)
+    }
+
+    fn has_field(&self, type_name: &str, field: &str) -> bool {
+        self.object_type(type_name)
+            .is_some_and(|obj| obj.fields.contains_key(field))
+    }
+
+    fn field_is_list(&self, type_name: &str, field: &str) -> bool {
+        self.object_type(type_name)
+            .and_then(|obj| obj.fields.get(field))
+            .is_some_and(|f| f.ty.is_list())
+    }
+
+    fn field_names(&self, type_name: &str) -> Vec<&str> {
+        self.object_type(type_name)
+            .map(|obj| obj.fields.keys().map(String::as_str).collect())
+            .unwrap_or_default()
+    }
+
+    fn type_names_list(&self) -> Vec<&str> {
+        self.types()
+            .keys()
+            .map(String::as_str)
+            .filter(|n| !is_introspection_type(n))
+            .collect()
+    }
+
+    fn implementers_list(&self, interface: &str) -> Vec<&str> {
+        self.possible_types(interface)
+            .iter()
+            .map(String::as_str)
+            .collect()
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn resolve_root_op(&self, op: OperationType) -> ResolvedRoot<'_> {
+        match op {
+            OperationType::Query => ResolvedRoot::Valid(self.query_type_name()),
+            OperationType::Mutation => self
+                .mutation_type_name()
+                .map_or(ResolvedRoot::Unset, ResolvedRoot::Valid),
+            OperationType::Subscription => self
+                .subscription_type_name()
+                .map_or(ResolvedRoot::Unset, ResolvedRoot::Valid),
+        }
+    }
+}
+
+/// Shared check: `true` if `type_name.field` is a valid object field resolvers
+/// may target on `view`.
+pub(super) fn check_field_on(
+    view: &impl SchemaView,
+    federated: bool,
+    type_name: &str,
+    field: &str,
+    diags: &mut Vec<Diagnostic>,
+) -> bool {
+    let coordinate = || format!("{type_name}.{field}");
+    let query_root = view.root_name(OperationType::Query);
+    if federated && is_federation_field(query_root, type_name, field) {
+        diags.push(
+            Diagnostic::new(
+                DiagnosticCode::ReservedField,
+                "this field is provided by the federation support; register entity \
+                 resolvers with ServerBuilder::entity* instead",
+            )
+            .at(coordinate()),
+        );
+        return false;
+    }
+    let Some(kind) = view.type_kind(type_name) else {
+        diags.push(
+            Diagnostic::new(
+                DiagnosticCode::UnknownType,
+                format!(
+                    "the schema has no type \"{type_name}\".{}",
+                    hint(type_name, view.type_names_list())
+                ),
+            )
+            .at(coordinate()),
+        );
+        return false;
+    };
+    if kind != Kind::Object {
+        let mut message = format!(
+            "\"{type_name}\" is {}; field resolvers are registered on object types",
+            kind.describe()
+        );
+        if kind == Kind::Interface {
+            let implementers = view.implementers_list(type_name);
+            if !implementers.is_empty() {
+                let _ = write!(
+                    message,
+                    " (register it on the implementing types: {})",
+                    implementers.join(", ")
+                );
+            }
+        }
+        diags.push(Diagnostic::new(DiagnosticCode::NotAnObjectType, message).at(coordinate()));
+        return false;
+    }
+    if !view.has_field(type_name, field) {
+        diags.push(
+            Diagnostic::new(
+                DiagnosticCode::UnknownField,
+                format!(
+                    "type \"{type_name}\" has no field \"{field}\".{}",
+                    hint(field, view.field_names(type_name))
+                ),
+            )
+            .at(coordinate()),
+        );
+        return false;
+    }
+    true
+}
+
+/// Shared check: `true` unless `kind` contradicts whether `type_name` is the
+/// subscription root on `view`.
+#[deny(clippy::wildcard_enum_match_arm)]
+pub(super) fn check_field_kind_on(
+    view: &impl SchemaView,
+    type_name: &str,
+    field: &str,
+    kind: FieldKind,
+    diags: &mut Vec<Diagnostic>,
+) -> bool {
+    let on_subscription_root = view.root_name(OperationType::Subscription) == Some(type_name);
+    let problem = match kind {
+        FieldKind::Resolver | FieldKind::ListStream => on_subscription_root.then_some((
+            DiagnosticCode::ResolverOnSubscriptionField,
+            "this is a root subscription field, whose values come from a source stream: \
+             register a subscribe resolver with ServerBuilder::subscription (and, to map each \
+             event, ServerBuilder::subscription_event) instead of a field resolver",
+        )),
+        FieldKind::SubscriptionEvent => (!on_subscription_root).then_some((
+            DiagnosticCode::NotASubscriptionField,
+            "event resolvers are registered on root subscription fields; this field is not \
+             one (register a field resolver instead)",
+        )),
+    };
+    if let Some((code, message)) = problem {
+        diags.push(Diagnostic::new(code, message).at(format!("{type_name}.{field}")));
+        return false;
+    }
+    true
+}
+
+/// Shared check: `true` if `type_name.field` (a known object field) is a list
+/// field on `view`.
+pub(super) fn check_list_on(
+    view: &impl SchemaView,
+    type_name: &str,
+    field: &str,
+    diags: &mut Vec<Diagnostic>,
+) -> bool {
+    let is_list = view.field_is_list(type_name, field);
+    if !is_list {
+        diags.push(
+            Diagnostic::new(
+                DiagnosticCode::NotAListField,
+                "list-stream resolvers produce the items of a list field; this field's type \
+                 is not a list (register a field resolver instead)",
+            )
+            .at(format!("{type_name}.{field}")),
+        );
+    }
+    is_list
+}
+
+/// Shared check: `true` if `type_name` is the subscription root on `view`.
+#[deny(clippy::wildcard_enum_match_arm)]
+pub(super) fn check_subscription_root_on(
+    view: &impl SchemaView,
+    type_name: &str,
+    field: &str,
+    diags: &mut Vec<Diagnostic>,
+) -> bool {
+    let primary = match view.resolve_root_op(OperationType::Subscription) {
+        ResolvedRoot::Unset => {
+            diags.push(
+                Diagnostic::new(
+                    DiagnosticCode::NotASubscriptionField,
+                    "subscribe resolvers are registered on root subscription fields, and the \
+                     schema has no subscription root type (register a field resolver instead)",
+                )
+                .at(format!("{type_name}.{field}")),
+            );
+            return false;
+        }
+        ResolvedRoot::Valid(root) => PrimaryRoot::Valid(root),
+        ResolvedRoot::Missing(root) => PrimaryRoot::Missing(root),
+        ResolvedRoot::NotObject { name, kind } => PrimaryRoot::NotObject { name, kind },
+        ResolvedRoot::Duplicate {
+            first,
+            duplicate: _,
+        } => first,
+    };
+    let message = match primary {
+        PrimaryRoot::Valid(root) if root == type_name => return true,
+        PrimaryRoot::Valid(root) => format!(
+            "subscribe resolvers are registered on root subscription fields (type \
+             \"{root}\"); this field is not one (register a field resolver instead)"
+        ),
+        PrimaryRoot::Missing(root) => format!(
+            "subscribe resolvers are registered on root subscription fields, and the schema's \
+             subscription root type \"{root}\" is not defined (register a field resolver \
+             instead)"
+        ),
+        PrimaryRoot::NotObject { name, kind } => format!(
+            "subscribe resolvers are registered on root subscription fields, and the schema's \
+             subscription root type \"{name}\" is {} rather than an object type (register a \
+             field resolver instead)",
+            kind.describe()
+        ),
+    };
+    diags.push(
+        Diagnostic::new(DiagnosticCode::NotASubscriptionField, message)
+            .at(format!("{type_name}.{field}")),
+    );
+    false
+}
+
+/// Shared check: `true` if `name` is an interface or union on `view`.
+pub(super) fn check_abstract_on(
+    view: &impl SchemaView,
+    name: &str,
+    diags: &mut Vec<Diagnostic>,
+) -> bool {
+    match view.type_kind(name) {
+        Some(Kind::Interface | Kind::Union) => true,
+        Some(kind) => {
+            diags.push(
+                Diagnostic::new(
+                    DiagnosticCode::NotAnAbstractType,
+                    format!(
+                        "\"{name}\" is {}; type resolvers are registered on interfaces and unions",
+                        kind.describe()
+                    ),
+                )
+                .at(name),
+            );
+            false
+        }
+        None => {
+            diags.push(
+                Diagnostic::new(
+                    DiagnosticCode::UnknownType,
+                    format!(
+                        "the schema has no type \"{name}\".{}",
+                        hint(name, view.type_names_list())
+                    ),
+                )
+                .at(name),
+            );
+            false
+        }
+    }
+}
+
+/// Shared check: `true` if `name` is an entity in `metadata` (and resolvable
+/// when `require_resolvable` is `true`).
+pub(super) fn check_entity_on(
+    view: &impl SchemaView,
+    metadata: &SubgraphMetadata,
+    name: &str,
+    require_resolvable: bool,
+    diags: &mut Vec<Diagnostic>,
+) -> bool {
+    match metadata.entity(name) {
+        Some(e) if !require_resolvable || e.is_resolvable() => true,
+        Some(_) => {
+            diags.push(
+                Diagnostic::new(
+                    DiagnosticCode::NotAnEntityType,
+                    "all of this entity's keys are resolvable: false, so the router never \
+                     sends its representations to this subgraph",
+                )
+                .at(name),
+            );
+            false
+        }
+        None => {
+            let what = if view.type_kind(name).is_some() {
+                format!("\"{name}\" is not an entity type (it has no @key)")
+            } else {
+                format!("the schema has no type \"{name}\"")
+            };
+            diags.push(
+                Diagnostic::new(
+                    DiagnosticCode::NotAnEntityType,
+                    format!(
+                        "{what}.{}",
+                        hint(name, metadata.entities.keys().map(String::as_str))
+                    ),
+                )
+                .at(name),
+            );
+            false
+        }
+    }
+}
+
+pub(super) fn federation_disabled_diag(label: &str, names: &[&str]) -> Diagnostic {
+    Diagnostic::new(
+        DiagnosticCode::FederationDisabled,
+        format!(
+            "{label} ({}) but the schema is not a federation subgraph \
+             (link the federation spec with @link, or use FederationMode::Enabled)",
+            names.join(", ")
+        ),
+    )
+}
+
+// ------------------------------------------------------------------
+// Scalar slot state machine
+// ------------------------------------------------------------------
 
 /// Per-scalar-name registration state folded across all scalar registrations
 /// before checking each distinct scalar name once against the schema.
@@ -149,6 +560,10 @@ enum ScalarCheck {
     Reject,
 }
 
+// ------------------------------------------------------------------
+// Held requirement diagnostics
+// ------------------------------------------------------------------
+
 /// A schema element that is required but has no registration yet.
 enum Required {
     Field {
@@ -229,17 +644,23 @@ pub(super) struct HeldDiagnostic {
     diagnostic: Diagnostic,
 }
 
-/// Per-registration validity masks produced by [`ServerBuilder::verify_registrations`].
-pub(super) struct VerifiedMasks {
-    pub(super) fields: Vec<bool>,
-    pub(super) subscribe_resolvers: Vec<bool>,
-    pub(super) type_resolvers: Vec<bool>,
-    pub(super) keep_default_type_resolver: bool,
-    pub(super) scalars: Vec<bool>,
-    pub(super) entities: Vec<bool>,
-    pub(super) multi_entities: Vec<Vec<bool>>,
-    pub(super) keep_default_entity: bool,
-    pub(super) wirings: Vec<bool>,
+pub(super) type VerifiedField = (String, String, Make);
+pub(super) type VerifiedSubscribe = (String, String, SubscribeResolverMake);
+
+/// Verified, filtered registrations produced by
+/// [`ServerBuilder::verify_registrations`], ready to install directly without
+/// parallel `Vec<bool>` validity masks.
+pub(super) struct VerifiedRegistrations {
+    pub(super) fields: Vec<VerifiedField>,
+    pub(super) subscribe_resolvers: Vec<VerifiedSubscribe>,
+    pub(super) type_resolvers: Vec<InstallTypeResolver>,
+    pub(super) default_type_resolver: Option<InstallTypeResolver>,
+    pub(super) scalars: Vec<InstallScalar>,
+    pub(super) entities: Vec<(String, EntityMake)>,
+    pub(super) multi_entities: Vec<MultiEntityRegistration>,
+    pub(super) default_entity: Option<EntityMake>,
+    pub(super) directives: Vec<(String, Arc<dyn DirectiveWiring>)>,
+    pub(super) mappers: Vec<RegisteredMapper>,
     /// Missing registrations still subject to `wire_schema` coverage and tag/predicate filters.
     pub(super) held: Vec<HeldDiagnostic>,
     /// Snapshot of static registrations for `wire_schema` duplicate detection
@@ -249,8 +670,8 @@ pub(super) struct VerifiedMasks {
 
 impl ServerBuilder {
     /// Stage 3: verify every registration against the parsed schema index
-    /// (and entity metadata when federation linked) without moving valid
-    /// registrations out yet.
+    /// (and entity metadata when federation linked) and return only valid
+    /// registrations ready to install.
     pub(super) fn verify_registrations(
         &mut self,
         index: &SchemaIndex,
@@ -258,7 +679,7 @@ impl ServerBuilder {
         transformed: Option<&TransformedSubgraph>,
         has_schema_wirers: bool,
         diags: &mut Vec<Diagnostic>,
-    ) -> (VerifiedMasks, Vec<RegisteredMapper>) {
+    ) -> VerifiedRegistrations {
         let schema_known = stage.index_complete();
         let mut static_wiring = has_schema_wirers.then(StaticWiringState::default);
         let mut v = Verifier {
@@ -274,457 +695,479 @@ impl ServerBuilder {
             diags,
         };
 
-        let (fields, subscribe_resolvers) = self.verify_fields_and_subscriptions(
+        let (fields, subscribe_resolvers) = verify_fields_and_subscriptions(
+            std::mem::take(&mut self.registrations.fields),
+            std::mem::take(&mut self.registrations.subscribe_resolvers),
+            std::mem::take(&mut self.registrations.defaults),
+            self.requirements.base,
             &mut v,
             index,
             schema_known,
             static_wiring.as_mut(),
         );
-        let (type_resolvers, keep_default_type_resolver, scalars) =
-            self.verify_types_scalars_and_loaders(&mut v, schema_known, static_wiring.as_mut());
-        let (entities, multi_entities, keep_default_entity) =
-            self.verify_entities(&mut v, stage, static_wiring.as_mut());
-        let wirings = self.verify_directives(&mut v);
-        self.verify_app_data(&mut v);
+        let (type_resolvers, default_type_resolver) = verify_type_resolvers(
+            std::mem::take(&mut self.registrations.type_resolvers),
+            std::mem::take(&mut self.registrations.default_type_resolvers),
+            &mut v,
+            static_wiring.as_mut(),
+        );
+        let scalars = verify_scalars(
+            std::mem::take(&mut self.scalars),
+            self.requirements.base.scalars,
+            &mut v,
+            schema_known,
+        );
+        verify_loaders(&self.loaders, &mut v);
+        let (entities, multi_entities, default_entity) = verify_entities(
+            std::mem::take(&mut self.registrations.entities),
+            std::mem::take(&mut self.registrations.multi_entities),
+            std::mem::take(&mut self.registrations.default_entities),
+            &self.loaders,
+            self.requirements.base.entity_resolvers,
+            &mut v,
+            stage,
+            static_wiring.as_mut(),
+        );
+        let directives = verify_directives(std::mem::take(&mut self.directives), &mut v);
+        verify_app_data(&self.app_types, &mut v);
         let Verifier { held, diags, .. } = v;
         let mappers = verify_mappers(std::mem::take(&mut self.mappers), diags);
 
-        (
-            VerifiedMasks {
-                fields,
-                subscribe_resolvers,
-                type_resolvers,
-                keep_default_type_resolver,
-                scalars,
-                entities,
-                multi_entities,
-                keep_default_entity,
-                wirings,
-                held,
-                static_wiring,
-            },
+        VerifiedRegistrations {
+            fields,
+            subscribe_resolvers,
+            type_resolvers,
+            default_type_resolver,
+            scalars,
+            entities,
+            multi_entities,
+            default_entity,
+            directives,
             mappers,
-        )
-    }
-
-    fn verify_fields_and_subscriptions(
-        &self,
-        v: &mut Verifier<'_>,
-        index: &SchemaIndex,
-        schema_known: bool,
-        static_wiring: Option<&mut StaticWiringState>,
-    ) -> (Vec<bool>, Vec<bool>) {
-        // Registrations are checked by reference against borrowed names, so
-        // verifying them allocates nothing unless a diagnostic is reported;
-        // the ones that pass are moved out below.
-        let mut keep = Vec::with_capacity(self.fields.len());
-        let mut seen: FastHashMap<(&str, &str), bool> =
-            FastHashMap::with_capacity_and_hasher(self.fields.len(), FnvBuildHasher);
-        for reg in &self.fields {
-            let Some(type_name) = v.resolve_target(&reg.target, &reg.field) else {
-                keep.push(false);
-                continue;
-            };
-            let first = match seen.entry((type_name, reg.field.as_str())) {
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert(false);
-                    true
-                }
-                std::collections::hash_map::Entry::Occupied(mut e) => {
-                    if !*e.get() {
-                        *e.get_mut() = true;
-                        v.diags.push(
-                            Diagnostic::new(
-                                DiagnosticCode::DuplicateResolver,
-                                "more than one resolver is registered for this field; register exactly one",
-                            )
-                            .at(format!("{type_name}.{}", reg.field)),
-                        );
-                    }
-                    false
-                }
-            };
-            keep.push(
-                first
-                    && v.check_root_target(&reg.target, &reg.field)
-                    && v.check_field(type_name, &reg.field)
-                    && v.check_field_kind(type_name, &reg.field, reg.kind)
-                    && (reg.kind != FieldKind::ListStream || v.check_list(type_name, &reg.field)),
-            );
+            held,
+            static_wiring,
         }
+    }
+}
 
-        let (keep_subscribe_resolvers, subscribed) =
-            self.verify_subscribe_resolvers(v, index, schema_known, &keep);
+#[allow(clippy::too_many_arguments)]
+fn verify_fields_and_subscriptions(
+    fields: Vec<super::FieldRegistration>,
+    subscribe_resolvers: Vec<super::SubscribeRegistration>,
+    defaults: Vec<(Target, String)>,
+    req: Requirements,
+    v: &mut Verifier<'_>,
+    index: &SchemaIndex,
+    schema_known: bool,
+    static_wiring: Option<&mut StaticWiringState>,
+) -> (Vec<VerifiedField>, Vec<VerifiedSubscribe>) {
+    let mut kept_fields = Vec::with_capacity(fields.len());
+    let mut kept_sub_events = Vec::new();
+    let mut seen = CoordSet::default();
+    let mut dup_reported = CoordSet::default();
 
-        let mut defaulted: FastHashSet<(&str, &str)> =
-            FastHashSet::with_capacity_and_hasher(self.defaults.len(), FnvBuildHasher);
-        for (target, field) in &self.defaults {
-            let Some(type_name) = v.resolve_target(target, field) else {
-                continue;
-            };
-            if seen.contains_key(&(type_name, field.as_str())) {
+    for reg in fields {
+        let Some(type_name) = v.resolve_target(&reg.target, &reg.field).map(str::to_owned) else {
+            continue;
+        };
+        let first = if seen.insert(type_name.clone(), reg.field.clone()) {
+            true
+        } else {
+            if dup_reported.insert(type_name.clone(), reg.field.clone()) {
                 v.diags.push(
                     Diagnostic::new(
                         DiagnosticCode::DuplicateResolver,
-                        "the field has a resolver and is also declared as served by the default \
-                         property resolver",
+                        "more than one resolver is registered for this field; register exactly one",
+                    )
+                    .at(format!("{type_name}.{}", reg.field)),
+                );
+            }
+            false
+        };
+        let valid = first
+            && v.check_root_target(&reg.target, &reg.field)
+            && v.check_field(&type_name, &reg.field)
+            && v.check_field_kind(&type_name, &reg.field, reg.kind)
+            && (reg.kind != FieldKind::ListStream || v.check_list(&type_name, &reg.field));
+        if valid {
+            if reg.kind == FieldKind::SubscriptionEvent {
+                kept_sub_events.push(reg.field.clone());
+            }
+            kept_fields.push((type_name, reg.field, reg.make));
+        }
+    }
+
+    let (kept_subscribes, subscribed) = verify_subscribe_resolvers(
+        subscribe_resolvers,
+        &kept_sub_events,
+        v,
+        index,
+        schema_known,
+    );
+
+    let mut defaulted = CoordSet::default();
+    for (target, field) in defaults {
+        let Some(type_name) = v.resolve_target(&target, &field).map(str::to_owned) else {
+            continue;
+        };
+        if seen.contains(&type_name, &field) {
+            v.diags.push(
+                Diagnostic::new(
+                    DiagnosticCode::DuplicateResolver,
+                    "the field has a resolver and is also declared as served by the default \
+                     property resolver",
+                )
+                .at(format!("{type_name}.{field}")),
+            );
+            continue;
+        }
+        if v.check_root_target(&target, &field)
+            && v.check_field(&type_name, &field)
+            && v.check_field_kind(&type_name, &field, FieldKind::Resolver)
+        {
+            defaulted.insert(type_name, field);
+        }
+    }
+
+    if schema_known {
+        v.check_required(req, &seen, &subscribed, &defaulted);
+    }
+
+    if let Some(state) = static_wiring {
+        state.fields = seen;
+        state.subscribes = subscribed;
+        state.defaults = defaulted;
+    }
+
+    (kept_fields, kept_subscribes)
+}
+
+fn verify_subscribe_resolvers(
+    subscribe_resolvers: Vec<super::SubscribeRegistration>,
+    kept_sub_events: &[String],
+    v: &mut Verifier<'_>,
+    index: &SchemaIndex,
+    schema_known: bool,
+) -> (Vec<(String, String, SubscribeResolverMake)>, CoordSet) {
+    let mut kept = Vec::with_capacity(subscribe_resolvers.len());
+    let mut subscribed = CoordSet::default();
+    let mut dup_reported = CoordSet::default();
+
+    for reg in subscribe_resolvers {
+        let Some(type_name) = v.resolve_target(&reg.target, &reg.field).map(str::to_owned) else {
+            continue;
+        };
+        let first = if subscribed.insert(type_name.clone(), reg.field.clone()) {
+            true
+        } else {
+            if dup_reported.insert(type_name.clone(), reg.field.clone()) {
+                v.diags.push(
+                    Diagnostic::new(
+                        DiagnosticCode::DuplicateResolver,
+                        "more than one subscribe resolver is registered for this field; register \
+                         exactly one",
+                    )
+                    .at(format!("{type_name}.{}", reg.field)),
+                );
+            }
+            false
+        };
+        let valid = first
+            && v.check_root_target(&reg.target, &reg.field)
+            && v.check_field(&type_name, &reg.field)
+            && v.check_subscription_root(&type_name, &reg.field);
+        if valid {
+            kept.push((type_name, reg.field, reg.make));
+        }
+    }
+
+    // An event resolver needs the field's subscribe resolver.
+    if schema_known && let Some(type_name) = index.root(OperationType::Subscription) {
+        for field in kept_sub_events {
+            if !subscribed.contains(type_name, field) {
+                v.missing_subscription_event(
+                    type_name,
+                    field,
+                    Diagnostic::new(
+                        DiagnosticCode::MissingSubscribeResolver,
+                        "an event resolver is registered but no subscribe resolver creates \
+                         the field's source stream (register one with \
+                         ServerBuilder::subscription)",
                     )
                     .at(format!("{type_name}.{field}")),
                 );
+            }
+        }
+    }
+
+    (kept, subscribed)
+}
+
+fn verify_type_resolvers(
+    type_resolvers: Vec<(String, InstallTypeResolver)>,
+    default_type_resolvers: Vec<InstallTypeResolver>,
+    v: &mut Verifier<'_>,
+    mut static_wiring: Option<&mut StaticWiringState>,
+) -> (Vec<InstallTypeResolver>, Option<InstallTypeResolver>) {
+    let mut kept_type_resolvers = Vec::with_capacity(type_resolvers.len());
+    if !type_resolvers.is_empty() {
+        let mut seen_type_resolvers: FastHashSet<String> =
+            FastHashSet::with_capacity_and_hasher(type_resolvers.len(), FnvBuildHasher);
+        for (name, install) in type_resolvers {
+            if !seen_type_resolvers.insert(name.clone()) {
+                v.diags.push(
+                    Diagnostic::new(
+                        DiagnosticCode::DuplicateTypeResolver,
+                        "more than one type resolver is registered for this type",
+                    )
+                    .at(name),
+                );
                 continue;
             }
-            if v.check_root_target(target, field)
-                && v.check_field(type_name, field)
-                && v.check_field_kind(type_name, field, FieldKind::Resolver)
-            {
-                defaulted.insert((type_name, field.as_str()));
+            if v.check_abstract(&name) {
+                kept_type_resolvers.push(install);
             }
+        }
+        if let Some(state) = static_wiring.as_mut() {
+            state.type_resolvers = seen_type_resolvers;
+        }
+    }
+
+    let default_type_resolver = if default_type_resolvers.is_empty() {
+        None
+    } else {
+        if default_type_resolvers.len() > 1 {
+            v.diags.push(Diagnostic::new(
+                DiagnosticCode::DuplicateTypeResolver,
+                "more than one default type resolver is registered; register at most one",
+            ));
         }
         if let Some(state) = static_wiring {
-            for &(type_name, field) in seen.keys() {
-                state.fields.insert(type_name.to_owned(), field.to_owned());
-            }
-            for &(type_name, field) in subscribed.keys() {
-                state
-                    .subscribes
-                    .insert(type_name.to_owned(), field.to_owned());
-            }
-            for &(type_name, field) in &defaulted {
-                state
-                    .defaults
-                    .insert(type_name.to_owned(), field.to_owned());
-            }
+            state.has_default_type_resolver = true;
         }
-        if schema_known {
-            let has_resolver = |t: &str, f: &str| seen.contains_key(&(t, f));
-            let has_subscribe_resolver = |t: &str, f: &str| subscribed.contains_key(&(t, f));
-            v.check_required(
-                self.requirements.base,
-                &has_resolver,
-                &has_subscribe_resolver,
-                &defaulted,
-            );
-        }
+        default_type_resolvers.into_iter().next()
+    };
 
-        (keep, keep_subscribe_resolvers)
+    (kept_type_resolvers, default_type_resolver)
+}
+
+fn verify_scalars(
+    scalars: Vec<ScalarRegistration>,
+    require_scalars: bool,
+    v: &mut Verifier<'_>,
+    schema_known: bool,
+) -> Vec<InstallScalar> {
+    let mut kept_scalars = Vec::with_capacity(scalars.len());
+    let mut scalar_slots: FastHashMap<&str, ScalarSlot> =
+        FastHashMap::with_capacity_and_hasher(scalars.len(), FnvBuildHasher);
+    let mut scalar_order: Vec<&str> = Vec::with_capacity(scalars.len());
+    for (idx, reg) in scalars.iter().enumerate() {
+        match scalar_slots.entry(reg.name.as_str()) {
+            Entry::Vacant(vacant) => {
+                scalar_order.push(reg.name.as_str());
+                vacant.insert(ScalarSlot::first(reg.mode, idx));
+            }
+            Entry::Occupied(mut occupied) => {
+                let slot = *occupied.get();
+                occupied.insert(scalar_slot_transition(slot, reg.mode, idx));
+            }
+        }
     }
 
-    fn verify_subscribe_resolvers<'a, 't>(
-        &'t self,
-        v: &mut Verifier<'a>,
-        index: &'t SchemaIndex,
-        schema_known: bool,
-        keep_fields: &[bool],
-    ) -> (Vec<bool>, FastHashMap<(&'t str, &'t str), bool>)
-    where
-        'a: 't,
-    {
-        // Subscribe resolvers: on root subscription fields only, one each.
-        let mut keep_subscribe_resolvers = Vec::with_capacity(self.subscribe_resolvers.len());
-        let mut subscribed: FastHashMap<(&'t str, &'t str), bool> =
-            FastHashMap::with_capacity_and_hasher(self.subscribe_resolvers.len(), FnvBuildHasher);
-        for reg in &self.subscribe_resolvers {
-            let Some(type_name) = v.resolve_target(&reg.target, &reg.field) else {
-                keep_subscribe_resolvers.push(false);
-                continue;
-            };
-            let first = match subscribed.entry((type_name, reg.field.as_str())) {
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert(false);
-                    true
-                }
-                std::collections::hash_map::Entry::Occupied(mut e) => {
-                    if !*e.get() {
-                        *e.get_mut() = true;
-                        v.diags.push(
-                            Diagnostic::new(
-                                DiagnosticCode::DuplicateResolver,
-                                "more than one subscribe resolver is registered for this field; register \
-                                 exactly one",
-                            )
-                            .at(format!("{type_name}.{}", reg.field)),
-                        );
-                    }
-                    false
-                }
-            };
-            keep_subscribe_resolvers.push(
-                first
-                    && v.check_root_target(&reg.target, &reg.field)
-                    && v.check_field(type_name, &reg.field)
-                    && v.check_subscription_root(type_name, &reg.field),
-            );
-        }
-
-        // An event resolver needs the field's subscribe resolver.
-        if schema_known {
-            for (reg, kept) in self.fields.iter().zip(keep_fields) {
-                if !*kept || reg.kind != FieldKind::SubscriptionEvent {
-                    continue;
-                }
-                let Some(type_name) = index.root(OperationType::Subscription) else {
-                    continue;
-                };
-                if !subscribed.contains_key(&(type_name, reg.field.as_str())) {
-                    v.missing_subscription_event(
-                        type_name,
-                        &reg.field,
-                        Diagnostic::new(
-                            DiagnosticCode::MissingSubscribeResolver,
-                            "an event resolver is registered but no subscribe resolver creates \
-                             the field's source stream (register one with \
-                             ServerBuilder::subscription)",
-                        )
-                        .at(format!("{type_name}.{}", reg.field)),
-                    );
-                }
-            }
-        }
-
-        (keep_subscribe_resolvers, subscribed)
-    }
-
-    fn verify_types_scalars_and_loaders(
-        &self,
-        v: &mut Verifier<'_>,
-        schema_known: bool,
-        mut static_wiring: Option<&mut StaticWiringState>,
-    ) -> (Vec<bool>, bool, Vec<bool>) {
-        let mut keep_type_resolvers = Vec::with_capacity(self.type_resolvers.len());
-        if !self.type_resolvers.is_empty() {
-            let mut seen_type_resolvers: FastHashSet<&str> =
-                FastHashSet::with_capacity_and_hasher(self.type_resolvers.len(), FnvBuildHasher);
-            for (name, _) in &self.type_resolvers {
-                if !seen_type_resolvers.insert(name.as_str()) {
-                    v.diags.push(
-                        Diagnostic::new(
-                            DiagnosticCode::DuplicateTypeResolver,
-                            "more than one type resolver is registered for this type",
-                        )
-                        .at(name.clone()),
-                    );
-                    keep_type_resolvers.push(false);
-                    continue;
-                }
-                keep_type_resolvers.push(v.check_abstract(name));
-            }
-            if let Some(state) = static_wiring.as_mut() {
-                state
-                    .type_resolvers
-                    .extend(seen_type_resolvers.into_iter().map(str::to_owned));
-            }
-        }
-        let keep_default_type_resolver = if self.default_type_resolvers.is_empty() {
-            false
-        } else {
-            if self.default_type_resolvers.len() > 1 {
-                v.diags.push(Diagnostic::new(
-                    DiagnosticCode::DuplicateTypeResolver,
-                    "more than one default type resolver is registered; register at most one",
-                ));
-            }
-            if let Some(state) = static_wiring {
-                state.has_default_type_resolver = true;
-            }
-            true
-        };
-
-        let mut keep_scalars = vec![false; self.scalars.len()];
-        {
-            let mut scalar_slots: FastHashMap<&str, ScalarSlot> =
-                FastHashMap::with_capacity_and_hasher(self.scalars.len(), FnvBuildHasher);
-            let mut scalar_order: Vec<&str> = Vec::with_capacity(self.scalars.len());
-            for (idx, reg) in self.scalars.iter().enumerate() {
-                match scalar_slots.entry(reg.name.as_str()) {
-                    Entry::Vacant(vacant) => {
-                        scalar_order.push(reg.name.as_str());
-                        vacant.insert(ScalarSlot::first(reg.mode, idx));
-                    }
-                    Entry::Occupied(mut occupied) => {
-                        let slot = *occupied.get();
-                        occupied.insert(scalar_slot_transition(slot, reg.mode, idx));
-                    }
-                }
-            }
-
-            let mut implemented_scalars: FastHashSet<&str> =
-                FastHashSet::with_capacity_and_hasher(scalar_order.len(), FnvBuildHasher);
-            for name in scalar_order {
-                let slot = scalar_slots[name];
-                if matches!(slot, ScalarSlot::Duplicate { .. }) {
-                    v.diags.push(
-                        Diagnostic::new(
-                            DiagnosticCode::DuplicateScalar,
-                            "more than one implementation is registered for this scalar",
-                        )
-                        .at(name.to_owned()),
-                    );
-                }
-                let (mode, idx) = slot.winner();
-                match v.check_scalar(name, mode) {
-                    ScalarCheck::Install => {
-                        keep_scalars[idx] = true;
-                        implemented_scalars.insert(name);
-                    }
-                    ScalarCheck::Skip | ScalarCheck::Reject => {}
-                }
-            }
-            if schema_known && self.requirements.base.scalars {
-                v.check_scalars_implemented(&implemented_scalars);
-            }
-        }
-
-        if !self.loaders.is_empty() {
-            let mut seen_loaders: FastHashSet<&LoaderKey> =
-                FastHashSet::with_capacity_and_hasher(self.loaders.len(), FnvBuildHasher);
-            for factory in &self.loaders {
-                if !seen_loaders.insert(&factory.key) {
-                    v.diags.push(Diagnostic::new(
-                        DiagnosticCode::DuplicateLoader,
-                        format!("dataloader {} is registered more than once", factory.key),
-                    ));
-                }
-            }
-        }
-
-        (
-            keep_type_resolvers,
-            keep_default_type_resolver,
-            keep_scalars,
-        )
-    }
-
-    fn verify_one_entity<'a>(
-        &'a self,
-        type_name: &'a str,
-        make: &EntityMake,
-        seen_entities: &mut FastHashSet<&'a str>,
-        v: &mut Verifier<'_>,
-    ) -> bool {
-        if !seen_entities.insert(type_name) {
+    let mut winning_indices = Vec::with_capacity(scalar_order.len());
+    let mut implemented_scalars: FastHashSet<&str> =
+        FastHashSet::with_capacity_and_hasher(scalar_order.len(), FnvBuildHasher);
+    for name in scalar_order {
+        let slot = scalar_slots[name];
+        if matches!(slot, ScalarSlot::Duplicate { .. }) {
             v.diags.push(
                 Diagnostic::new(
-                    DiagnosticCode::DuplicateEntityResolver,
-                    "more than one entity resolver is registered for this type",
+                    DiagnosticCode::DuplicateScalar,
+                    "more than one implementation is registered for this scalar",
                 )
-                .at(type_name.to_owned()),
+                .at(name.to_owned()),
             );
-            return false;
         }
-        check_entity_loader(type_name, make, &self.loaders, v.diags);
-        let valid_entity = v.check_entity(type_name);
-        let valid_key = !valid_entity
-            || make
-                .key_field()
-                .is_none_or(|field| v.check_entity_key(type_name, field));
-        valid_entity && valid_key
+        let (mode, idx) = slot.winner();
+        match v.check_scalar(name, mode) {
+            ScalarCheck::Install => {
+                winning_indices.push(idx);
+                implemented_scalars.insert(name);
+            }
+            ScalarCheck::Skip | ScalarCheck::Reject => {}
+        }
     }
+    if schema_known && require_scalars {
+        v.check_scalars_implemented(&implemented_scalars);
+    }
+    let mut slots: Vec<Option<InstallScalar>> =
+        scalars.into_iter().map(|r| Some(r.install)).collect();
+    for idx in winning_indices {
+        if let Some(install) = slots[idx].take() {
+            kept_scalars.push(install);
+        }
+    }
+    kept_scalars
+}
 
-    fn verify_entities(
-        &self,
-        v: &mut Verifier<'_>,
-        stage: Stage,
-        static_wiring: Option<&mut StaticWiringState>,
-    ) -> (Vec<bool>, Vec<Vec<bool>>, bool) {
-        let mut keep_entities = Vec::with_capacity(self.entities.len());
-        let mut keep_multi = Vec::with_capacity(self.multi_entities.len());
-        let mut keep_default_entity = false;
-        let has_any = !self.entities.is_empty()
-            || !self.multi_entities.is_empty()
-            || !self.default_entities.is_empty();
-        // Entity registrations without federation fail whatever the schema
-        // contains; with `Federation::Unknown` (an incomplete schema in
-        // `Auto` mode) only their schema-independent checks run.
-        if stage.federation() == Federation::Off && has_any {
-            let mut names: Vec<&str> = self.entities.iter().map(|e| e.type_name.as_str()).collect();
-            for group in &self.multi_entities {
-                names.extend(group.type_names.iter().map(String::as_str));
-            }
-            if !self.default_entities.is_empty() {
-                names.push("<default>");
-            }
-            v.diags.push(Diagnostic::new(
-                DiagnosticCode::FederationDisabled,
-                format!(
-                    "entity resolvers are registered ({}) but the schema is not a federation \
-                     subgraph (link the federation spec with @link, or use FederationMode::Enabled)",
-                    names.join(", ")
-                ),
-            ));
-        } else {
-            let mut seen_entities: FastHashSet<&str> = FastHashSet::with_capacity_and_hasher(
-                self.entities.len() + self.multi_entities.len(),
-                FnvBuildHasher,
-            );
-            for reg in &self.entities {
-                let keep = self.verify_one_entity(&reg.type_name, &reg.make, &mut seen_entities, v);
-                keep_entities.push(keep);
-            }
-            for group in &self.multi_entities {
-                let mut group_keep = Vec::with_capacity(group.type_names.len());
-                for type_name in &group.type_names {
-                    let keep =
-                        self.verify_one_entity(type_name, &group.make, &mut seen_entities, v);
-                    group_keep.push(keep);
-                }
-                keep_multi.push(group_keep);
-            }
-            if !self.default_entities.is_empty() {
-                keep_default_entity = true;
-                if self.default_entities.len() > 1 {
-                    v.diags.push(Diagnostic::new(
-                        DiagnosticCode::DuplicateEntityResolver,
-                        "more than one default entity resolver is registered; register at most one",
-                    ));
-                }
-            }
-            if let Some(state) = static_wiring {
-                state
-                    .entities
-                    .extend(seen_entities.iter().copied().map(str::to_owned));
-                state.has_default_entity_resolver = keep_default_entity;
-            }
-            if self.requirements.base.entity_resolvers && !keep_default_entity {
-                v.check_entities_resolved(&seen_entities);
+fn verify_loaders(loaders: &[LoaderFactory], v: &mut Verifier<'_>) {
+    if !loaders.is_empty() {
+        let mut seen_loaders: FastHashSet<&LoaderKey> =
+            FastHashSet::with_capacity_and_hasher(loaders.len(), FnvBuildHasher);
+        for factory in loaders {
+            if !seen_loaders.insert(&factory.key) {
+                v.diags.push(Diagnostic::new(
+                    DiagnosticCode::DuplicateLoader,
+                    format!("dataloader {} is registered more than once", factory.key),
+                ));
             }
         }
-        (keep_entities, keep_multi, keep_default_entity)
     }
+}
 
-    fn verify_directives(&self, v: &mut Verifier<'_>) -> Vec<bool> {
-        let mut keep_wirings = Vec::with_capacity(self.directives.len());
-        if !self.directives.is_empty() {
-            let mut seen_wirings: FastHashSet<&str> =
-                FastHashSet::with_capacity_and_hasher(self.directives.len(), FnvBuildHasher);
-            for (name, _) in &self.directives {
-                if seen_wirings.insert(name.as_str()) {
-                    keep_wirings.push(true);
-                } else {
-                    keep_wirings.push(false);
-                    v.diags.push(
-                        Diagnostic::new(
-                            DiagnosticCode::DuplicateDirectiveWiring,
-                            "more than one wiring is registered for this directive",
-                        )
-                        .at(format!("@{name}")),
-                    );
-                }
+fn verify_one_entity(
+    type_name: &str,
+    make: &EntityMake,
+    loaders: &[LoaderFactory],
+    seen_entities: &mut FastHashSet<String>,
+    v: &mut Verifier<'_>,
+) -> bool {
+    if !seen_entities.insert(type_name.to_owned()) {
+        v.diags.push(
+            Diagnostic::new(
+                DiagnosticCode::DuplicateEntityResolver,
+                "more than one entity resolver is registered for this type",
+            )
+            .at(type_name.to_owned()),
+        );
+        return false;
+    }
+    check_entity_loader(type_name, make, loaders, v.diags);
+    let valid_entity = v.check_entity(type_name);
+    let valid_key = !valid_entity
+        || make
+            .key_field()
+            .is_none_or(|field| v.check_entity_key(type_name, field));
+    valid_entity && valid_key
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_entities(
+    entities: Vec<super::EntityRegistration>,
+    multi_entities: Vec<MultiEntityRegistration>,
+    default_entities: Vec<EntityMake>,
+    loaders: &[LoaderFactory],
+    require_entity_resolvers: bool,
+    v: &mut Verifier<'_>,
+    stage: Stage,
+    static_wiring: Option<&mut StaticWiringState>,
+) -> (
+    Vec<(String, EntityMake)>,
+    Vec<MultiEntityRegistration>,
+    Option<EntityMake>,
+) {
+    let mut kept_entities = Vec::with_capacity(entities.len());
+    let mut kept_multi = Vec::with_capacity(multi_entities.len());
+    let mut kept_default = None;
+    let has_any =
+        !entities.is_empty() || !multi_entities.is_empty() || !default_entities.is_empty();
+
+    // Entity registrations without federation fail whatever the schema
+    // contains; with `Federation::Unknown` (an incomplete schema in `Auto`
+    // mode) only their schema-independent checks run.
+    if stage.federation() == Federation::Off && has_any {
+        let mut names: Vec<&str> = entities.iter().map(|e| e.type_name.as_str()).collect();
+        for group in &multi_entities {
+            names.extend(group.type_names.iter().map(String::as_str));
+        }
+        if !default_entities.is_empty() {
+            names.push("<default>");
+        }
+        v.diags.push(federation_disabled_diag(
+            "entity resolvers are registered",
+            &names,
+        ));
+    } else {
+        let mut seen_entities: FastHashSet<String> = FastHashSet::with_capacity_and_hasher(
+            entities.len() + multi_entities.len(),
+            FnvBuildHasher,
+        );
+        for reg in entities {
+            if verify_one_entity(&reg.type_name, &reg.make, loaders, &mut seen_entities, v) {
+                kept_entities.push((reg.type_name, reg.make));
             }
         }
-        keep_wirings
+        for group in multi_entities {
+            let valid_names: Vec<String> = group
+                .type_names
+                .into_iter()
+                .filter(|type_name| {
+                    verify_one_entity(type_name, &group.make, loaders, &mut seen_entities, v)
+                })
+                .collect();
+            if !valid_names.is_empty() {
+                kept_multi.push(MultiEntityRegistration {
+                    type_names: valid_names,
+                    make: group.make,
+                });
+            }
+        }
+        if !default_entities.is_empty() {
+            if default_entities.len() > 1 {
+                v.diags.push(Diagnostic::new(
+                    DiagnosticCode::DuplicateEntityResolver,
+                    "more than one default entity resolver is registered; register at most one",
+                ));
+            }
+            kept_default = default_entities.into_iter().next();
+        }
+        if require_entity_resolvers && kept_default.is_none() {
+            v.check_entities_resolved(&seen_entities);
+        }
+        if let Some(state) = static_wiring {
+            state.entities = seen_entities;
+            state.has_default_entity_resolver = kept_default.is_some();
+        }
     }
 
-    fn verify_app_data(&self, v: &mut Verifier<'_>) {
-        if !self.app_types.is_empty() {
-            let mut seen_app: FastHashSet<TypeId> =
-                FastHashSet::with_capacity_and_hasher(self.app_types.len(), FnvBuildHasher);
-            for (id, name) in &self.app_types {
-                if !seen_app.insert(*id) {
-                    v.diags.push(Diagnostic::new(
-                        DiagnosticCode::DuplicateAppData,
-                        format!("application data of type `{name}` is registered more than once"),
-                    ));
-                }
+    (kept_entities, kept_multi, kept_default)
+}
+
+fn verify_directives(
+    directives: Vec<(String, Arc<dyn DirectiveWiring>)>,
+    v: &mut Verifier<'_>,
+) -> Vec<(String, Arc<dyn DirectiveWiring>)> {
+    let mut kept = Vec::with_capacity(directives.len());
+    if !directives.is_empty() {
+        let mut seen: FastHashSet<String> =
+            FastHashSet::with_capacity_and_hasher(directives.len(), FnvBuildHasher);
+        for (name, wiring) in directives {
+            if seen.insert(name.clone()) {
+                kept.push((name, wiring));
+            } else {
+                v.diags.push(
+                    Diagnostic::new(
+                        DiagnosticCode::DuplicateDirectiveWiring,
+                        "more than one wiring is registered for this directive",
+                    )
+                    .at(format!("@{name}")),
+                );
+            }
+        }
+    }
+    kept
+}
+
+fn verify_app_data(app_types: &[(TypeId, &'static str)], v: &mut Verifier<'_>) {
+    if !app_types.is_empty() {
+        let mut seen_app: FastHashSet<TypeId> =
+            FastHashSet::with_capacity_and_hasher(app_types.len(), FnvBuildHasher);
+        for &(id, name) in app_types {
+            if !seen_app.insert(id) {
+                v.diags.push(Diagnostic::new(
+                    DiagnosticCode::DuplicateAppData,
+                    format!("application data of type `{name}` is registered more than once"),
+                ));
             }
         }
     }
@@ -778,8 +1221,7 @@ pub(super) fn check_entity_loader(
                 "the entity resolver uses dataloader {lookup}, which is not \
                  registered (register it with ServerBuilder::loader)"
             )),
-            // Only a named loader can have other types: a typed
-            // key is its type.
+            // Only a named loader can have other types: a typed key is its type.
             Some(registered) if registered != needed => Some(format!(
                 "the entity resolver uses dataloader {lookup} of type `{}`, but \
                  the loader registered under that name has type `{}`",
@@ -931,172 +1373,24 @@ impl<'a> Verifier<'a> {
 
     /// `true` if `type_name.field` is an object field resolvers may target.
     fn check_field(&mut self, type_name: &str, field: &str) -> bool {
-        if !self.known {
-            return true;
-        }
-        let coordinate = || format!("{type_name}.{field}");
-        let query_root = self.index.root(OperationType::Query);
-        if self.federated && is_federation_field(query_root, type_name, field) {
-            self.diags.push(
-                Diagnostic::new(
-                    DiagnosticCode::ReservedField,
-                    "this field is provided by the federation support; register entity \
-                     resolvers with ServerBuilder::entity* instead",
-                )
-                .at(coordinate()),
-            );
-            return false;
-        }
-        let Some(t) = self.index.get(type_name) else {
-            self.diags.push(
-                Diagnostic::new(
-                    DiagnosticCode::UnknownType,
-                    format!(
-                        "the schema has no type \"{type_name}\".{}",
-                        hint(type_name, self.index.type_names())
-                    ),
-                )
-                .at(coordinate()),
-            );
-            return false;
-        };
-        if t.kind != Kind::Object {
-            let mut message = format!(
-                "\"{type_name}\" is {}; field resolvers are registered on object types",
-                t.kind.describe()
-            );
-            if t.kind == Kind::Interface {
-                let implementers: Vec<_> = self.index.implementers(type_name).collect();
-                if !implementers.is_empty() {
-                    let _ = write!(
-                        message,
-                        " (register it on the implementing types: {})",
-                        implementers.join(", ")
-                    );
-                }
-            }
-            self.diags
-                .push(Diagnostic::new(DiagnosticCode::NotAnObjectType, message).at(coordinate()));
-            return false;
-        }
-        if self.index.field(t, field).is_none() {
-            self.diags.push(
-                Diagnostic::new(
-                    DiagnosticCode::UnknownField,
-                    format!(
-                        "type \"{type_name}\" has no field \"{field}\".{}",
-                        hint(
-                            field,
-                            self.index.type_fields(t).map(|f| self.index.field_name(f))
-                        )
-                    ),
-                )
-                .at(coordinate()),
-            );
-            return false;
-        }
-        true
+        !self.known || check_field_on(self.index, self.federated, type_name, field, self.diags)
     }
 
     /// `true` unless a field registration of `kind` contradicts whether
     /// `type_name` is the subscription root.
     fn check_field_kind(&mut self, type_name: &str, field: &str, kind: FieldKind) -> bool {
-        if !self.known {
-            return true;
-        }
-        let on_subscription_root = self.index.root(OperationType::Subscription) == Some(type_name);
-        let (code, message) = match (kind, on_subscription_root) {
-            (FieldKind::Resolver | FieldKind::ListStream, true) => (
-                DiagnosticCode::ResolverOnSubscriptionField,
-                "this is a root subscription field, whose values come from a source stream: \
-                 register a subscribe resolver with ServerBuilder::subscription (and, to map each \
-                 event, ServerBuilder::subscription_event) instead of a field resolver",
-            ),
-            (FieldKind::SubscriptionEvent, false) => (
-                DiagnosticCode::NotASubscriptionField,
-                "event resolvers are registered on root subscription fields; this field is not \
-                 one (register a field resolver instead)",
-            ),
-            _ => return true,
-        };
-        self.diags
-            .push(Diagnostic::new(code, message).at(format!("{type_name}.{field}")));
-        false
+        !self.known || check_field_kind_on(self.index, type_name, field, kind, self.diags)
     }
 
     /// `true` if `type_name.field` (a known object field) is a list field.
     fn check_list(&mut self, type_name: &str, field: &str) -> bool {
-        if !self.known {
-            return true;
-        }
-        let is_list = self
-            .index
-            .get(type_name)
-            .and_then(|t| self.index.field(t, field))
-            .is_some_and(|f| f.is_list);
-        if !is_list {
-            self.diags.push(
-                Diagnostic::new(
-                    DiagnosticCode::NotAListField,
-                    "list-stream resolvers produce the items of a list field; this field's type \
-                     is not a list (register a field resolver instead)",
-                )
-                .at(format!("{type_name}.{field}")),
-            );
-        }
-        is_list
+        !self.known || check_list_on(self.index, type_name, field, self.diags)
     }
 
     /// `true` if `type_name` is the subscription root (where subscribe
     /// resolvers belong).
-    #[deny(clippy::wildcard_enum_match_arm)]
     fn check_subscription_root(&mut self, type_name: &str, field: &str) -> bool {
-        if !self.known {
-            return true;
-        }
-        let primary = match self.index.resolve_root(OperationType::Subscription) {
-            ResolvedRoot::Unset => {
-                self.diags.push(
-                    Diagnostic::new(
-                        DiagnosticCode::NotASubscriptionField,
-                        "subscribe resolvers are registered on root subscription fields, and the \
-                         schema has no subscription root type (register a field resolver instead)",
-                    )
-                    .at(format!("{type_name}.{field}")),
-                );
-                return false;
-            }
-            ResolvedRoot::Valid(root) => PrimaryRoot::Valid(root),
-            ResolvedRoot::Missing(root) => PrimaryRoot::Missing(root),
-            ResolvedRoot::NotObject { name, kind } => PrimaryRoot::NotObject { name, kind },
-            ResolvedRoot::Duplicate {
-                first,
-                duplicate: _,
-            } => first,
-        };
-        let message = match primary {
-            PrimaryRoot::Valid(root) if root == type_name => return true,
-            PrimaryRoot::Valid(root) => format!(
-                "subscribe resolvers are registered on root subscription fields (type \
-                 \"{root}\"); this field is not one (register a field resolver instead)"
-            ),
-            PrimaryRoot::Missing(root) => format!(
-                "subscribe resolvers are registered on root subscription fields, and the schema's \
-                 subscription root type \"{root}\" is not defined (register a field resolver \
-                 instead)"
-            ),
-            PrimaryRoot::NotObject { name, kind } => format!(
-                "subscribe resolvers are registered on root subscription fields, and the schema's \
-                 subscription root type \"{name}\" is {} rather than an object type (register a \
-                 field resolver instead)",
-                kind.describe()
-            ),
-        };
-        self.diags.push(
-            Diagnostic::new(DiagnosticCode::NotASubscriptionField, message)
-                .at(format!("{type_name}.{field}")),
-        );
-        false
+        !self.known || check_subscription_root_on(self.index, type_name, field, self.diags)
     }
 
     fn is_external(&self, f: &crate::sdl::IndexedField) -> bool {
@@ -1112,9 +1406,9 @@ impl<'a> Verifier<'a> {
     fn check_required(
         &mut self,
         req: Requirements,
-        has_resolver: &dyn Fn(&str, &str) -> bool,
-        has_subscribe_resolver: &dyn Fn(&str, &str) -> bool,
-        defaulted: &FastHashSet<(&str, &str)>,
+        seen: &CoordSet,
+        subscribed: &CoordSet,
+        defaulted: &CoordSet,
     ) {
         let query_root = self.index.root(OperationType::Query);
         let subscription_root = self.index.root(OperationType::Subscription);
@@ -1131,7 +1425,7 @@ impl<'a> Verifier<'a> {
                 }
                 for f in self.index.type_fields(t) {
                     let fname = self.index.field_name(f);
-                    if !has_subscribe_resolver(type_name, fname) {
+                    if !subscribed.contains(type_name, fname) {
                         self.missing(
                             Required::SubscribeField {
                                 type_name: type_name.to_owned(),
@@ -1163,8 +1457,8 @@ impl<'a> Verifier<'a> {
                 };
                 let fname = self.index.field_name(f);
                 if (self.federated && is_query_root && matches!(fname, "_service" | "_entities"))
-                    || has_resolver(type_name, fname)
-                    || defaulted.contains(&(type_name, fname))
+                    || seen.contains(type_name, fname)
+                    || defaulted.contains(type_name, fname)
                     || self.is_external(f)
                 {
                     continue;
@@ -1188,38 +1482,7 @@ impl<'a> Verifier<'a> {
     }
 
     fn check_abstract(&mut self, name: &str) -> bool {
-        if !self.known {
-            return true;
-        }
-        match self.index.get(name) {
-            Some(t) if matches!(t.kind, Kind::Interface | Kind::Union) => true,
-            Some(t) => {
-                self.diags.push(
-                    Diagnostic::new(
-                        DiagnosticCode::NotAnAbstractType,
-                        format!(
-                            "\"{name}\" is {}; type resolvers are registered on interfaces and unions",
-                            t.kind.describe()
-                        ),
-                    )
-                    .at(name),
-                );
-                false
-            }
-            None => {
-                self.diags.push(
-                    Diagnostic::new(
-                        DiagnosticCode::UnknownType,
-                        format!(
-                            "the schema has no type \"{name}\".{}",
-                            hint(name, self.index.type_names())
-                        ),
-                    )
-                    .at(name),
-                );
-                false
-            }
-        }
+        !self.known || check_abstract_on(self.index, name, self.diags)
     }
 
     #[deny(clippy::wildcard_enum_match_arm)]
@@ -1307,37 +1570,7 @@ impl<'a> Verifier<'a> {
         let Some(metadata) = self.metadata else {
             return true;
         };
-        match metadata.entity(name) {
-            Some(e) if e.is_resolvable() => true,
-            Some(_) => {
-                self.diags.push(
-                    Diagnostic::new(
-                        DiagnosticCode::NotAnEntityType,
-                        "all of this entity's keys are resolvable: false, so the router never \
-                         sends its representations to this subgraph",
-                    )
-                    .at(name),
-                );
-                false
-            }
-            None => {
-                let what = match self.index.get(name) {
-                    Some(_) => format!("\"{name}\" is not an entity type (it has no @key)"),
-                    None => format!("the schema has no type \"{name}\""),
-                };
-                self.diags.push(
-                    Diagnostic::new(
-                        DiagnosticCode::NotAnEntityType,
-                        format!(
-                            "{what}.{}",
-                            hint(name, metadata.entities.keys().map(String::as_str))
-                        ),
-                    )
-                    .at(name),
-                );
-                false
-            }
-        }
+        check_entity_on(self.index, metadata, name, true, self.diags)
     }
 
     fn check_entity_key(&mut self, type_name: &str, key_field: &str) -> bool {
@@ -1347,12 +1580,12 @@ impl<'a> Verifier<'a> {
         check_entity_key_against_metadata(metadata, type_name, key_field, self.diags)
     }
 
-    fn check_entities_resolved(&mut self, registered: &FastHashSet<&str>) {
+    fn check_entities_resolved(&mut self, registered: &FastHashSet<String>) {
         let Some(metadata) = self.metadata else {
             return;
         };
         for e in metadata.entities.values() {
-            if e.is_resolvable() && !registered.contains(e.name.as_str()) {
+            if e.is_resolvable() && !registered.contains(&e.name) {
                 self.missing(
                     Required::Entity(e.name.clone()),
                     Diagnostic::new(
@@ -1595,7 +1828,6 @@ mod tests {
                 })
         };
 
-        // Single registrations.
         assert_eq!(fold(&[M::IfDeclared]), ScalarSlot::IfDeclared { idx: 0 });
         assert_eq!(fold(&[M::Required]), ScalarSlot::Required { idx: 0 });
 
@@ -1671,7 +1903,6 @@ mod tests {
                 idx: 0,
             }
         );
-        // Long duplicate runs stay Duplicate and keep the first Required.
         assert_eq!(
             fold(&[
                 M::IfDeclared,
