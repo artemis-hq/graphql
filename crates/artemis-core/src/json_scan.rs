@@ -152,6 +152,12 @@ mod avx2 {
         _mm256_movemask_epi8(needs).cast_unsigned()
     }
 
+    /// Whether `bytes` contains any byte requiring JSON escaping, 32 bytes at a
+    /// time with an overlapping tail load.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support AVX2.
     #[target_feature(enable = "avx2")]
     unsafe fn bytes_need_json_escape_avx2(bytes: &[u8]) -> bool {
         debug_assert!(bytes.len() >= WIDTH);
@@ -170,6 +176,12 @@ mod avx2 {
         }
     }
 
+    /// Length of the leading prefix of `bytes` requiring no JSON escaping, 32
+    /// bytes at a time with an overlapping tail load.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support AVX2.
     #[target_feature(enable = "avx2")]
     unsafe fn scan_unescaped_prefix_avx2(bytes: &[u8]) -> usize {
         debug_assert!(bytes.len() >= WIDTH);
@@ -426,7 +438,7 @@ pub(crate) fn scan_unescaped_prefix(bytes: &[u8]) -> usize {
 }
 
 /// Return the index of the first byte at or after `i` that ends a run of plain
-/// JSON string content ([`stops_string`]), or `bytes.len()` (or `i` if
+/// JSON string content (`"`, `\`, or a control character), or `bytes.len()` (or `i` if
 /// `i > bytes.len()`).
 #[inline]
 pub(crate) fn scan_string(bytes: &[u8], i: usize) -> usize {
@@ -439,14 +451,15 @@ pub(crate) fn scan_string(bytes: &[u8], i: usize) -> usize {
     #[cfg(target_arch = "x86_64")]
     {
         const PROBE: usize = 16;
-        if tail.len() >= PROBE + avx2::WIDTH {
-            let head = scan_unescaped_prefix_swar(&tail[..PROBE]);
-            if head < PROBE {
-                return i + head;
-            }
-            return i + PROBE + avx2::scan_unescaped_prefix(&tail[PROBE..]);
+        if tail.len() < PROBE + avx2::WIDTH {
+            return i + scan_unescaped_prefix_swar(tail);
         }
-        return i + scan_unescaped_prefix_swar(tail);
+        let head = scan_unescaped_prefix_swar(&tail[..PROBE]);
+        if head < PROBE {
+            i + head
+        } else {
+            i + PROBE + avx2::scan_unescaped_prefix(&tail[PROBE..])
+        }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -527,6 +540,9 @@ pub(crate) fn try_copy_unescaped(dst: &mut [u8], bytes: &[u8]) -> bool {
 mod tests {
     use super::*;
 
+    /// Start offsets for [`scan_string`] around the chunk widths.
+    const SCAN_OFFSETS: [usize; 6] = [0, 1, 7, 15, 31, 32];
+
     /// Boundary lengths spanning every SWAR (`4`, `8`), NEON (`16`), and
     /// AVX2 (`32`, `PROBE + 32 = 48`) chunk & tail transition.
     fn boundary_lengths() -> Vec<usize> {
@@ -536,6 +552,26 @@ mod tests {
         lens.extend(95..=97);
         lens.extend(127..=129);
         lens
+    }
+
+    /// Every kernel must stop at `at`, the first stop byte of `bytes`.
+    fn assert_first_stop(bytes: &[u8], at: usize, dst: &mut [u8]) {
+        assert!(bytes_need_json_escape(bytes), "{bytes:x?}");
+        assert_eq!(scan_unescaped_prefix(bytes), at, "{bytes:x?}");
+        assert_eq!(scan_unescaped_prefix_swar(bytes), at, "{bytes:x?}");
+        if bytes.len() >= 8 {
+            assert!(bytes_need_json_escape_swar(bytes), "{bytes:x?}");
+        }
+        assert!(!try_copy_unescaped(dst, bytes), "{bytes:x?}");
+        for from in SCAN_OFFSETS {
+            if from <= at {
+                assert_eq!(scan_string(bytes, from), at, "from {from}: {bytes:x?}");
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(found) = avx2::test_kernels(bytes) {
+            assert_eq!(found, (true, at), "{bytes:x?}");
+        }
     }
 
     #[test]
@@ -557,7 +593,6 @@ mod tests {
         let mut dst = vec![0u8; max_len];
 
         // 1. Every non-stop byte across every boundary length & alignment offset.
-        let offsets = [0usize, 1, 7, 15, 31, 32];
         for byte in 0u8..=255 {
             if stops_string(byte) {
                 continue;
@@ -571,7 +606,7 @@ mod tests {
                 dst[..len].fill(byte ^ 0xFF);
                 assert!(try_copy_unescaped(&mut dst[..len], slice));
                 assert_eq!(&dst[..len], slice);
-                for from in offsets {
+                for from in SCAN_OFFSETS {
                     if from <= len {
                         assert_eq!(scan_string(slice, from), len);
                     }
@@ -580,8 +615,9 @@ mod tests {
         }
 
         // 2. Mixed filler (ASCII + 0x7F + 0x80 + 0xFF) with every stop byte at
-        //    every position 0..len across all boundary lengths, plus a trailing
-        //    `"` so the earliest stop must always win across chunk boundaries.
+        //    every position 0..len across all boundary lengths: alone, so a
+        //    kernel that skips a lane is caught, and with a trailing `"`, so
+        //    the earliest stop must win across chunk boundaries.
         let all_stops: Vec<u8> = (0x00..=0x1F).chain(*b"\"\\").collect();
         let pattern = [b'a', 0x7F, 0x80, 0xFF];
         for (idx, slot) in src.iter_mut().enumerate() {
@@ -591,34 +627,17 @@ mod tests {
             assert!(!bytes_need_json_escape(&src[..len]));
             assert_eq!(scan_unescaped_prefix(&src[..len]), len);
             for at in 0..len {
-                let saved_at = src[at];
-                let has_later = at + 1 < len;
-                let saved_last = src[len - 1];
-                if has_later {
-                    src[len - 1] = b'"';
-                }
+                let filler = src[at];
                 for &stop in &all_stops {
                     src[at] = stop;
-                    let slice = &src[..len];
-                    assert!(bytes_need_json_escape(slice));
-                    assert_eq!(scan_unescaped_prefix(slice), at);
-                    assert_eq!(scan_unescaped_prefix_swar(slice), at);
-                    assert!(!try_copy_unescaped(&mut dst[..len], slice));
-                    for from in offsets {
-                        if from <= at {
-                            assert_eq!(scan_string(slice, from), at);
-                        }
-                    }
-                    #[cfg(target_arch = "x86_64")]
-                    if let Some((avx2_needs, avx2_prefix)) = avx2::test_kernels(slice) {
-                        assert_eq!(avx2_needs, bytes_need_json_escape_swar(slice));
-                        assert_eq!(avx2_prefix, scan_unescaped_prefix_swar(slice));
+                    assert_first_stop(&src[..len], at, &mut dst[..len]);
+                    if at + 1 < len {
+                        let last = std::mem::replace(&mut src[len - 1], b'"');
+                        assert_first_stop(&src[..len], at, &mut dst[..len]);
+                        src[len - 1] = last;
                     }
                 }
-                src[at] = saved_at;
-                if has_later {
-                    src[len - 1] = saved_last;
-                }
+                src[at] = filler;
             }
         }
     }

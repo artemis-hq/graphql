@@ -5,18 +5,7 @@
 mod owned_resolve_context_tests {
     use artemis_core::*;
     use artemis_core::{ExecutionRequest, SchemaBuilder, execute};
-    #[allow(unused_imports)]
-    use std::any::Any;
-    #[allow(unused_imports)]
-    use std::borrow::Cow;
-    #[allow(unused_imports)]
-    use std::future::Future;
-    #[allow(unused_imports)]
-    use std::pin::Pin;
-    #[allow(unused_imports)]
     use std::sync::Arc;
-    #[allow(unused_imports)]
-    use std::task::{Context, Poll};
 
     struct InspectOwnedResolver;
 
@@ -230,18 +219,7 @@ mod owned_resolve_context_tests {
 
 mod request_data_tests {
     use artemis_core::*;
-    #[allow(unused_imports)]
-    use std::any::Any;
-    #[allow(unused_imports)]
-    use std::borrow::Cow;
-    #[allow(unused_imports)]
-    use std::future::Future;
-    #[allow(unused_imports)]
-    use std::pin::Pin;
-    #[allow(unused_imports)]
     use std::sync::Arc;
-    #[allow(unused_imports)]
-    use std::task::{Context, Poll};
 
     #[derive(Debug, PartialEq, Eq)]
     struct Svc(u32);
@@ -358,18 +336,8 @@ mod request_data_tests {
 mod parent_downcast_tests {
     use artemis_core::*;
     use artemis_core::{ExecutionRequest, SchemaBuilder, execute};
-    #[allow(unused_imports)]
     use std::any::Any;
-    #[allow(unused_imports)]
-    use std::borrow::Cow;
-    #[allow(unused_imports)]
-    use std::future::Future;
-    #[allow(unused_imports)]
-    use std::pin::Pin;
-    #[allow(unused_imports)]
     use std::sync::Arc;
-    #[allow(unused_imports)]
-    use std::task::{Context, Poll};
 
     #[derive(Debug, PartialEq, Eq)]
     struct ParentA {
@@ -673,18 +641,7 @@ mod sync_field_resolver_tests {
 
     use artemis_core::*;
     use artemis_core::{ExecutionRequest, SchemaBuilder, execute};
-    #[allow(unused_imports)]
-    use std::any::Any;
-    #[allow(unused_imports)]
-    use std::borrow::Cow;
-    #[allow(unused_imports)]
-    use std::future::Future;
-    #[allow(unused_imports)]
-    use std::pin::Pin;
-    #[allow(unused_imports)]
     use std::sync::Arc;
-    #[allow(unused_imports)]
-    use std::task::{Context, Poll};
 
     #[derive(Debug)]
     struct PrefixSyncResolver {
@@ -861,18 +818,8 @@ mod detached_core_field_resolver_tests {
 
     use artemis_core::*;
     use artemis_core::{ExecutionRequest, SchemaBuilder, execute};
-    #[allow(unused_imports)]
-    use std::any::Any;
-    #[allow(unused_imports)]
-    use std::borrow::Cow;
-    #[allow(unused_imports)]
     use std::future::Future;
-    #[allow(unused_imports)]
-    use std::pin::Pin;
-    #[allow(unused_imports)]
     use std::sync::Arc;
-    #[allow(unused_imports)]
-    use std::task::{Context, Poll};
 
     #[derive(Debug)]
     struct HybridDetachedResolver {
@@ -1416,19 +1363,10 @@ mod detached_core_field_resolver_tests {
 mod default_type_resolver_tests {
     use artemis_core::*;
     use artemis_core::{ExecutionRequest, SchemaBuilder, execute};
-    #[allow(unused_imports)]
     use std::any::Any;
-    #[allow(unused_imports)]
     use std::borrow::Cow;
-    #[allow(unused_imports)]
-    use std::future::Future;
-    #[allow(unused_imports)]
-    use std::pin::Pin;
-    #[allow(unused_imports)]
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    #[allow(unused_imports)]
-    use std::task::{Context, Poll};
 
     struct BorrowingKindResolver {
         field: &'static str,

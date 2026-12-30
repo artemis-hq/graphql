@@ -2790,6 +2790,48 @@ mod resolve_future_state_tests {
     }
 
     #[test]
+    fn resolve_future_and_step_debug_is_phase_only() {
+        let mut cx = Context::from_waker(Waker::noop());
+
+        // Ready (Ok and Err) must print only the phase, never payload secrets.
+        let mut ready_ok = ResolveFuture::ok(Value::from("secret-value"));
+        assert_eq!(format!("{ready_ok:?}"), "ResolveFuture(Ready)");
+        let _ = Pin::new(&mut ready_ok).poll(&mut cx);
+        assert_eq!(format!("{ready_ok:?}"), "ResolveFuture(Done)");
+
+        let ready_err = ResolveFuture::err(FieldError::new("secret-error"));
+        assert_eq!(format!("{ready_err:?}"), "ResolveFuture(Ready)");
+        assert_eq!(format!("{:?}", ready_err.into_step()), "Ready(..)");
+
+        // Pending before poll, after Pending yield, and after completion.
+        let mut pending = ResolveFuture::pending(CountingFuture {
+            polls: Arc::new(AtomicUsize::new(0)),
+            dropped: Arc::new(AtomicBool::new(false)),
+            mode: CountingMode::ReadyOnPoll(2),
+        });
+        assert_eq!(format!("{pending:?}"), "ResolveFuture(Pending)");
+        assert!(Pin::new(&mut pending).poll(&mut cx).is_pending());
+        assert_eq!(format!("{pending:?}"), "ResolveFuture(Pending)");
+        assert!(Pin::new(&mut pending).poll(&mut cx).is_ready());
+        assert_eq!(format!("{pending:?}"), "ResolveFuture(Done)");
+
+        // Pending after inner panic transitions to Done.
+        let mut panicking = panicking_pending();
+        assert_eq!(format!("{panicking:?}"), "ResolveFuture(Pending)");
+        assert!(catch_unwind(AssertUnwindSafe(|| Pin::new(&mut panicking).poll(&mut cx))).is_err());
+        assert_eq!(format!("{panicking:?}"), "ResolveFuture(Done)");
+
+        // ResolveStep::Pending prints phase-only placeholder.
+        let step_pending = ResolveFuture::pending(CountingFuture {
+            polls: Arc::new(AtomicUsize::new(0)),
+            dropped: Arc::new(AtomicBool::new(false)),
+            mode: CountingMode::ReadyOnPoll(1),
+        })
+        .into_step();
+        assert_eq!(format!("{step_pending:?}"), "Pending(..)");
+    }
+
+    #[test]
     fn repolling_ready_resolve_future_panics_instead_of_fabricating_null() {
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);

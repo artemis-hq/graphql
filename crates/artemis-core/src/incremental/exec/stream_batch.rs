@@ -66,7 +66,6 @@ pub(super) fn canonicalize_single_item_local(
         .map(|tree| vec![Some(tree)])
 }
 
-// ---------------------------------------------------------------------------
 /// How a stream batch ended.
 pub(crate) enum BatchEnd<'a> {
     /// More items may follow: carries the live [`StreamRecord`] back to the

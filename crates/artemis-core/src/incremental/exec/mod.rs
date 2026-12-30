@@ -172,7 +172,6 @@ pub(crate) struct GroupRecord<'a> {
     pub(crate) defer_map: DeferMap,
 }
 
-/// Where a stream's remaining items come from.
 /// A stream discovered by a unit: a `@stream` list field past its
 /// `initialCount`.
 pub(crate) struct StreamRecord<'a> {
@@ -234,11 +233,12 @@ impl<'a> Unit<'a> {
     }
 
     fn with_kind(op: &'a OpCtx<'a>, is_followup: bool) -> Self {
-        let execution_id = if op.execute_instrumentations.is_empty() && !op.has_field_hooks() {
-            ExecutionId::NONE
-        } else {
-            ExecutionId::next()
-        };
+        let execution_id =
+            if op.execute_instrumentations.is_empty() && op.field_instrumentations.is_empty() {
+                ExecutionId::NONE
+            } else {
+                ExecutionId::next()
+            };
         Self {
             op,
             ctx: ExecCtx {
@@ -427,6 +427,13 @@ pub(super) const fn null_or_bubble(field_def: &FieldDef) -> FieldOutcome {
     }
 }
 
+/// Outcome of one incremental execution unit (`run_initial`, `start_group_step`,
+/// `start_stream_batch`, and their async runners).
+///
+/// Mirrors [`ExecuteOutcome`] across both instrumented and uninstrumented
+/// incremental units so [`publish`](super::publisher::publish) never treats an
+/// aborted unit as completed work and never discards a committed terminal unit
+/// into a timeout response.
 pub(crate) enum UnitOutcome<T> {
     /// The unit committed before cancellation (and ran `on_execute_end` if
     /// `EXECUTE` instrumentation was active).

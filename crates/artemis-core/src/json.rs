@@ -42,6 +42,7 @@
 use std::borrow::Cow;
 use std::fmt;
 
+use crate::json_scan::scan_string;
 use crate::map::OrderedMap;
 use crate::value::Value;
 
@@ -677,8 +678,6 @@ impl<'a> Parser<'a> {
 const MAX_EXACT_INT: u64 = 1 << 53;
 
 /// 10^0 ..= 10^22, the powers of ten that are exact doubles.
-use crate::json_scan::scan_string;
-
 const POWERS_OF_TEN: [f64; 23] = [
     1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
     1e17, 1e18, 1e19, 1e20, 1e21, 1e22,

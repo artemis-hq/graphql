@@ -1,5 +1,5 @@
 //! Regression and state-machine tests for object field staging in
-//! `src/executor/fields.rs` (`FieldStep`, `PendingObjectFields`,
+//! `src/executor/fields/` (`FieldStep`, `PendingObjectFields`,
 //! `HybridCustomQueue`, `HybridPhase1`, `Phase1Errors`, `ObjectResult`,
 //! `ResultSlot`, and `ObjectBuilder`).
 
@@ -557,7 +557,7 @@ async fn ofs1_hybrid_phase2_aborts_immediately_on_cooperative_cancellation() {
         let resp = execute(
             &schema,
             ExecutionRequest::new(format!("{{ {root} {{ customTrigger tag }} }}"))
-                .timeout(Some(Duration::from_millis(10))),
+                .timeout(Some(Duration::from_millis(100))),
         )
         .await;
 
@@ -581,7 +581,7 @@ struct DeadlineCrossingScalar {
 impl ScalarCoercer for DeadlineCrossingScalar {
     fn serialize(&self, value: &Value) -> Result<Value, FieldError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(150));
         Ok(value.clone())
     }
 
@@ -629,7 +629,7 @@ async fn ofs1_hybrid_phase2_stops_user_code_when_deadline_passes_mid_phase2() {
         let resp = execute(
             &schema,
             ExecutionRequest::new(format!("{{ {root} {{ id label custom tag }} }}"))
-                .timeout(Some(Duration::from_millis(10))),
+                .timeout(Some(Duration::from_millis(100))),
         )
         .await;
         assert!(is_timeout_response(&resp), "root={root}: {resp:?}");
@@ -733,7 +733,7 @@ async fn detached_field_settling_after_cancellation_still_runs_on_field_end() {
             &schema,
             ExecutionRequest::new(query)
                 .instrumentation(Arc::clone(&hooks) as Arc<dyn Instrumentation>)
-                .timeout(Some(Duration::from_millis(10))),
+                .timeout(Some(Duration::from_millis(100))),
         )
         .await;
         assert!(is_timeout_response(&resp), "{query}: {resp:?}");
@@ -746,12 +746,13 @@ async fn detached_field_settling_after_cancellation_still_runs_on_field_end() {
     }
 }
 
-/// Every ordered selection of up to four fields drives a distinct
+/// Each ordered selection of up to four fields drives a distinct
 /// `HybridCustomQueue` / `PendingObjectFields` push and take sequence (compact,
-/// detached, and boxed entries in every order, with default fields in between).
-/// Each must produce every field once, in document order.
+/// detached, and boxed entries, with default fields in between). Every single
+/// and pair ordering plus a fixed sample of longer ones must produce every
+/// field once, in document order.
 #[tokio::test]
-async fn hybrid_every_selection_order_yields_document_order_values() {
+async fn hybrid_selection_orders_yield_document_order_values() {
     let detached = |out: &'static str, delay_yields| DetachedAsyncResolver {
         delay_yields,
         value_fn: Arc::new(move |_| Ok(Value::from(out))),

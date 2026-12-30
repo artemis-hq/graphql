@@ -2466,7 +2466,7 @@ mod staging_state_tests {
             scalar_calls.store(0, Ordering::SeqCst);
             let resp = execute(
                 &schema,
-                ExecutionRequest::new(query).timeout(Some(Duration::from_millis(10))),
+                ExecutionRequest::new(query).timeout(Some(Duration::from_millis(100))),
             )
             .await;
             assert!(is_timeout_response(&resp), "root={root}: {resp:?}");

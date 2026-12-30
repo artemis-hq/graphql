@@ -7,6 +7,9 @@ use std::sync::Arc;
 
 use artemis_parser as ast;
 
+use crate::json_scan::{
+    JSON_ESCAPE, bytes_need_json_escape, scan_unescaped_prefix, try_copy_unescaped,
+};
 use crate::map::OrderedMap;
 
 /// A single field value read from a [`TypedObject`] by GraphQL field name.
@@ -562,10 +565,6 @@ const DEC_DIGITS_LUT: &[u8; 200] = b"\
     4041424344454647484950515253545556575859\
     6061626364656667686970717273747576777879\
     8081828384858687888990919293949596979899";
-
-use crate::json_scan::{
-    JSON_ESCAPE, bytes_need_json_escape, scan_unescaped_prefix, try_copy_unescaped,
-};
 
 const JSON_STAGE_CAP: usize = 2048;
 

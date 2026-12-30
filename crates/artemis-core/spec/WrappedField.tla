@@ -17,11 +17,10 @@
 \*   - `crates/artemis-core/src/executor/complete.rs`:
 \*     `complete_abstract_list_step`
 \*
-\* Transition tables pinned row-for-row by Rust unit tests:
+\* Transition tables mirrored row-for-row in Rust:
 \*   - `NextFieldDispatch(rem, cbs, maySusp)` <-> `next_field_dispatch`
-\*     (`instrumentation::runners::tests::next_field_dispatch_agrees_with_spec_on_every_triple`)
+\*     (pinned by `instrumentation::runners::tests::next_field_dispatch_agrees_with_spec_on_every_triple`)
 \*   - `WrappedListTransition(p, ev)` <-> `wrapped_list_transition`
-\*     (`executor::wrapped::tests::wrapped_list_transition_agrees_with_spec_on_every_pair`)
 \*
 \* The pre-fix model (git history) violated
 \* `NoUnpolledInnerStartLeak` (WF-1), `NoWrappedListSyncWorkWhenCancelled` (WF-2),

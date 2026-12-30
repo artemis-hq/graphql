@@ -4,7 +4,7 @@
 \* handoff (`HybridCustomQueue` + RAII `Phase1Errors`) in `crates/artemis-core`:
 \*   - `src/executor/wrapped.rs`:
 \*     `ObjectResult` (`Building` | `Bubbled`), `ResultSlot` (`Active` | `Discarded`)
-\*   - `src/executor/fields.rs`:
+\*   - `src/executor/fields/`:
 \*     `FieldStep`, `BubbleState`, `ObjectBuilder`,
 \*     `PendingFieldsPhase`, `PendingFieldsEvent`, `PendingFieldsAction`,
 \*     `pending_fields_transition`, `PendingObjectFields`,
@@ -29,8 +29,8 @@
 \*   - `src/executor/stream_items.rs`:
 \*     `complete_stream_items_inner`, `delegate_field_step`
 \*
-\* Transition tables pinned row-for-row by Rust unit tests in
-\* `executor::fields::staging_state_tests`:
+\* Transition tables mirrored row-for-row in `src/executor/fields/staging.rs`
+\* (behaviour tested in `executor::fields::staging::staging_state_tests`):
 \*   - `PendingFieldsTransition(p, ev)` <-> `pending_fields_transition` (8/8 pairs)
 \*   - `HybridQueueTransition(p, ev)`   <-> `hybrid_queue_transition`   (30/30 pairs)
 \*   - `HybridExecTransition(p, ev)`    <-> `hybrid_exec_transition`    (35/35 pairs)

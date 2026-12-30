@@ -308,8 +308,8 @@ pub(crate) enum WrappedListAction {
 
 /// Pure transition table of wrapped object-list execution (`spec/WrappedField.tla`).
 ///
-/// Pinned on all 36 `(WrappedListPhase, WrappedListEvent)` pairs by
-/// `executor::wrapped::tests::wrapped_list_transition_agrees_with_spec_on_every_pair`.
+/// Mirrors all 36 `(WrappedListPhase, WrappedListEvent)` pairs of
+/// `WrappedListTransition(p, ev)`.
 #[deny(clippy::wildcard_enum_match_arm)]
 #[inline]
 pub(crate) const fn wrapped_list_transition(

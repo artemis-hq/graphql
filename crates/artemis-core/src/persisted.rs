@@ -1020,9 +1020,10 @@ fn strip_sha256_prefix(id: &str) -> Option<&str> {
 }
 
 // ---------------------------------------------------------------------------
-// Explicit mode & pure decision / lifecycle transition tables
-// (model-checked in `spec/PersistedOperations.tla`; `persisted::state_machine_tests`
-// pins `decide_request_plan` on every row).
+// Explicit mode & pure lifecycle transition tables (model-checked in
+// `spec/PersistedOperations.tla`). The request decision itself is
+// `PersistedOperations::decide_parts` / `resolve_registration`, checked on
+// every request shape by `persisted::state_machine_tests`.
 // ---------------------------------------------------------------------------
 
 /// Explicit operational mode of [`PersistedOperations`], replacing the old
@@ -1039,16 +1040,16 @@ enum PersistedMode {
     },
 }
 
-impl PersistedMode {
-    #[inline]
-    const fn label(&self) -> &'static str {
-        match self {
+/// Prints the variant name only; stores and caches are not `Debug`.
+impl fmt::Debug for PersistedMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
             Self::ApqOnly(_) => "ApqOnly",
             Self::ApqNotSupported => "ApqNotSupported",
             Self::TrustedAllowList(_) => "TrustedAllowList",
             Self::TrustedPermissive(_) => "TrustedPermissive",
             Self::TrustedPermissiveWithApq { .. } => "TrustedPermissiveWithApq",
-        }
+        })
     }
 }
 
@@ -1287,7 +1288,7 @@ pub struct PersistedOperations {
 impl fmt::Debug for PersistedOperations {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PersistedOperations")
-            .field("mode", &self.mode.label())
+            .field("mode", &self.mode)
             .finish_non_exhaustive()
     }
 }
@@ -1991,5 +1992,206 @@ mod arc_unwrap_tests {
         assert_eq!(Arc::as_ptr(&stored_dyn).cast::<()>(), dyn_ptr);
         assert_eq!(Arc::strong_count(&concrete), 2);
         assert_eq!(Arc::strong_count(&dyn_arc), 2);
+    }
+}
+
+#[cfg(test)]
+mod state_machine_tests {
+    use super::*;
+
+    const QUERY: &str = "{ a }";
+
+    /// What [`PersistedOperations::decide_parts`] decided, without payloads.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Outcome {
+        Continue,
+        Reject(PersistedRejection),
+        /// Run the cold manifest entry's body and warm its slot.
+        RunManifest,
+        /// Run the sent query, then warm the manifest slot it matches.
+        WarmManifest,
+        /// Run the sent query, then register it for APQ.
+        RegisterApq,
+    }
+
+    fn outcome(action: StartAction) -> Outcome {
+        use PersistedRejection as R;
+        match action {
+            StartAction::Continue => Outcome::Continue,
+            StartAction::Respond(resp) => {
+                let json = resp.to_json_string();
+                let rejection = [
+                    R::NotSupported,
+                    R::Only,
+                    R::AmbiguousId,
+                    R::CannotSendIdAndBody,
+                    R::UnsupportedVersion,
+                    R::HashMismatch,
+                    R::NotFound,
+                    R::NotInList,
+                ]
+                .into_iter()
+                .find(|r| r.into_response().to_json_string() == json);
+                Outcome::Reject(rejection.expect("a known rejection"))
+            }
+            StartAction::SetQueryAndState {
+                query,
+                state: Some(PersistedState::PendingManifestCache { .. }),
+            } => {
+                assert_eq!(&*query, QUERY);
+                Outcome::RunManifest
+            }
+            StartAction::SetState(PersistedState::PendingManifestCache { .. }) => {
+                Outcome::WarmManifest
+            }
+            StartAction::SetState(PersistedState::PendingApqRegister(_)) => Outcome::RegisterApq,
+            StartAction::ValidatedManifestHit { .. }
+            | StartAction::ValidatedDocHit(_)
+            | StartAction::SetState(_)
+            | StartAction::SetQueryAndState { .. } => {
+                panic!("no store or cache holds a validated document in this test")
+            }
+        }
+    }
+
+    fn pq_ext(version: i64, id: Option<&str>) -> OrderedMap<String, Value> {
+        let mut pq = OrderedMap::new();
+        pq.insert("version".to_owned(), Value::Int(version));
+        if let Some(id) = id {
+            pq.insert("sha256Hash".to_owned(), Value::from(id));
+        }
+        let mut ext = OrderedMap::new();
+        ext.insert("persistedQuery".to_owned(), Value::Object(pq));
+        ext
+    }
+
+    /// `DecideRequestPlan` in `spec/PersistedOperations.tla`: 5 modes x query x
+    /// `documentId` x `extensions.persistedQuery` = 80 rows, on a cold manifest
+    /// holding `QUERY` and an empty APQ cache.
+    #[test]
+    fn decide_parts_matches_the_spec_on_every_request_shape() {
+        use Outcome::{Continue, RegisterApq, Reject, RunManifest, WarmManifest};
+        use PersistedRejection as R;
+
+        const AMBIGUOUS: Outcome = Reject(R::AmbiguousId);
+        const BODY: Outcome = Reject(R::CannotSendIdAndBody);
+        const MISMATCH: Outcome = Reject(R::HashMismatch);
+        const MISSING: Outcome = Reject(R::NotFound);
+        const ONLY: Outcome = Reject(R::Only);
+        const UNLISTED: Outcome = Reject(R::NotInList);
+        const UNSUPPORTED: Outcome = Reject(R::NotSupported);
+        const VERSION: Outcome = Reject(R::UnsupportedVersion);
+
+        let manifest = || OperationManifest::new().hashed_operation(QUERY);
+        // Rows: nothing, query, documentId, both. Columns: `persistedQuery`
+        // absent, version 1, another version, malformed.
+        let table = [
+            (
+                PersistedOperations::apq_not_supported(),
+                "ApqNotSupported",
+                [
+                    [Continue, UNSUPPORTED, UNSUPPORTED, UNSUPPORTED],
+                    [Continue, UNSUPPORTED, UNSUPPORTED, UNSUPPORTED],
+                    [UNSUPPORTED; 4],
+                    [UNSUPPORTED; 4],
+                ],
+            ),
+            (
+                PersistedOperations::trusted(TrustedOperationsConfig::allow_list(manifest())),
+                "TrustedAllowList",
+                [
+                    [ONLY, RunManifest, VERSION, UNLISTED],
+                    [ONLY; 4],
+                    [RunManifest, AMBIGUOUS, AMBIGUOUS, AMBIGUOUS],
+                    [ONLY; 4],
+                ],
+            ),
+            (
+                PersistedOperations::apq(ApqConfig::new()),
+                "ApqOnly",
+                [
+                    [Continue, MISSING, VERSION, MISSING],
+                    [Continue, RegisterApq, VERSION, MISMATCH],
+                    [UNSUPPORTED, AMBIGUOUS, AMBIGUOUS, AMBIGUOUS],
+                    [BODY, AMBIGUOUS, AMBIGUOUS, AMBIGUOUS],
+                ],
+            ),
+            (
+                PersistedOperations::trusted(TrustedOperationsConfig::permissive(manifest())),
+                "TrustedPermissive",
+                [
+                    [Continue, RunManifest, VERSION, UNLISTED],
+                    [Continue, BODY, VERSION, BODY],
+                    [RunManifest, AMBIGUOUS, AMBIGUOUS, AMBIGUOUS],
+                    [BODY, AMBIGUOUS, AMBIGUOUS, AMBIGUOUS],
+                ],
+            ),
+            (
+                PersistedOperations::trusted_and_apq(
+                    TrustedOperationsConfig::permissive(manifest()),
+                    ApqConfig::new(),
+                )
+                .unwrap(),
+                "TrustedPermissiveWithApq",
+                [
+                    [Continue, RunManifest, VERSION, MISSING],
+                    [Continue, WarmManifest, VERSION, MISMATCH],
+                    [RunManifest, AMBIGUOUS, AMBIGUOUS, AMBIGUOUS],
+                    [BODY, AMBIGUOUS, AMBIGUOUS, AMBIGUOUS],
+                ],
+            ),
+        ];
+
+        let id = sha256_hex(QUERY.as_bytes());
+        let extensions = [
+            OrderedMap::new(),
+            pq_ext(APQ_VERSION, Some(&id)),
+            pq_ext(APQ_VERSION + 1, Some(&id)),
+            pq_ext(APQ_VERSION, None),
+        ];
+        for (persisted, mode, rows) in table {
+            assert_eq!(
+                format!("{persisted:?}"),
+                format!("PersistedOperations {{ mode: {mode}, .. }}")
+            );
+            for (row, expected) in rows.into_iter().enumerate() {
+                let query = if row & 1 == 0 { "" } else { QUERY };
+                let document_id = (row & 2 != 0).then_some(id.as_str());
+                for (column, (ext, expected)) in extensions.iter().zip(expected).enumerate() {
+                    assert_eq!(
+                        outcome(persisted.decide_parts(query, document_id, ext)),
+                        expected,
+                        "{mode}, row {row}, column {column}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The registration order of `ResolveRegistrationPlan` in
+    /// `spec/PersistedOperations.tla` that the shape table does not reach.
+    #[test]
+    fn registration_checks_the_hash_before_any_cache() {
+        let apq = PersistedOperations::apq(ApqConfig::new());
+        let id = sha256_hex(QUERY.as_bytes());
+        let doc = Arc::new(ast::parse(QUERY).into_result().unwrap());
+        let digest = decode_hex(&id).unwrap();
+        assert!(
+            apq.apq_cache()
+                .unwrap()
+                .insert_by_sha256(digest, QUERY.len(), doc)
+        );
+
+        let ext = pq_ext(APQ_VERSION, Some(&id));
+        assert!(matches!(
+            apq.decide_parts(QUERY, None, &ext),
+            StartAction::ValidatedDocHit(_)
+        ));
+        for (query, id) in [("{ b }", id.as_str()), (QUERY, "not-hex")] {
+            assert_eq!(
+                outcome(apq.decide_parts(query, None, &pq_ext(APQ_VERSION, Some(id)))),
+                Outcome::Reject(PersistedRejection::HashMismatch)
+            );
+        }
     }
 }

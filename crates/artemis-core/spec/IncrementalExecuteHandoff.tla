@@ -2,7 +2,7 @@
 \* Explicit single-owner state machine for the `Vec<NewRecord>` handoff and
 \* response/data reconciliation across `run_execute_chain(...).await` in
 \* `run_initial` and `run_group_instrumented`
-\* (`crates/artemis-core/src/incremental/exec.rs` and `publisher.rs`):
+\* (`crates/artemis-core/src/incremental/exec/` and `publisher.rs`):
 \*   - `ExecuteUnitKind`, `ExecuteHandoffPhase`, `ExecuteResponseDataKind`,
 \*     `ExecuteHandoffEvent`, `ExecuteHandoffAction`
 \*   - `execute_handoff_transition` (28-pair table over
@@ -31,7 +31,7 @@ ObjectDataShapes == {
 DataKindOf(d) ==
     IF d \in ObjectDataShapes THEN "Object" ELSE "NonObject"
 
-\* Ground-truth reachability (`record_reachable` in `exec.rs`):
+\* Ground-truth reachability (`record_reachable` in `exec/`):
 \*   - Fragment/Group targets MUST resolve to `Value::Object`
 \*   - Stream targets MUST resolve to `Value::List`
 IsRecordReachable(dataShape, rec) ==
@@ -57,7 +57,7 @@ AllBodyRecordSets == {
 }
 
 \* ---------------------------------------------------------------------------
-\* EXPLICIT TRANSITION TABLE: execute_handoff_transition (exec.rs)
+\* EXPLICIT TRANSITION TABLE: execute_handoff_transition (exec/)
 \* Exact 28-pair table over (ExecuteHandoffPhase, ExecuteHandoffEvent).
 \* Event encoding:
 \*   "BodyStart"

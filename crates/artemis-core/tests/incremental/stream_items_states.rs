@@ -1,6 +1,6 @@
 //! Failing-then-passing reproduction tests for implicit state machine #12
 //! (`DetachedListAndObjectWork`: `executor/stream_items.rs`,
-//! `executor/complete.rs`, and `executor/fields.rs`).
+//! `executor/complete.rs`, and `executor/fields/`).
 //!
 //! Covers:
 //! 1. `ManyDetached` mixed error-ordering divergence on streamed list items vs

@@ -12,6 +12,16 @@ use super::stream_batch::{
 };
 use super::{NewRecord, StreamRecord, filter_reachable_records};
 
+/// Where a stream's remaining items come from.
+///
+/// Canonical invariants enforced by [`split_sync_list`](super::split_sync_list)
+/// and [`stream_split_plan`]:
+/// - `Empty`: zero remaining sync items (e.g. `items.len() == initial_count`).
+/// - `Sync(values)`: `!values.is_empty()` and no remaining item has a
+///   per-item [`LocalContextTree`].
+/// - `SyncScoped { values, locals }`: `!values.is_empty()`,
+///   `locals.len() <= values.len()`, and at least one entry in `locals` is
+///   `Some(tree)` where `tree` is canonical (non-noop).
 /// - `Async(stream)`: live async [`ItemStream`].
 pub(crate) enum StreamSource {
     /// An empty sync tail (announces the stream and completes empty on its

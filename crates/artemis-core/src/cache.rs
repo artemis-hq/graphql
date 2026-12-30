@@ -2640,7 +2640,7 @@ mod tests {
     /// exercises probe-cluster repair behind multiple holes AND verifies that
     /// rejected weight-increasing updates never drop or mutate resident entries.
     #[test]
-    fn colliding_evictions_and_weight_updates_preserve_table_invariants() {
+    fn multi_victim_eviction_keeps_every_resident_findable() {
         let doc = Arc::new(ast::parse("{ a }").into_result().unwrap());
         let mut state = ShardState::new(4, 6);
         let mut rng = 0xD6E8_FEB8_6659_FD93_u64;
@@ -3955,34 +3955,24 @@ mod tests {
     #[test]
     fn single_shard_stats_never_exposes_torn_occupancy_before_counters() {
         use std::sync::atomic::AtomicBool;
-        use std::sync::{Barrier, Mutex};
+        use std::sync::mpsc;
         use std::thread;
 
         let doc = Arc::new(ast::parse("{ a }").into_result().unwrap());
-        let current_cache: Mutex<Option<Arc<DocumentCache>>> = Mutex::new(None);
-        let round_done = AtomicBool::new(false);
-        let all_done = AtomicBool::new(false);
-        let round_start = Barrier::new(2);
-        let round_end = Barrier::new(2);
 
-        // Reuse two persistent threads (main writer + 1 reader) across fresh
-        // single-shard caches so we repeatedly hit the 0 -> 1 cold-insert and
-        // 10B -> 20B evicting-insert transitions without spawning 400 OS threads.
+        // One writer (this thread) and one reader share a fresh single-shard
+        // cache per round, so the 0 -> 1 cold insert and the 10B -> 20B evicting
+        // insert are hit repeatedly without spawning a thread per round. A panic
+        // on either side closes its channel ends, which ends the other side.
         thread::scope(|s| {
-            let reader = s.spawn(|| {
-                loop {
-                    round_start.wait();
-                    if all_done.load(Ordering::Acquire) {
-                        break;
+            let (rounds, next_round) = mpsc::channel::<(Arc<DocumentCache>, Arc<AtomicBool>)>();
+            let (report, reports) = mpsc::channel::<()>();
+            s.spawn(move || {
+                for (cache, done) in next_round {
+                    if report.send(()).is_err() {
+                        return;
                     }
-                    let cache = Arc::clone(
-                        current_cache
-                            .lock()
-                            .unwrap()
-                            .as_ref()
-                            .expect("cache installed for round"),
-                    );
-                    while !round_done.load(Ordering::Acquire) {
+                    while !done.load(Ordering::Acquire) {
                         let st = cache.stats();
                         assert!(
                             (st.entries as u64) <= st.insertions,
@@ -4003,7 +3993,6 @@ mod tests {
                             );
                         }
                     }
-                    round_end.wait();
                 }
             });
 
@@ -4015,23 +4004,20 @@ mod tests {
                         .max_document_bytes(20),
                 ));
                 assert_eq!(cache.shards().len(), 1);
-                *current_cache.lock().unwrap() = Some(Arc::clone(&cache));
-                round_done.store(false, Ordering::Release);
-                round_start.wait();
+                let done = Arc::new(AtomicBool::new(false));
+                rounds
+                    .send((Arc::clone(&cache), Arc::clone(&done)))
+                    .expect("the reader saw torn stats");
+                reports.recv().expect("the reader saw torn stats");
 
                 let admitted = [
                     cache.insert_by_sha256([1; 32], 10, Arc::clone(&doc)),
                     cache.insert_by_sha256([2; 32], 20, Arc::clone(&doc)),
                     cache.insert_by_sha256([2; 32], 20, Arc::clone(&doc)),
                 ];
-                round_done.store(true, Ordering::Release);
-                round_end.wait();
+                done.store(true, Ordering::Release);
                 assert_eq!(admitted, [true, false, true]);
             }
-
-            all_done.store(true, Ordering::Release);
-            round_start.wait();
-            reader.join().unwrap();
         });
     }
 

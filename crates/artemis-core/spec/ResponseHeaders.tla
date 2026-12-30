@@ -1,6 +1,6 @@
 -------------------------- MODULE ResponseHeaders --------------------------
 \* Explicit model of ResponseHeaders / ResponseHeaderSink / ResponseHeadersHandle
-\* (src/headers.rs) and `run_initial_body` (src/incremental/exec.rs).
+\* (src/headers.rs) and `run_initial_body` (src/incremental/exec/).
 \*
 \* Two pure transition tables mirror `src/headers.rs` row-for-row:
 \*   1. `EntryDecision(op, valid)`  <-> `header_entry_decision` (4 pairs)

@@ -3,11 +3,11 @@
 \* (crates/artemis-core/src/persisted.rs) and deferred validation commit
 \* (crates/artemis-core/src/instrumentation/runners.rs).
 \*
-\* Mirrors the five pure `const fn` tables in `src/persisted.rs` row-for-row
-\* (`DecideRequestPlan` is exhaustively pinned by
-\* `persisted::state_machine_tests::decide_request_plan_agrees_with_spec_on_every_row`):
-\*   - `DecideRequestPlan`        <-> `decide_request_plan` (80 rows)
-\*   - `ResolveRegistrationPlan`  <-> `resolve_registration_plan` (20 rows)
+\* Mirrors the five decision and lifecycle tables in `src/persisted.rs`
+\* (`DecideRequestPlan` is exhaustively checked by
+\* `persisted::state_machine_tests::decide_parts_matches_the_spec_on_every_request_shape`):
+\*   - `DecideRequestPlan`        <-> `PersistedOperations::decide_parts` (80 rows)
+\*   - `ResolveRegistrationPlan`  <-> `PersistedOperations::resolve_registration` (20 rows)
 \*   - `CarriedDecisionAction`    <-> `carried_decision_action` (8 rows)
 \*   - `ValidateStageAction`      <-> `validate_stage_action` (12 rows)
 \*   - `ValidateCommitAction`     <-> `validate_commit_action` (6 rows)
@@ -60,7 +60,7 @@ EmptyReq == [q |-> "none", d |-> "none", ext |-> "absent"]
 \* Pure transition / decision tables (exact mirror of src/persisted.rs)
 \* ---------------------------------------------------------------------------
 
-\* Exact 80-row mirror of `decide_request_plan` (src/persisted.rs).
+\* Exact 80-row mirror of `decide_parts` (src/persisted.rs).
 DecideRequestPlan(mode, hasQ, hasD, extKind) ==
     IF mode = "apq_not_supported" THEN
         IF ~hasD /\ extKind = "absent" THEN "continue"
@@ -104,7 +104,7 @@ DecideRequestPlan(mode, hasQ, hasD, extKind) ==
         ELSE \* v1
             IF hasQ THEN "register_trusted_or_apq" ELSE "lookup_trusted_then_apq"
 
-\* Exact 20-row mirror of `resolve_registration_plan` (src/persisted.rs).
+\* Exact 20-row mirror of `resolve_registration` (src/persisted.rs).
 ResolveRegistrationPlan(hashMatches, trustedKind, apqHit) ==
     IF ~hashMatches THEN "hash_mismatch"
     ELSE IF trustedKind = "manifest_validated" THEN "use_manifest_validated"

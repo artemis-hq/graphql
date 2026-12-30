@@ -343,7 +343,7 @@ async fn a_running_group_cancelled_by_failures_closes_its_hooks() {
 
 // ---------------------------------------------------------------------------
 // Stream batch handoff across `wrap_execute` `.await`
-// (`spec/StreamBatchHandoff.tla`, `src/incremental/exec.rs`)
+// (`spec/StreamBatchHandoff.tla`, `src/incremental/exec/`)
 // ---------------------------------------------------------------------------
 
 /// Polls an inner future once. If it returns `Poll::Pending`, drops it

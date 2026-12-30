@@ -7,7 +7,7 @@
 \*   - `run_execute_chain` (`crates/artemis-core/src/instrumentation/runners.rs`)
 \*   - `NextExecute::run` (`crates/artemis-core/src/instrumentation/next.rs`)
 \*   - `UnitOutcome` / `run_initial` / `start_group_step` / `start_stream_batch`
-\*     (`crates/artemis-core/src/incremental/exec.rs`)
+\*     (`crates/artemis-core/src/incremental/exec/`)
 \*   - `publish` / `PublishOutcome` (`crates/artemis-core/src/incremental/publisher.rs`)
 \*   - `response_stream` (`crates/artemis-core/src/incremental/mod.rs`)
 \*

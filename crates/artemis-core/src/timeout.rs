@@ -1393,9 +1393,11 @@ pub(crate) enum TimeoutAction {
     Noop,
 }
 
-/// Pure transition table for [`TimeoutFuture`] (18 `(TimeoutPhase, TimeoutEvent)` pairs).
+/// Pure transition table for [`TimeoutFuture`] (15 `(TimeoutPhase, TimeoutEvent)` pairs).
 ///
-/// Mirrors `TimeoutTransition(p, ev)` in `spec/Timeout.tla`.
+/// Mirrors `TimeoutTransition(p, ev)` in `spec/Timeout.tla`, which also models
+/// `InnerPanic`. An unwind has no Rust event: `poll` leaves `Done` in the slot
+/// before polling `inner`, and local drop order cancels before `inner` drops.
 #[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn timeout_transition(
     phase: TimeoutPhase,
@@ -1476,6 +1478,9 @@ enum TimeoutState<F> {
         inner: Pin<Box<F>>,
         sleep: BoxFuture<'static, ()>,
         budget: TimeoutBudget,
+        /// Kept alive while `sleep` is pending: a custom timer may stop its
+        /// worker when its last handle drops.
+        timer: Option<Arc<dyn Timer>>,
     },
     Done,
 }
@@ -1579,7 +1584,7 @@ impl<F: Future> TimeoutFuture<F> {
         raw_cancel: TimeoutCancel,
         raw_inner: Pin<Box<F>>,
         budget: TimeoutBudget,
-        timer: Option<&Arc<dyn Timer>>,
+        timer: Option<Arc<dyn Timer>>,
     ) -> Poll<Result<F::Output, TimedOut>> {
         // Reverse declaration order ensures `cancel` drops BEFORE `inner` on unwind.
         let mut inner = raw_inner;
@@ -1630,7 +1635,7 @@ impl<F: Future> TimeoutFuture<F> {
                 } else {
                     budget.remaining()
                 };
-                let mut sleep_fut = sleep(timer, rem);
+                let mut sleep_fut = sleep(timer.as_ref(), rem);
                 if sleep_fut.as_mut().poll(cx).is_ready() {
                     let (done, abort_action) =
                         timeout_transition(phase, TimeoutEvent::InnerPendingSleepReady);
@@ -1646,6 +1651,7 @@ impl<F: Future> TimeoutFuture<F> {
                     inner,
                     sleep: sleep_fut,
                     budget,
+                    timer,
                 };
                 Poll::Pending
             }
@@ -1659,6 +1665,7 @@ impl<F: Future> TimeoutFuture<F> {
         raw_inner: Pin<Box<F>>,
         raw_sleep: BoxFuture<'static, ()>,
         budget: TimeoutBudget,
+        timer: Option<Arc<dyn Timer>>,
     ) -> Poll<Result<F::Output, TimedOut>> {
         // Reverse declaration order ensures `cancel` drops BEFORE `inner` and `sleep` on unwind.
         let mut inner = raw_inner;
@@ -1707,6 +1714,7 @@ impl<F: Future> TimeoutFuture<F> {
                     inner,
                     sleep: sleep_fut,
                     budget,
+                    timer,
                 };
                 Poll::Pending
             }
@@ -1736,13 +1744,14 @@ impl<F: Future> Future for TimeoutFuture<F> {
                 inner,
                 budget,
                 timer,
-            } => this.poll_unarmed(cx, cancel, inner, budget, timer.as_ref()),
+            } => this.poll_unarmed(cx, cancel, inner, budget, timer),
             TimeoutState::RunningArmed {
                 cancel,
                 inner,
                 sleep,
                 budget,
-            } => this.poll_armed(cx, cancel, inner, sleep, budget),
+                timer,
+            } => this.poll_armed(cx, cancel, inner, sleep, budget, timer),
         }
     }
 }
@@ -1943,6 +1952,8 @@ mod tests {
         /// A waker holding the last reference to a task that itself awaits
         /// the same cancellation: dropping it drops that `CancelledFuture`.
         struct OwnsWaiter(#[expect(dead_code)] Mutex<CancelledFuture>);
+        // Must own data, unlike `Waker::noop()`; the lint is newer than the MSRV.
+        #[allow(unknown_lints, clippy::manual_noop_waker)]
         impl Wake for OwnsWaiter {
             fn wake(self: Arc<Self>) {}
         }
@@ -2154,10 +2165,36 @@ mod tests {
     }
 
     #[test]
+    fn an_armed_timeout_keeps_its_custom_timer_alive_until_it_finishes() {
+        /// A timer whose sleeps can only fire while a handle to it is alive.
+        struct RequestScopedTimer;
+        impl Timer for RequestScopedTimer {
+            fn sleep(&self, _duration: Duration) -> BoxFuture<'static, ()> {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        let timer: Arc<dyn Timer> = Arc::new(RequestScopedTimer);
+        let alive = Arc::downgrade(&timer);
+        let budget = resolve_timeout(None, Some(Duration::from_secs(60))).unwrap();
+        let mut fut = TimeoutFuture::new(std::future::pending::<()>(), budget, Some(timer));
+        let mut cx = Context::from_waker(Waker::noop());
+        // The first poll arms the sleep, the second one keeps it.
+        for _ in 0..2 {
+            assert!(Pin::new(&mut fut).poll(&mut cx).is_pending());
+            assert!(alive.upgrade().is_some(), "the timer died under its sleep");
+        }
+        drop(fut);
+        assert!(alive.upgrade().is_none());
+    }
+
+    #[test]
     fn a_displaced_sleep_waker_is_dropped_outside_the_slot_lock() {
         /// Counts drops that find the slot unlocked, so the timer worker
         /// cannot be blocked by them.
         struct ProbesSlot(Arc<StdTimerSlot>, Arc<AtomicU64>);
+        // Must own data, unlike `Waker::noop()`; the lint is newer than the MSRV.
+        #[allow(unknown_lints, clippy::manual_noop_waker)]
         impl std::task::Wake for ProbesSlot {
             fn wake(self: Arc<Self>) {}
         }
@@ -2268,7 +2305,7 @@ mod tests {
         let mut release_guard = ReleaseGuard(Some(release));
 
         // Background timer thread is now paused inside `wake()` without holding `entries`.
-        let mut sleep = StdSleep::on(timer, Instant::now() + Duration::from_millis(5));
+        let mut sleep = StdSleep::on(timer, Instant::now() + Duration::from_millis(100));
         let key = (sleep.deadline, sleep.id);
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
@@ -2278,7 +2315,9 @@ mod tests {
             "expected registered entry in the timer entries"
         );
 
-        std::thread::sleep(Duration::from_millis(10));
+        while let Some(rem) = sleep.deadline.checked_duration_since(Instant::now()) {
+            std::thread::sleep(rem.max(Duration::from_millis(1)));
+        }
         // Poll sees `Instant::now() >= deadline` before the timer thread pops it.
         assert_eq!(Pin::new(&mut sleep).poll(&mut cx), Poll::Ready(()));
         let present_after_ready = timer.lock().entries.contains_key(&key);

@@ -7,7 +7,8 @@
 \*
 \* `CancelTransition(p, ev)` (6 pairs), `TimeoutTransition(p, ev)` (18 pairs),
 \* and `SleepTransition(p, ev)` (12 pairs) mirror the Rust `const fn` tables in
-\* `src/timeout.rs` row for row.
+\* `src/timeout.rs` row for row, except the 3 `InnerPanic` pairs: an unwind has
+\* no Rust event, `poll` parks `Done` and local drop order cancels first.
 EXTENDS Naturals
 
 Modes == {"Cancel", "TimeoutFuture", "StdSleep"}

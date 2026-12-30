@@ -1678,7 +1678,7 @@ async fn wraps_parent_filters_incremental_defer_fields() {
         .sum();
     assert_eq!(title_hits, 2, "payloads={json_payloads:?}");
 
-    // Spine field (`details` contains `@defer`) hits `incremental/exec.rs`
+    // Spine field (`details` contains `@defer`) hits `incremental/exec/`
     // directly: `hydratedSingle.details` stays unwrapped while
     // `lazySingle.details` is wrapped and hydrated.
     let spine_wrap_calls = Arc::new(AtomicUsize::new(0));

@@ -1,7 +1,7 @@
 -------------------------- MODULE ResolverRegistry --------------------------
 \* Model of the explicit `ResolverRegistry` entry machine and `@stream` lookup
 \* precedence (`crates/artemis-core/src/resolver.rs`, `src/executor/`,
-\* `src/incremental/exec.rs`, `crates/artemis-server/src/builder/`).
+\* `src/incremental/exec/`, `crates/artemis-server/src/builder/`).
 \*
 \* Each `(TypeName, FieldName)` slot in a `ResolverRegistry` is a single
 \* `FieldEntry` (discriminant `FieldEntryKind`: `"Empty" | "Field" | "ListStream"`),
@@ -12,7 +12,7 @@
 \* Field execution across `(request_entry, schema_entry, stream_active)` is
 \* decided by `ResolveLookup` (`resolver::resolve_stream_lookup`, invoked by
 \* `TypeResolvers::resolve_for_stream` in `executor.rs` and used in
-\* `incremental/exec.rs`).
+\* `incremental/exec/`).
 \*
 \* Pinned to the Rust implementation by:
 \*   - `resolver::resolver_registry_state_tests::resolver_entry_transition_agrees_with_spec_on_every_pair`

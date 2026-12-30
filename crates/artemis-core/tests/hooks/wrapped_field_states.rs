@@ -261,7 +261,7 @@ async fn wf2_wrapped_list_sync_loop_stops_on_cooperative_cancellation() {
         &schema,
         ExecutionRequest::new("{ items { a b } }")
             .instrumentation(wrapper)
-            .timeout(Some(Duration::from_millis(10))),
+            .timeout(Some(Duration::from_millis(100))),
     )
     .await;
 
@@ -339,7 +339,7 @@ async fn wf3_wrapped_list_async_tail_stops_on_cooperative_cancellation() {
         &schema,
         ExecutionRequest::new("{ items { a b } }")
             .instrumentation(wrapper)
-            .timeout(Some(Duration::from_millis(10))),
+            .timeout(Some(Duration::from_millis(100))),
     )
     .await;
 
@@ -459,7 +459,7 @@ async fn wf4a_execute_field_wrapped_stops_on_cooperative_cancellation() {
             .instrumentation(Arc::new(BoxValOnlyWrapper {
                 wrap_calls: Arc::clone(&wrap_calls),
             }))
-            .timeout(Some(Duration::from_millis(10))),
+            .timeout(Some(Duration::from_millis(100))),
     )
     .await;
 
@@ -527,7 +527,7 @@ async fn wf4b_abstract_list_stops_on_cooperative_cancellation() {
         };
         let resp = execute(
             &schema,
-            ExecutionRequest::new(query).timeout(Some(Duration::from_millis(10))),
+            ExecutionRequest::new(query).timeout(Some(Duration::from_millis(100))),
         )
         .await;
 

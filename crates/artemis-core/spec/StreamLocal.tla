@@ -1,12 +1,12 @@
 --------------------------- MODULE StreamLocal ---------------------------
 \* Explicit canonical state machine for `@stream` list splitting and batch
-\* continuation with `LocalContext` in `crates/artemis-core/src/incremental/exec.rs`:
+\* continuation with `LocalContext` in `crates/artemis-core/src/incremental/exec/`:
 \*   - `stream_split_plan` (12-row table over `(StreamSplitMode, LocalPresence, LocalPresence)`)
 \*   - `stream_batch_transition` (36-pair table over `(StreamSourceKind, StreamBatchEvent)`)
 \*   - `split_sync_list`, `canonicalize_item_locals`, `canonicalize_single_item_local`
 \*   - `pull_sync_source`, `pull_async_ready`, `finish_stream_batch`
 \*   - `start_stream_batch`, `run_stream_batch`, `run_stream_batch_body`
-\*   - `BatchEnd::More(Box<StreamRecord>)` / `Exhausted` / `Failed` (`exec.rs`, `publisher.rs`)
+\*   - `BatchEnd::More(Box<StreamRecord>)` / `Exhausted` / `Failed` (`exec/`, `publisher.rs`)
 \*
 \* Bounds:
 \*   - List length `itemCount` in 0..MaxItems (2 in StreamLocal.cfg; also
@@ -106,7 +106,7 @@ TakePrefix(s, k) ==
     ELSE SubSeq(s, 1, k)
 
 \* Canonicalize a per-item local-context slice for a list slice of length `len`
-\* (mirrors `canonicalize_item_locals` in exec.rs):
+\* (mirrors `canonicalize_item_locals` in exec/):
 \* truncates to `len`, converts "Noop" -> "None", and returns <<>> when all "None".
 CanonicalizeLocals(s, len) ==
     LET truncated == TakePrefix(s, len)
@@ -132,7 +132,7 @@ ExpectedItemCtx(src, hasPer, per, idx) ==
     ELSE "None"
 
 \* ---------------------------------------------------------------------------
-\* EXPLICIT TRANSITION TABLE 1: stream_split_plan (exec.rs)
+\* EXPLICIT TRANSITION TABLE 1: stream_split_plan (exec/)
 \* Exact 12-row table over (StreamSplitMode, LocalPresence, LocalPresence).
 \* ---------------------------------------------------------------------------
 SplitPlan(mode, prefixPres, tailPres) ==
@@ -145,7 +145,7 @@ SplitPlan(mode, prefixPres, tailPres) ==
     IN [initialLocals |-> initPlan, source |-> srcPlan]
 
 \* ---------------------------------------------------------------------------
-\* EXPLICIT TRANSITION TABLE 2: stream_batch_transition (exec.rs)
+\* EXPLICIT TRANSITION TABLE 2: stream_batch_transition (exec/)
 \* Exact 36-pair table over (StreamSourceKind, StreamBatchEvent).
 \* Returns "Invalid" for impossible pairs (Rust returns None).
 \* ---------------------------------------------------------------------------
