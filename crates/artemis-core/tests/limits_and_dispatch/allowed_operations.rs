@@ -209,7 +209,7 @@ impl Instrumentation for Supplier {
         InstrumentationPhases::PARSE
     }
     fn wrap_parse<'a>(&'a self, _ctx: ParseContext<'a>, _next: NextParse<'a>) -> ParseResult {
-        ParseResult::validated(Arc::clone(&self.0))
+        ParseResult::Validated(Arc::clone(&self.0))
     }
 }
 

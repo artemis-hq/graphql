@@ -1284,7 +1284,7 @@ mod detached_resolver_helpers {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let name = ctx.field_def.name.as_str();
             if name == "failSync" {
-                return ResolveFuture::ready_value(Err(FieldError::new("detached sync error")));
+                return ResolveFuture::err(FieldError::new("detached sync error"));
             }
             if name == "failAsync" {
                 return ResolveFuture::pending_value(async move {
@@ -1304,10 +1304,7 @@ mod detached_resolver_helpers {
                 .unwrap_or("root")
                 .to_owned();
             if key == "1" || key == "cached" {
-                return ResolveFuture::ready_value(Ok(Value::String(format!(
-                    "{}ready:{key}",
-                    self.prefix
-                ))));
+                return ResolveFuture::ok(Value::String(format!("{}ready:{key}", self.prefix)));
             }
             // Borrow `&self` across `.await`.
             ResolveFuture::pending_value(async move {
@@ -1408,7 +1405,7 @@ fn detached_resolver_impl_verification_parity() {
     struct ConstDetached(i64);
     impl DetachedCoreFieldResolver for ConstDetached {
         fn resolve_detached<'a>(&'a self, _ctx: ResolveContext<'_>) -> ResolveFuture<'a> {
-            ResolveFuture::ready_value(Ok(Value::Int(self.0)))
+            ResolveFuture::ok(Value::Int(self.0))
         }
     }
 

@@ -1511,7 +1511,7 @@ impl EntitiesResolver {
             Batches::Empty => {
                 flush_errors(&ctx, routing_errors);
                 reps.fill(Value::Null);
-                ResolveFuture::ready_value(Ok(Value::List(reps)))
+                ResolveFuture::ok(Value::List(reps))
             }
             Batches::One(batch) => Self::resolve_one_batch(ctx, reps, batch, routing_errors),
             Batches::Many(batches) => {

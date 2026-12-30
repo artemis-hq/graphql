@@ -330,12 +330,12 @@ pub struct PropertyResolver;
 impl FieldResolver for PropertyResolver {
     #[inline]
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
-        ResolveFuture::ready_value(default_field_resolver(ctx.parent, &ctx.field_def.name))
+        ResolveFuture::ready(default_field_resolver(ctx.parent, &ctx.field_def.name))
     }
 
     #[inline]
     fn resolve_detached(&self, ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
-        Some(ResolveFuture::ready_value(default_field_resolver(
+        Some(ResolveFuture::ready(default_field_resolver(
             ctx.parent,
             &ctx.field_def.name,
         )))
@@ -346,7 +346,7 @@ impl FieldResolver for PropertyResolver {
         &'a self,
         ctx: ResolveContext<'_>,
     ) -> Option<ResolveFuture<'a>> {
-        Some(ResolveFuture::ready_value(default_field_resolver(
+        Some(ResolveFuture::ready(default_field_resolver(
             ctx.parent,
             &ctx.field_def.name,
         )))

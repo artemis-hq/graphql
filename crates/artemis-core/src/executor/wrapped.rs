@@ -53,7 +53,7 @@ impl DynFieldBase for WrappedFieldBase<'_> {
                 wctx.resolve.arguments,
             )
         {
-            return ResolveFuture::ready_value(Ok(intro_val));
+            return ResolveFuture::ok(intro_val);
         }
         if let Some(resolver) = self.resolver {
             return resolver.resolve(wctx.resolve);
@@ -84,7 +84,7 @@ impl DynFieldBase for WrappedFieldBase<'_> {
                 wctx.resolve.arguments,
             )
         {
-            return ResolveFuture::ready_value(Ok(intro_val));
+            return ResolveFuture::ok(intro_val);
         }
         if let Some(resolver) = self.resolver {
             let rctx = wctx.resolve.reborrow_with_parent(&parent);
@@ -3509,7 +3509,7 @@ mod tests {
                         Ok(Value::String(format!("fallback:{v}")))
                     })
                 } else {
-                    ResolveFuture::ready_value(Ok(Value::String(format!("fallback:{v}"))))
+                    ResolveFuture::ok(Value::String(format!("fallback:{v}")))
                 }
             }
 
@@ -3523,9 +3523,7 @@ mod tests {
                     return Err(arguments);
                 }
                 let Some(Value::String(v)) = arguments.shift_remove("x") else {
-                    return Ok(ResolveFuture::ready_value(Err(FieldError::new(
-                        "missing x",
-                    ))));
+                    return Ok(ResolveFuture::err(FieldError::new("missing x")));
                 };
                 if self.is_async {
                     Ok(ResolveFuture::pending_value(async move {
@@ -3533,9 +3531,7 @@ mod tests {
                         Ok(Value::String(format!("taken:{v}")))
                     }))
                 } else {
-                    Ok(ResolveFuture::ready_value(Ok(Value::String(format!(
-                        "taken:{v}"
-                    )))))
+                    Ok(ResolveFuture::ok(Value::String(format!("taken:{v}"))))
                 }
             }
         }

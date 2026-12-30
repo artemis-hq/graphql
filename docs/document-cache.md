@@ -6,7 +6,7 @@ across queries, mutations, subscriptions (`Server::subscribe`), and incremental
 delivery (`Server::execute_incremental` with `@defer` / `@stream`).
 
 The cache (`DocumentCache`) is built on the public `Instrumentation` hooks
-(`wrap_parse` returning `ParseResult::validated`, `wrap_validate` storing on
+(`wrap_parse` returning `ParseResult::Validated`, `wrap_validate` storing on
 miss). Because it declares `InstrumentationPhases::PARSE | VALIDATE`, it keeps
 execution, field resolution, compiled subscription plans, and incremental fast
 paths free of per-field instrumentation overhead.
@@ -255,4 +255,4 @@ memory bounds and eviction policy:
 Persisted-operations and APQ extensions can obtain the server's cache via
 `ServerBuilder::shared_document_cache` (or `Server::document_cache`) and serve
 validated `Arc<ast::Document>`s directly from `wrap_parse` via
-`ParseResult::validated`.
+`ParseResult::Validated`.

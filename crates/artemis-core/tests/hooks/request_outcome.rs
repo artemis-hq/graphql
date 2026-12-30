@@ -494,7 +494,7 @@ impl Instrumentation for FailingParseHook {
     }
 
     fn wrap_parse<'a>(&'a self, _ctx: ParseContext<'a>, _next: NextParse<'a>) -> ParseResult {
-        ParseResult::errors(vec![GraphQLError::new("custom parse failure")])
+        ParseResult::Errors(vec![GraphQLError::new("custom parse failure")])
     }
 }
 

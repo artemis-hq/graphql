@@ -1557,7 +1557,7 @@ mod tests {
         impl crate::FieldResolver for OwnedInspector {
             fn resolve<'a>(&'a self, ctx: crate::ResolveContext<'a>) -> crate::ResolveFuture<'a> {
                 let has_b = ctx.selection_set().contains("b");
-                crate::ResolveFuture::ready_value(Ok(Value::object([("b", Value::Boolean(has_b))])))
+                crate::ResolveFuture::ok(Value::object([("b", Value::Boolean(has_b))]))
             }
 
             fn resolve_owned<'a>(

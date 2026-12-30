@@ -196,10 +196,10 @@ pub trait Instrumentation: Send + Sync {
 
     /// Wrap, replace, or short-circuit the parse phase.
     ///
-    /// Return [`ParseResult::validated`] to supply a cached, already-validated
+    /// Return [`ParseResult::Validated`] to supply a cached, already-validated
     /// `Arc<ast::Document>` and skip both parsing and built-in validation;
-    /// return [`ParseResult::parsed`] to skip parsing while still running
-    /// validation; return [`ParseResult::errors`] to abort the request; or call
+    /// return [`ParseResult::Parsed`] to skip parsing while still running
+    /// validation; return [`ParseResult::Errors`] to abort the request; or call
     /// `next.run(ctx)` to delegate to inner layers and the parser.
     fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
         next.run(ctx)

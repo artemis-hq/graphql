@@ -83,7 +83,7 @@ impl FieldWrapper for DropUnpolledWrapper {
             DropUnpolledMode::SyncDropResolve => {
                 let fut = next.resolve(ctx);
                 drop(fut);
-                ResolveFuture::ready_value(Ok(Value::from("fallback")))
+                ResolveFuture::ok(Value::from("fallback"))
             }
             DropUnpolledMode::AsyncDropResolve => {
                 let fut = next.resolve(ctx);
@@ -96,7 +96,7 @@ impl FieldWrapper for DropUnpolledWrapper {
             DropUnpolledMode::SyncDropResolveWithParent => {
                 let fut = next.resolve_with_parent(ctx, Value::Null);
                 drop(fut);
-                ResolveFuture::ready_value(Ok(Value::from("fallback")))
+                ResolveFuture::ok(Value::from("fallback"))
             }
         }
     }
