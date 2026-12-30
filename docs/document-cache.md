@@ -78,7 +78,12 @@ Bind each `DocumentCache` instance to a single `Schema`: do not pass the same
   4-bit Count-Min Sketch guards a CLOCK eviction hand: one-shot junk documents
   stop at the doorkeeper without decaying resident frequencies or evicting hot
   entries, while genuinely repeated new queries age out idle entries and
-  replace them.
+  replace them. The filter is allocated the first time a shard fills and is not
+  counted against `max_bytes`. Shards that saturate with up to 4,096 entries
+  (including byte-bounded caches with large `max_entries`) allocate at most
+  160 KiB per shard (5 MiB across 32 shards); shards that genuinely hold more
+  entries scale with their resident count up to a hard cap of 131,072 entries
+  (5 MiB) per shard.
 - **Failures are not cached.** Parse errors, built-in validation errors, and
   documents rejected by validation hooks are never stored. This prevents
   invalid junk from consuming cache budget and prevents a request-dependent

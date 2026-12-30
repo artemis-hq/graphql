@@ -90,23 +90,34 @@ const MIN_ENTRIES_PER_SHARD: usize = 16;
 /// Largest power of two representable in `usize`.
 const MAX_POWER_OF_TWO_USIZE: usize = 1usize << (usize::BITS - 1);
 
-/// Upper bound on the per-shard capacity used to size [`TinyLfuFilter`].
+/// Upper bound on the byte-estimated per-shard capacity used when sizing
+/// [`TinyLfuFilter`] for a byte-limited shard whose resident count (`len`) is
+/// still small (e.g. `max_entries(usize::MAX)` with large documents).
 ///
-/// Caps per-shard filter memory at 160 KiB (128 KiB doorkeeper + 32 KiB
-/// Count-Min Sketch, <= 5 MiB across [`MAX_SHARDS`] saturated shards) so huge
-/// `max_entries` values (such as `usize::MAX` for byte-bounded caches) never
-/// overflow `next_power_of_two()` or trigger OOM allocations, while remaining
-/// exact for caches up to 131,072 entries across 32 shards.
-const MAX_FILTER_SHARD_CAP: usize = 4_096;
+/// Keeps filter memory at <= 160 KiB per shard (<= 5 MiB across [`MAX_SHARDS`]
+/// saturated shards) when a shard fills with <= 4,096 entries, while still
+/// allowing shards that genuinely hold more entries (`len > 4_096`) to scale
+/// their filter to their actual working set up to [`MAX_FILTER_SHARD_CAP`].
+const MAX_BYTE_ESTIMATED_FILTER_CAP: usize = 4_096;
 
-/// Maximum doorkeeper Bloom filter width in bits (`1_048_576` bits = 128 KiB).
+/// Hard upper bound on the per-shard capacity used to size [`TinyLfuFilter`].
+///
+/// Covers caches holding up to `4,194,304` entries across [`MAX_SHARDS`]
+/// shards (`131,072` per shard) without regressing admission accuracy on large
+/// working sets, while bounding per-shard filter memory to at most 5 MiB
+/// (4 MiB doorkeeper + 1 MiB Count-Min Sketch) and preventing
+/// `next_power_of_two()` overflow or OOM on extreme `max_entries` / `max_bytes`
+/// settings.
+const MAX_FILTER_SHARD_CAP: usize = 131_072;
+
+/// Maximum doorkeeper Bloom filter width in bits (`33_554_432` bits = 4 MiB).
 const MAX_DOORKEEPER_BITS: usize = match (MAX_FILTER_SHARD_CAP * 8 * 32).checked_next_power_of_two()
 {
     Some(bits) => bits,
     None => panic!("MAX_FILTER_SHARD_CAP overflows doorkeeper_bits"),
 };
 
-/// Maximum Count-Min Sketch row width in 4-bit counters (`16_384` = 32 KiB across 4 rows).
+/// Maximum Count-Min Sketch row width in 4-bit counters (`524_288` = 1 MiB across 4 rows).
 const MAX_SKETCH_WIDTH: usize = match (MAX_FILTER_SHARD_CAP * 4).checked_next_power_of_two() {
     Some(width) => width,
     None => panic!("MAX_FILTER_SHARD_CAP overflows sketch_width"),
@@ -2014,8 +2025,24 @@ impl ShardState {
     /// aging resident frequencies when the sketch resets, and returning the
     /// candidate's effective frequency (preserving any resident entry's live
     /// frequency).
+    ///
+    /// The filter is sized once on first saturation from `max_entries`, bounded
+    /// by `max_bytes.min(MAX_BYTE_ESTIMATED_FILTER_CAP).max(self.len)`:
+    /// - Small byte budgets keep the filter compact even when `max_entries` is
+    ///   huge (non-empty documents weigh at least one byte).
+    /// - Large byte budgets that saturate with few entries cap their byte
+    ///   estimate at `MAX_BYTE_ESTIMATED_FILTER_CAP` (<= 160 KiB/shard).
+    /// - Shards that genuinely hold more than `MAX_BYTE_ESTIMATED_FILTER_CAP`
+    ///   entries (including zero-byte `insert_by_sha256` entries) use `self.len`
+    ///   as a floor so the filter scales with the actual working set (up to
+    ///   [`MAX_FILTER_SHARD_CAP`]) and does not forget repeated queries before
+    ///   they cycle back.
     fn consult_admission_filter(&mut self, key_hash: u64, resident: Option<(usize, usize)>) -> u8 {
-        let effective_cap = self.max_entries.min(self.max_bytes.max(self.len));
+        let effective_cap = self.max_entries.min(
+            self.max_bytes
+                .min(MAX_BYTE_ESTIMATED_FILTER_CAP)
+                .max(self.len),
+        );
         let filter = self
             .admission
             .get_or_insert_with(|| Box::new(TinyLfuFilter::new(effective_cap)));
@@ -2192,6 +2219,10 @@ impl ShardState {
         let mask = ring_len - 1;
         let mut first_victim: Option<usize> = None;
         let mut extra_victims: Vec<usize> = Vec::new();
+        // Victims already passed over by the second sweep. The hand meets them
+        // again in selection order, so comparing against only the next one
+        // rejects duplicates without rescanning every victim per slot.
+        let mut revisited = 0usize;
         let mut victim_count = 0usize;
         let mut freed_bytes = 0usize;
         let max_steps = ring_len.saturating_mul(2);
@@ -2216,8 +2247,15 @@ impl ShardState {
                 continue;
             }
             let victim_freq = m & 0x0F;
-            if cand_freq > victim_freq && first_victim != Some(idx) && !extra_victims.contains(&idx)
-            {
+            if cand_freq > victim_freq {
+                let next_revisit = match revisited.checked_sub(1) {
+                    None => first_victim,
+                    Some(extra_idx) => extra_victims.get(extra_idx).copied(),
+                };
+                if next_revisit == Some(idx) {
+                    revisited += 1;
+                    continue;
+                }
                 freed_bytes += slot.weight();
                 victim_count += 1;
                 if first_victim.is_none() {
@@ -4285,6 +4323,19 @@ mod tests {
         assert!(byte_bounded.insert_by_sha256(key, 64 * 1024, Arc::clone(&doc)));
         assert!(byte_bounded.stats().evictions >= 1);
         assert_atomic_occupancy_exact(&byte_bounded);
+        // Byte-bounded shards that saturate with only a couple of 64 KiB docs
+        // must stay at the byte-estimated cap (<= 160 KiB/shard), not jump to
+        // the 5 MiB hard ceiling.
+        for shard in byte_bounded.shards() {
+            let guard = shard.read();
+            if let Some(filter) = &guard.admission {
+                assert!(
+                    filter.doorkeeper.len() * mem::size_of::<u64>() <= 128 * 1024,
+                    "byte-bounded shard allocated oversized doorkeeper: {} bytes",
+                    filter.doorkeeper.len() * mem::size_of::<u64>()
+                );
+            }
+        }
 
         // 2. Single-shard max_entries(usize::MAX): exercises BOTH
         // `ensure_capacity_for_one_more` (where `max_entries * 2` overflows
@@ -4438,5 +4489,124 @@ mod tests {
         assert_eq!(multi_huge.len(), 16);
         assert_eq!(multi_huge.bytes(), 16 * 1024);
         assert_atomic_occupancy_exact(&multi_huge);
+    }
+
+    #[test]
+    fn two_pass_sweep_never_counts_a_victim_twice() {
+        // 8 residents of 10 bytes fill the shard. Every mix of visited bits is tried;
+        // freeing the whole shard then usually needs the second CLOCK pass, which
+        // meets the first pass's victims again.
+        let doc = Arc::new(ast::parse("{ a }").into_result().unwrap());
+        for visited_mask in 0..=u8::MAX {
+            let mut state = ShardState::new(usize::MAX, 80);
+            for i in 0..8u8 {
+                assert_eq!(
+                    state.insert_inner(
+                        InsertKey::Sha256([i; 32]),
+                        u64::from(i),
+                        10,
+                        Arc::clone(&doc)
+                    ),
+                    InsertOutcome::ADMITTED_NO_EVICT
+                );
+            }
+            for i in 0..8u8 {
+                let visited = if visited_mask & (1 << i) == 0 {
+                    0
+                } else {
+                    VISITED_BIT
+                };
+                let idx = state.find_sha256_idx(u64::from(i), &[i; 32]).unwrap();
+                state.slots[idx]
+                    .meta()
+                    .store(visited | 1, Ordering::Relaxed);
+            }
+            // Start mid-ring so the hand also wraps.
+            state.clock_hand = 5;
+            assert_eq!(
+                state.evict_for_admission(2, 80, None),
+                Some(Evicted {
+                    count: 8,
+                    bytes: 80
+                }),
+                "visited_mask={visited_mask:#010b}"
+            );
+            assert_eq!((state.len, state.bytes), (0, 0));
+            assert!(state.slots.iter().all(Entry::is_empty));
+        }
+
+        // A resident too hot to evict forces both full passes, then fails
+        // without mutating the shard.
+        let mut state = ShardState::new(usize::MAX, 80);
+        for i in 0..8u8 {
+            state.store_new(
+                InsertKey::Sha256([i; 32]),
+                u64::from(i),
+                Arc::clone(&doc),
+                10,
+                if i == 3 { MAX_FREQ } else { 1 },
+            );
+        }
+        assert_eq!(state.evict_for_admission(2, 80, None), None);
+        assert_eq!((state.len, state.bytes), (8, 80));
+    }
+
+    #[test]
+    fn large_shard_above_byte_estimate_cap_still_admits_cycled_queries() {
+        // A shard genuinely holding 8,192 entries (above
+        // MAX_BYTE_ESTIMATED_FILTER_CAP = 4,096) must size its filter to its
+        // actual working set (`self.len`), not clamp to 4,096. Otherwise a
+        // 36,000-query working-set shift resets a 4,096-capped doorkeeper
+        // (reset = 32,768) mid-cycle and drops repeated queries on round 2.
+        const SHARD_ENTRIES: usize = 8_192;
+        const CYCLED_QUERIES: u64 = 36_000;
+        const SAMPLE: u64 = 256;
+        let doc = Arc::new(ast::parse("{ a }").into_result().unwrap());
+        let mut state = ShardState::new(SHARD_ENTRIES, usize::MAX);
+
+        let key_for = |id: u64| -> ([u8; 32], u64) {
+            let mut digest = [0u8; 32];
+            digest[..8].copy_from_slice(&id.to_le_bytes());
+            (digest, mix64(id))
+        };
+
+        for id in 0..SHARD_ENTRIES as u64 {
+            let (digest, hash) = key_for(id);
+            assert_eq!(
+                state.insert_inner(InsertKey::Sha256(digest), hash, 16, Arc::clone(&doc)),
+                InsertOutcome::ADMITTED_NO_EVICT
+            );
+        }
+        assert_eq!(state.len, SHARD_ENTRIES);
+
+        // Round 1: unseen queries enter the doorkeeper (one-shot rejected).
+        let base = SHARD_ENTRIES as u64;
+        for i in 0..CYCLED_QUERIES {
+            let (digest, hash) = key_for(base + i);
+            let _ = state.insert_inner(InsertKey::Sha256(digest), hash, 16, Arc::clone(&doc));
+        }
+
+        // Verify the filter scaled to SHARD_ENTRIES rather than clamping to 4,096.
+        let filter = state.admission.as_ref().expect("filter allocated");
+        assert_eq!(filter.doorkeeper_reset, SHARD_ENTRIES * 8);
+
+        // Round 2: re-issuing the earliest queries from round 1 must hit the
+        // doorkeeper and admit them rather than being forgotten by a premature
+        // doorkeeper reset at 4,096 * 8 = 32,768.
+        let mut admitted_round_2 = 0usize;
+        for i in 0..SAMPLE {
+            let (digest, hash) = key_for(base + i);
+            if matches!(
+                state.insert_inner(InsertKey::Sha256(digest), hash, 16, Arc::clone(&doc)),
+                InsertOutcome::Admitted { .. }
+            ) {
+                admitted_round_2 += 1;
+            }
+        }
+        assert_eq!(
+            admitted_round_2,
+            usize::try_from(SAMPLE).unwrap(),
+            "expected large shard to admit repeated queries on round 2"
+        );
     }
 }
