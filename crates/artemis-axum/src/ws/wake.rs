@@ -459,6 +459,8 @@ pub(super) mod tests {
         let mk = || Arc::new(Waker::from(Arc::new(CountingWake(AtomicUsize::new(0)))));
         let (w1, w2) = (mk(), mk());
         let waker_for = |id: u8| Arc::clone(if id == 1 { &w1 } else { &w2 });
+        // Compared by handle: a transition runs under `ConnWake::task`, so it must
+        // move or share the `Arc`, never run the user's `Waker::clone`.
         let id_of = |w: &Arc<Waker>| {
             if Arc::ptr_eq(w, &w1) {
                 1

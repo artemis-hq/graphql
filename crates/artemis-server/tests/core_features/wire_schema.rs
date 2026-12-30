@@ -1515,3 +1515,102 @@ fn wire_schema_detached_resolver_impl_sees_static_has_resolver_and_preserves_det
     assert_eq!(ready_hits.load(Ordering::SeqCst), 1);
     assert_eq!(pending_hits.load(Ordering::SeqCst), 2);
 }
+
+#[test]
+fn wire_schema_default_type_resolver_closure() {
+    let sdl = r"
+        type Query { item: SearchResult }
+        union SearchResult = Book | Author
+        type Book { title: String! }
+        type Author { name: String! }
+    ";
+    let server = Server::builder()
+        .sdl(sdl)
+        .wire_schema(|w| {
+            w.query("item", |_| {
+                Ok(Value::object([
+                    ("kind", Value::from("Book")),
+                    ("title", Value::from("Dune")),
+                ]))
+            });
+            w.default_type_resolver(|value, _, _| {
+                value
+                    .as_object()
+                    .and_then(|o| o.get("kind"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            });
+        })
+        .build()
+        .expect("valid server");
+
+    let resp = rt().block_on(server.execute(Request::new(
+        "{ item { __typename ... on Book { title } } }",
+    )));
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"item":{"__typename":"Book","title":"Dune"}}"#
+    );
+}
+
+#[test]
+fn wire_schema_merges_static_and_wired_entity_resolvers() {
+    let sdl = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+        type Query { ping: Boolean! }
+        type User @key(fields: "id") { id: ID! name: String! }
+        type Product @key(fields: "id") { id: ID! label: String! }
+    "#;
+
+    let server = Server::builder()
+        .sdl(sdl)
+        .query("ping", |_| Ok(true))
+        // Static entity resolver for User
+        .entity("User", |_, rep| {
+            let id = rep
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("?")
+                .to_owned();
+            Ok(Value::object([
+                ("id", Value::from(id.as_str())),
+                ("name", Value::from(format!("static-user-{id}"))),
+            ]))
+        })
+        // Wired entity resolver for Product
+        .wire_schema(|w| {
+            assert!(w.has_entity_resolver("User"));
+            assert!(!w.has_entity_resolver("Product"));
+            w.entity("Product", |_, rep| {
+                let id = rep
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?")
+                    .to_owned();
+                Ok(Value::object([
+                    ("id", Value::from(id.as_str())),
+                    ("label", Value::from(format!("wired-product-{id}"))),
+                ]))
+            });
+        })
+        .build()
+        .expect("merged static + wired entity resolvers should build");
+
+    let resp = rt().block_on(server.execute(Request::new(
+        r#"{
+            _entities(representations: [
+                { __typename: "User", id: "1" },
+                { __typename: "Product", id: "2" }
+            ]) {
+                ... on User { id name }
+                ... on Product { id label }
+            }
+        }"#,
+    )));
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"_entities":[{"id":"1","name":"static-user-1"},{"id":"2","label":"wired-product-2"}]}"#
+    );
+}

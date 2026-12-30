@@ -436,17 +436,29 @@ pub(super) fn federation_disabled_diag(label: &str, names: &[&str]) -> Diagnosti
 
 /// Per-scalar-name registration state folded across all scalar registrations
 /// before checking each distinct scalar name once against the schema.
+///
+/// A slot exists only once a name has at least one registration
+/// ([`ScalarSlot::first`]); every later registration for the same name goes
+/// through [`scalar_slot_transition`].
+///
+/// Precedence: one [`ScalarRegistrationMode::Required`] registration
+/// overrides one [`ScalarRegistrationMode::IfDeclared`] registration in
+/// either order, and the `Required` registration's coercer is the one
+/// installed. Any second registration of the same mode (two `Required`, or
+/// two `IfDeclared`, wherever they sit in the sequence) transitions to
+/// [`ScalarSlot::Duplicate`] and emits [`DiagnosticCode::DuplicateScalar`]
+/// once per name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScalarSlot {
-    IfDeclared {
-        idx: usize,
-    },
-    Required {
-        idx: usize,
-    },
-    RequiredOverridingIfDeclared {
-        idx: usize,
-    },
+    /// One `IfDeclared` registration at `idx`.
+    IfDeclared { idx: usize },
+    /// One `Required` registration at `idx` (no `IfDeclared` seen).
+    Required { idx: usize },
+    /// One `Required` registration at `idx` overriding one `IfDeclared`
+    /// registration (in either order).
+    RequiredOverridingIfDeclared { idx: usize },
+    /// Duplicate same-mode registration seen; keeps the effective mode and
+    /// winning registration index so schema validation still runs once.
     Duplicate {
         mode: ScalarRegistrationMode,
         idx: usize,
@@ -454,6 +466,7 @@ enum ScalarSlot {
 }
 
 impl ScalarSlot {
+    /// The slot for a name's first registration.
     #[deny(clippy::wildcard_enum_match_arm)]
     const fn first(mode: ScalarRegistrationMode, idx: usize) -> Self {
         match mode {
@@ -462,6 +475,7 @@ impl ScalarSlot {
         }
     }
 
+    /// The effective mode and the index of the registration to install.
     #[deny(clippy::wildcard_enum_match_arm)]
     const fn winner(self) -> (ScalarRegistrationMode, usize) {
         match self {
@@ -474,6 +488,8 @@ impl ScalarSlot {
     }
 }
 
+/// Pure transition function for [`ScalarSlot`]: fold registration `next_idx`
+/// with `mode` into an existing slot.
 #[deny(clippy::wildcard_enum_match_arm)]
 const fn scalar_slot_transition(
     slot: ScalarSlot,
@@ -531,10 +547,16 @@ const fn scalar_slot_transition(
     }
 }
 
+/// Outcome of checking one scalar registration against the schema index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScalarCheck {
+    /// Declared as a custom scalar (or schema incomplete): keep and install.
     Install,
+    /// Absent from schema with [`ScalarRegistrationMode::IfDeclared`]: omit
+    /// silently without a diagnostic.
     Skip,
+    /// Invalid (built-in scalar, non-scalar type, or absent with `Required`):
+    /// diagnostic already emitted.
     Reject,
 }
 
@@ -542,15 +564,29 @@ enum ScalarCheck {
 // Held requirement diagnostics
 // ------------------------------------------------------------------
 
+/// A schema element that is required but has no registration yet.
 enum Required {
-    Field { type_name: String, field: String },
-    SubscribeField { type_name: String, field: String },
-    SubscribeEvent { type_name: String, field: String },
+    Field {
+        type_name: String,
+        field: String,
+    },
+    SubscribeField {
+        type_name: String,
+        field: String,
+    },
+    /// A static `subscription_event` missing its paired subscribe resolver:
+    /// satisfied if `wire_schema` registers a subscribe resolver, never
+    /// filtered out by [`FilteredRequirements`].
+    SubscribeEvent {
+        type_name: String,
+        field: String,
+    },
     Scalar(String),
     Entity(String),
 }
 
 impl Required {
+    /// The type [`FilteredRequirements::ignore_type`] matches against.
     #[deny(clippy::wildcard_enum_match_arm)]
     fn type_name(&self) -> &str {
         match self {
@@ -561,6 +597,7 @@ impl Required {
         }
     }
 
+    /// `true` if `wire_schema` can satisfy this requirement after the schema is built.
     #[deny(clippy::wildcard_enum_match_arm)]
     const fn can_be_wired(&self) -> bool {
         match self {
@@ -572,6 +609,8 @@ impl Required {
         }
     }
 
+    /// `true` if `wired` registered a resolver or opt-out satisfying this
+    /// requirement.
     #[deny(clippy::wildcard_enum_match_arm)]
     fn is_satisfied_by_wiring(&self, wired: &WiredCoverage) -> bool {
         match self {
@@ -842,6 +881,7 @@ fn verify_subscribe_resolvers(
         }
     }
 
+    // An event resolver needs the field's subscribe resolver.
     if schema_known && let Some(type_name) = index.root(OperationType::Subscription) {
         for field in kept_sub_events {
             if !subscribed.contains(type_name, field) {
@@ -1032,6 +1072,9 @@ fn verify_entities(
     let has_any =
         !entities.is_empty() || !multi_entities.is_empty() || !default_entities.is_empty();
 
+    // Entity registrations without federation fail whatever the schema
+    // contains; with `Federation::Unknown` (an incomplete schema in `Auto`
+    // mode) only their schema-independent checks run.
     if stage.federation() == Federation::Off && has_any {
         let mut names: Vec<&str> = entities.iter().map(|e| e.type_name.as_str()).collect();
         for group in &multi_entities {
@@ -1178,6 +1221,7 @@ pub(super) fn check_entity_loader(
                 "the entity resolver uses dataloader {lookup}, which is not \
                  registered (register it with ServerBuilder::loader)"
             )),
+            // Only a named loader can have other types: a typed key is its type.
             Some(registered) if registered != needed => Some(format!(
                 "the entity resolver uses dataloader {lookup} of type `{}`, but \
                  the loader registered under that name has type `{}`",
@@ -1206,6 +1250,10 @@ struct Verifier<'a> {
 }
 
 impl<'a> Verifier<'a> {
+    /// Report that `element` lacks its required registration, unless an
+    /// ignored type covers it. With tag/predicate filters or `wire_schema`
+    /// callbacks, the diagnostic is held until [`report_held`] runs after
+    /// schema construction and `wire_schema` wiring.
     fn missing(&mut self, element: Required, diagnostic: Diagnostic) {
         if self.requirements.ignores_type(element.type_name()) {
             return;
@@ -1220,6 +1268,9 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    /// Report a static `subscription_event` missing its subscribe resolver.
+    /// Held when `wire_schema` callbacks exist (which may still register the
+    /// subscribe resolver); never filtered out by [`FilteredRequirements`].
     fn missing_subscription_event(&mut self, type_name: &str, field: &str, diagnostic: Diagnostic) {
         if self.defer_missing {
             self.held.push(HeldDiagnostic {
@@ -1234,6 +1285,10 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    /// The type name `target` registers on, reporting a root operation the
+    /// schema does not bind. A declared root that is missing or not an object
+    /// type still names its fields, so duplicate registrations on it are found;
+    /// [`check_root_target`](Self::check_root_target) rejects it.
     #[deny(clippy::wildcard_enum_match_arm)]
     fn resolve_target<'t>(&mut self, target: &'t Target, field: &str) -> Option<&'t str>
     where
@@ -1269,6 +1324,9 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    /// `true` unless `target` is a root operation without a valid root type.
+    /// Such a registration is never kept, even while the schema is incomplete:
+    /// there is no root type to install it on.
     #[deny(clippy::wildcard_enum_match_arm)]
     fn check_root_target(&mut self, target: &Target, field: &str) -> bool {
         let op = match target {
@@ -1277,6 +1335,7 @@ impl<'a> Verifier<'a> {
         };
         let primary = match self.index.resolve_root(op) {
             ResolvedRoot::Valid(_) => return true,
+            // Reported by `resolve_target`.
             ResolvedRoot::Unset => return false,
             ResolvedRoot::Missing(name) => PrimaryRoot::Missing(name),
             ResolvedRoot::NotObject { name, kind } => PrimaryRoot::NotObject { name, kind },
@@ -1312,18 +1371,24 @@ impl<'a> Verifier<'a> {
         false
     }
 
+    /// `true` if `type_name.field` is an object field resolvers may target.
     fn check_field(&mut self, type_name: &str, field: &str) -> bool {
         !self.known || check_field_on(self.index, self.federated, type_name, field, self.diags)
     }
 
+    /// `true` unless a field registration of `kind` contradicts whether
+    /// `type_name` is the subscription root.
     fn check_field_kind(&mut self, type_name: &str, field: &str, kind: FieldKind) -> bool {
         !self.known || check_field_kind_on(self.index, type_name, field, kind, self.diags)
     }
 
+    /// `true` if `type_name.field` (a known object field) is a list field.
     fn check_list(&mut self, type_name: &str, field: &str) -> bool {
         !self.known || check_list_on(self.index, type_name, field, self.diags)
     }
 
+    /// `true` if `type_name` is the subscription root (where subscribe
+    /// resolvers belong).
     fn check_subscription_root(&mut self, type_name: &str, field: &str) -> bool {
         !self.known || check_subscription_root_on(self.index, type_name, field, self.diags)
     }
@@ -1352,6 +1417,9 @@ impl<'a> Verifier<'a> {
                 continue;
             }
             if subscription_root == Some(type_name) {
+                // Root subscription fields need a subscribe resolver, not a
+                // field resolver (a field resolver there is reported by
+                // `check_field_kind`).
                 if !req.root_fields {
                     continue;
                 }
@@ -1378,6 +1446,8 @@ impl<'a> Verifier<'a> {
             let is_root = self.index.is_root(type_name);
             let is_query_root = query_root == Some(type_name);
             for f in self.index.type_fields(t) {
+                // Most fields can never be required: decide that before
+                // looking the field up.
                 let reason = if is_root && req.root_fields {
                     "root fields have no parent object for the default property resolver to read"
                 } else if f.has_arguments && req.fields_with_arguments {
@@ -1573,6 +1643,10 @@ fn has_type_wide_tag(
         .any(|dir| is_tag_match(dir, tags, metadata))
 }
 
+/// Return `true` if entity `type_name` is ignored by `tags`: either its
+/// type-wide directives (base definition or fieldless extension) carry a
+/// matching `@tag`, or every resolvable `@key` on `type_name` was declared in a
+/// definition/extension block carrying a matching `@tag`.
 #[deny(clippy::wildcard_enum_match_arm)]
 fn is_entity_tagged(
     schema: &Schema,
@@ -1612,7 +1686,9 @@ fn is_entity_tagged(
 }
 
 /// Report the diagnostics Stage 3 held, except those satisfied by
-/// `wire_schema` callbacks or ignored by a tag/predicate filter.
+/// `wire_schema` callbacks or ignored by a tag/predicate filter. Runs against
+/// the built [`Schema`], so filters see merged extensions and directive
+/// arguments.
 pub(super) fn report_held(
     held: Vec<HeldDiagnostic>,
     req: &FilteredRequirements,
@@ -1755,6 +1831,7 @@ mod tests {
         assert_eq!(fold(&[M::IfDeclared]), ScalarSlot::IfDeclared { idx: 0 });
         assert_eq!(fold(&[M::Required]), ScalarSlot::Required { idx: 0 });
 
+        // Required overrides IfDeclared in either order without duplicate.
         assert_eq!(
             fold(&[M::IfDeclared, M::Required]),
             ScalarSlot::RequiredOverridingIfDeclared { idx: 1 }
@@ -1764,6 +1841,7 @@ mod tests {
             ScalarSlot::RequiredOverridingIfDeclared { idx: 0 }
         );
 
+        // Duplicate same-mode transitions to Duplicate.
         assert_eq!(
             fold(&[M::Required, M::Required]),
             ScalarSlot::Duplicate {
@@ -1779,6 +1857,8 @@ mod tests {
             }
         );
 
+        // Hostile 3+ sequences: second of either mode after override, or
+        // Required arriving after duplicate IfDeclared.
         assert_eq!(
             fold(&[M::IfDeclared, M::Required, M::Required]),
             ScalarSlot::Duplicate {
@@ -1807,6 +1887,8 @@ mod tests {
                 idx: 0,
             }
         );
+        // The second IfDeclared is a duplicate even when a Required sits
+        // between the two; a second Required after an override likewise.
         assert_eq!(
             fold(&[M::IfDeclared, M::Required, M::IfDeclared]),
             ScalarSlot::Duplicate {
@@ -1836,6 +1918,7 @@ mod tests {
             }
         );
 
+        // The winner is always the Required registration when one exists.
         assert_eq!(
             fold(&[M::IfDeclared, M::Required]).winner(),
             (M::Required, 1)

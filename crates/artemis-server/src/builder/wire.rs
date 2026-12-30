@@ -11,8 +11,6 @@
 use std::sync::Arc;
 
 use artemis_core::Schema;
-#[cfg(doc)]
-use artemis_core::TypeResolver;
 use artemis_federation::{EntityResolver, EntityResolverRegistry, SubgraphMetadata};
 use artemis_parser::OperationType;
 
@@ -22,6 +20,8 @@ use crate::handler::marker;
 use crate::sdl::FnvBuildHasher;
 use crate::server::BuiltSchema;
 
+#[cfg(doc)]
+use super::registrations::doc_links::*;
 use super::registrations::{
     RegistrationSink, ResolverRegistrations, impl_resolver_methods, install_field_resolver,
     install_subscribe_resolver,
@@ -585,6 +585,8 @@ impl WireVerifier<'_> {
             }
         }
 
+        // An event resolver registered inside `wire_schema` requires a
+        // subscribe resolver (static or wired).
         for (type_name, field) in wired_sub_events {
             if !self.static_state.subscribes.contains(&type_name, &field) {
                 self.diags.push(
@@ -711,6 +713,8 @@ impl WireVerifier<'_> {
                         &mut self.static_state.entities,
                         self.diags,
                     );
+                    // Covered even if invalid: its own diagnostic says what is
+                    // wrong, and "no entity resolver" would be untrue.
                     self.coverage.entities.insert(reg.type_name.clone());
                     if valid {
                         self.plan

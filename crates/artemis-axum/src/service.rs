@@ -948,22 +948,27 @@ where
     resolve_context(config, MethodKind::Post, delivery, parts, params, budget).await
 }
 
-/// Execute a single (non-streamed) request and run response hooks.
-async fn execute_single(
+/// Last step before execution: attach the server's timer and report whether the
+/// request needs persisted-query support the server lacks.
+///
+/// Callers `.await` `Server::execute` themselves instead of sharing an
+/// `async fn`: a nested async frame would keep a second copy of the `Request`
+/// in every request's boxed future (see `service_futures_stay_flat`).
+fn prepare_execution(config: &GraphQLConfig, request: &mut Request) -> bool {
+    crate::timer::attach_if_needed(request, &config.server);
+    params::unsupported_persisted(request, &config.server)
+}
+
+/// Report a single (non-streamed) response and run the response hooks.
+fn finish_single(
     config: &GraphQLConfig,
     stage: Stage,
-    mut request: Request,
+    response: &artemis_server::Response,
     headers: HeaderMap,
 ) -> Response {
-    crate::timer::attach_if_needed(&mut request, &config.server);
-    let response = if params::unsupported_persisted(&request, &config.server) {
-        persisted_query_not_supported_response()
-    } else {
-        config.server.execute(request).await
-    };
     finish_executed(
-        stage.on(Event::of_response(&response)),
-        &response,
+        stage.on(Event::of_response(response)),
+        response,
         headers,
         config,
     )
@@ -996,19 +1001,22 @@ where
     };
     let response = match stage {
         Stage::Executing(Delivery::Single(_)) => {
-            execute_single(config, stage, request, headers).await
+            let response = if prepare_execution(config, &mut request) {
+                persisted_query_not_supported_response()
+            } else {
+                config.server.execute(request).await
+            };
+            finish_single(config, stage, &response, headers)
         }
         #[cfg(feature = "sse")]
         Stage::Executing(Delivery::EventStream) => {
             drop(headers);
-            crate::timer::attach_if_needed(&mut request, &config.server);
-            let unsupported = params::unsupported_persisted(&request, &config.server);
+            let unsupported = prepare_execution(config, &mut request);
             execute_sse_boxed(config, stage, request, unsupported).await
         }
         Stage::Executing(Delivery::Multipart) => {
             drop(headers);
-            crate::timer::attach_if_needed(&mut request, &config.server);
-            let unsupported = params::unsupported_persisted(&request, &config.server);
+            let unsupported = prepare_execution(config, &mut request);
             execute_multipart_boxed(config, stage, request, unsupported).await
         }
         stage => unreachable!("after the context hook: {stage:?}"),
@@ -1026,11 +1034,16 @@ where
     B: http_body::Body<Data = Bytes> + Send + 'static,
     B::Error: Into<BoxError>,
 {
-    let (stage, request, headers) = match decode_and_apply_post(&config, post).await {
+    let (stage, mut request, headers) = match decode_and_apply_post(&config, post).await {
         Ok(v) => v,
         Err(response) => return Ok(response),
     };
-    Ok(execute_single(&config, stage, request, headers).await)
+    let response = if prepare_execution(&config, &mut request) {
+        persisted_query_not_supported_response()
+    } else {
+        config.server.execute(request).await
+    };
+    Ok(finish_single(&config, stage, &response, headers))
 }
 
 #[cfg(feature = "sse")]
@@ -1042,12 +1055,11 @@ where
     B: http_body::Body<Data = Bytes> + Send + 'static,
     B::Error: Into<BoxError>,
 {
-    let (stage, mut request, _headers) = match decode_and_apply_post(&config, post).await {
+    let (stage, mut request, _) = match decode_and_apply_post(&config, post).await {
         Ok(v) => v,
         Err(response) => return Ok(response),
     };
-    crate::timer::attach_if_needed(&mut request, &config.server);
-    let unsupported = params::unsupported_persisted(&request, &config.server);
+    let unsupported = prepare_execution(&config, &mut request);
     Ok(execute_sse_inline(&config, stage, request, unsupported).await)
 }
 
@@ -1059,15 +1071,16 @@ where
     B: http_body::Body<Data = Bytes> + Send + 'static,
     B::Error: Into<BoxError>,
 {
-    let (stage, mut request, _headers) = match decode_and_apply_post(&config, post).await {
+    let (stage, mut request, _) = match decode_and_apply_post(&config, post).await {
         Ok(v) => v,
         Err(response) => return Ok(response),
     };
-    crate::timer::attach_if_needed(&mut request, &config.server);
-    let unsupported = params::unsupported_persisted(&request, &config.server);
+    let unsupported = prepare_execution(&config, &mut request);
     Ok(execute_multipart_inline(&config, stage, request, unsupported).await)
 }
 
+/// A decoded request for the service-level runners, which destructure it before
+/// their first `.await` so that no future keeps the spent parts and parameters.
 struct DecodedRequest {
     method: MethodKind,
     delivery: Delivery,
@@ -1081,22 +1094,27 @@ async fn run_decoded_single_service(
     config: Arc<GraphQLConfig>,
     decoded: DecodedRequest,
 ) -> Result<Response, Infallible> {
-    let (stage, request, headers) = match resolve_context(
-        &config,
-        decoded.method,
-        decoded.delivery,
-        decoded.parts,
-        decoded.params,
-        decoded.budget,
-    )
-    .await
-    {
-        Ok(v) => v,
-        Err(response) => return Ok(maybe_without_body(response, decoded.is_head)),
+    let DecodedRequest {
+        method,
+        delivery,
+        parts,
+        params,
+        budget,
+        is_head,
+    } = decoded;
+    let (stage, mut request, headers) =
+        match resolve_context(&config, method, delivery, parts, params, budget).await {
+            Ok(v) => v,
+            Err(response) => return Ok(maybe_without_body(response, is_head)),
+        };
+    let response = if prepare_execution(&config, &mut request) {
+        persisted_query_not_supported_response()
+    } else {
+        config.server.execute(request).await
     };
     Ok(maybe_without_body(
-        execute_single(&config, stage, request, headers).await,
-        decoded.is_head,
+        finish_single(&config, stage, &response, headers),
+        is_head,
     ))
 }
 
@@ -1105,24 +1123,23 @@ async fn run_decoded_sse_service(
     config: Arc<GraphQLConfig>,
     decoded: DecodedRequest,
 ) -> Result<Response, Infallible> {
-    let (stage, mut request, _headers) = match resolve_context(
-        &config,
-        decoded.method,
-        decoded.delivery,
-        decoded.parts,
-        decoded.params,
-        decoded.budget,
-    )
-    .await
-    {
-        Ok(v) => v,
-        Err(response) => return Ok(maybe_without_body(response, decoded.is_head)),
-    };
-    crate::timer::attach_if_needed(&mut request, &config.server);
-    let unsupported = params::unsupported_persisted(&request, &config.server);
+    let DecodedRequest {
+        method,
+        delivery,
+        parts,
+        params,
+        budget,
+        is_head,
+    } = decoded;
+    let (stage, mut request, _) =
+        match resolve_context(&config, method, delivery, parts, params, budget).await {
+            Ok(v) => v,
+            Err(response) => return Ok(maybe_without_body(response, is_head)),
+        };
+    let unsupported = prepare_execution(&config, &mut request);
     Ok(maybe_without_body(
         execute_sse_inline(&config, stage, request, unsupported).await,
-        decoded.is_head,
+        is_head,
     ))
 }
 
@@ -1130,24 +1147,23 @@ async fn run_decoded_multipart_service(
     config: Arc<GraphQLConfig>,
     decoded: DecodedRequest,
 ) -> Result<Response, Infallible> {
-    let (stage, mut request, _headers) = match resolve_context(
-        &config,
-        decoded.method,
-        decoded.delivery,
-        decoded.parts,
-        decoded.params,
-        decoded.budget,
-    )
-    .await
-    {
-        Ok(v) => v,
-        Err(response) => return Ok(maybe_without_body(response, decoded.is_head)),
-    };
-    crate::timer::attach_if_needed(&mut request, &config.server);
-    let unsupported = params::unsupported_persisted(&request, &config.server);
+    let DecodedRequest {
+        method,
+        delivery,
+        parts,
+        params,
+        budget,
+        is_head,
+    } = decoded;
+    let (stage, mut request, _) =
+        match resolve_context(&config, method, delivery, parts, params, budget).await {
+            Ok(v) => v,
+            Err(response) => return Ok(maybe_without_body(response, is_head)),
+        };
+    let unsupported = prepare_execution(&config, &mut request);
     Ok(maybe_without_body(
         execute_multipart_inline(&config, stage, request, unsupported).await,
-        decoded.is_head,
+        is_head,
     ))
 }
 
@@ -1708,6 +1724,65 @@ mod tests {
         }
     }
 
+    /// A nested `async fn` taking the `Request` by value would keep another
+    /// copy of it in every request's boxed future. Measured against
+    /// `Server::execute`'s own future, so the limit does not depend on it.
+    #[test]
+    fn service_futures_stay_flat() {
+        use axum::body::Body;
+
+        let graphql = GraphQL::new(test_server());
+        let get = || {
+            http::Request::get("/?query=%7Bok%7D")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let post = || {
+            http::Request::post("/")
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"query":"{ ok }"}"#))
+                .unwrap()
+        };
+
+        let execute = size_of_val(&graphql.config.server.execute(Request::new("{ ok }")));
+        let (parts, body) = post().into_parts();
+        let Prepared::Post(prepared) = graphql.prepare_request(parts, body) else {
+            panic!("a POST awaits its body");
+        };
+        let post_single = size_of_val(&run_post_single_service(
+            Arc::clone(&graphql.config),
+            prepared,
+        ));
+        let (parts, body) = get().into_parts();
+        let Prepared::Decoded {
+            method,
+            delivery,
+            parts,
+            params,
+            budget,
+        } = graphql.prepare_request(parts, body)
+        else {
+            panic!("a GET is decoded synchronously");
+        };
+        let decoded = DecodedRequest {
+            method,
+            delivery,
+            parts,
+            params,
+            budget,
+            is_head: false,
+        };
+        let get_single = size_of_val(&run_decoded_single_service(
+            Arc::clone(&graphql.config),
+            decoded,
+        ));
+
+        let limit = execute + 2 * (size_of::<Request>() + size_of::<HeaderMap>());
+        for (name, size) in [("POST", post_single), ("GET", get_single)] {
+            assert!(size <= limit, "{name} future: {size} bytes, limit {limit}");
+        }
+    }
+
     /// Exhaustively pins `ChainTimer::narrow` against `NarrowChainTimer` in
     /// `spec/ContextHookChain.tla` across every combination of
     /// `(ChainTimer variant, outer_deadline, step_budget)`.
@@ -1960,7 +2035,9 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::Instant;
 
-        const TIGHTENED: Duration = Duration::from_millis(2);
+        // The tightened deadline must still be ahead when the overrunning hook
+        // starts, so leave room for a loaded machine.
+        const TIGHTENED: Duration = Duration::from_millis(50);
 
         for async_tightens in [false, true] {
             let next_called = Arc::new(AtomicBool::new(false));

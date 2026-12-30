@@ -796,9 +796,9 @@ async fn borrowed_rejection_skips_the_trailing_owned_context_hook() {
     }
 }
 
-// Uses a short monotonic spin past a 50µs endpoint budget so the budget is
-// deterministically spent in the sync hook without blocking a Tokio worker with
-// `std::thread::sleep`.
+// Uses real time because `TimeoutBudget` measures elapsed
+// `std::time::Instant`: the sync hook spins past the deadline itself, so the
+// budget is always spent before the async hook is reached (no flakiness).
 #[tokio::test]
 async fn budget_spent_by_sync_hooks_skips_the_async_rest_of_the_chain() {
     let async_hook_called = Arc::new(AtomicBool::new(false));

@@ -182,7 +182,9 @@ async fn a_plain_http_request_is_not_upgraded() {
 #[tokio::test]
 async fn timeouts_and_protocol_errors_close_the_socket() {
     let (server, _) = server();
-    let ws = GraphQLWs::new(server).connection_init_timeout(Duration::from_millis(5));
+    // Only the first connection may time out: the others race a real client
+    // against the timer, so they are served without a short timeout.
+    let ws = GraphQLWs::new(server.clone()).connection_init_timeout(Duration::from_millis(5));
     let addr = serve(ws).await;
     let (mut client, _) = open(addr, Some(SUBPROTOCOL)).await;
     expect_close(
@@ -191,6 +193,8 @@ async fn timeouts_and_protocol_errors_close_the_socket() {
         "Connection initialisation timeout",
     )
     .await;
+
+    let addr = serve(GraphQLWs::new(server)).await;
 
     let (mut client, _) = open(addr, Some(SUBPROTOCOL)).await;
     send(
@@ -667,17 +671,19 @@ async fn a_client_that_stops_reading_stops_the_source() {
         r#"{"id":"f","type":"subscribe","payload":{"query":"subscription { forever }"}}"#,
     )
     .await;
-    // Let the server fill the TCP buffers, then check it stops pulling once
-    // backpressured.
+    // Let the server fill the TCP buffers, then check it stops: 100ms without
+    // a pull. The kernel may still take a little more after a shorter pause
+    // (its buffers grow), so a late pull restarts the window; a source that
+    // ignores backpressure never leaves one.
     let mut last = 0;
     let mut stable_ticks = 0;
     let mut settled = false;
-    for _ in 0..200 {
-        tokio::time::sleep(Duration::from_millis(5)).await;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
         let pulled = probe.pulled();
         if pulled > 0 && pulled == last {
             stable_ticks += 1;
-            if stable_ticks >= 3 {
+            if stable_ticks >= 4 {
                 settled = true;
                 break;
             }

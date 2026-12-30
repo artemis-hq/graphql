@@ -1177,6 +1177,10 @@ mod tests {
             Message::Text(r#"{"id":"1","type":"next","payload":{"data":{}}}"#.into()),
         );
         drop(server);
+        client_on(socket)
+    }
+
+    fn client_on(socket: Socket) -> WsClient {
         WsClient {
             socket,
             stash: WsStash::default(),
@@ -1197,6 +1201,19 @@ mod tests {
         assert!(msg.contains("graphql-transport-ws violation"), "{msg}");
         assert_eq!(file, file!());
         assert_eq!(line, expected_line);
+    }
+
+    #[test]
+    fn collect_for_reports_caller_location() {
+        let mut client = client_on(Socket::default());
+        let (msg, file, _) = crate::test_panic::capture(|| {
+            drop(client.collect_for("nope"));
+        });
+        assert!(
+            msg.starts_with(r#"collect_for("nope"): operation "nope" has no active subscription"#),
+            "{msg}"
+        );
+        assert_eq!(file, file!());
     }
 
     #[tokio::test]

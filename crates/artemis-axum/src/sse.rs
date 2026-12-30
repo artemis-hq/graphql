@@ -145,6 +145,9 @@ impl Stage {
 }
 
 /// Prefix and suffix framing a `next` SSE event.
+/// What surrounds each response's JSON in a `next` event. The serializer
+/// escapes every control character, so the JSON is one line and needs a single
+/// `data:` field.
 const NEXT_PREFIX: &[u8] = b"event: next\ndata: ";
 const NEXT_SUFFIX: &[u8] = b"\n\n";
 
@@ -294,24 +297,14 @@ mod tests {
     use artemis_server::stream::Stream;
 
     use super::*;
-    use crate::frame_buf::ReservePolicy;
+    use crate::frame_buf::encode_frame;
 
     fn next_event_into(
-        frame_buf: &mut FrameBuf,
-        events_emitted: &mut u8,
+        buf: &mut FrameBuf,
+        emitted: &mut u8,
         response: &GraphQLResponseBody,
     ) -> Bytes {
-        let emitted = *events_emitted;
-        let frame = frame_buf.write_json_frame(
-            ReservePolicy::StreamAmortized {
-                frames_emitted: emitted,
-            },
-            NEXT_PREFIX,
-            response,
-            NEXT_SUFFIX,
-        );
-        *events_emitted = events_emitted.saturating_add(1);
-        frame
+        encode_frame(buf, emitted, NEXT_PREFIX, response, NEXT_SUFFIX)
     }
 
     #[test]

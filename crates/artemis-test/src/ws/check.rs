@@ -613,3 +613,133 @@ pub(crate) fn classify_server(message: &Message) -> ServerFrame {
         _ => ServerFrame::Unknown,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn client(text: &str) -> ClientMsg {
+        classify_client(&Message::Text(text.into()))
+    }
+
+    fn server(text: &str) -> ServerFrame {
+        classify_server(&Message::Text(text.into()))
+    }
+
+    /// Text a JSON decoder must refuse as a whole: the server closes with 4400
+    /// for each, so the checker must not see a `subscribe` in it.
+    #[test]
+    fn malformed_json_is_never_a_protocol_message() {
+        let subscribe = |extra: &str| {
+            format!(r#"{{"id":"1","type":"subscribe","payload":{{"query":"{{ a }}"}}{extra}}}"#)
+        };
+        assert_eq!(client(&subscribe("")), ClientMsg::Subscribe("1".to_owned()));
+        for extra in [
+            ",",                      // trailing comma
+            r#","x""#,                // key without a value
+            r#","x":01"#,             // leading zero
+            r#","x":1."#,             // no fraction digits
+            r#","x":1e"#,             // no exponent digits
+            r#","x":1e999"#,          // not a finite number
+            r#","x":-"#,              // sign only
+            r#","x":tru"#,            // cut literal
+            r#","x":[1,]"#,           // trailing comma in a list
+            r#","x":"\q""#,           // unknown escape
+            r#","x":"\u12g4""#,       // bad hex digit
+            r#","x":"\ud800""#,       // lone high surrogate
+            r#","x":"\udc00""#,       // lone low surrogate
+            r#","x":"\ud800\u0041""#, // high surrogate without a low one
+            ",\"x\":\"\n\"",          // raw control character
+        ] {
+            let text = subscribe(extra);
+            assert_eq!(client(&text), ClientMsg::Other, "{text}");
+            let frame = text.replace("subscribe", "next");
+            assert_eq!(server(&frame), ServerFrame::Unknown, "{frame}");
+        }
+        for text in ["", "[]", "1", "{", r#"{"type":"complete","id":"1"} x"#] {
+            assert_eq!(client(text), ClientMsg::Other, "{text}");
+            assert_eq!(server(text), ServerFrame::Unknown, "{text}");
+        }
+        assert_eq!(
+            classify_client(&Message::Binary(vec![b'"', 0xff, b'"'].into())),
+            ClientMsg::Other
+        );
+    }
+
+    #[test]
+    fn nesting_is_limited_like_the_server() {
+        // The message object is one level itself.
+        let nested = |n: usize| {
+            format!(
+                r#"{{"type":"complete","id":"1","x":{}{}}}"#,
+                "[".repeat(n),
+                "]".repeat(n)
+            )
+        };
+        let max = artemis_core::json::DEFAULT_MAX_NESTING - 1;
+        assert_eq!(client(&nested(max)), ClientMsg::Complete("1".to_owned()));
+        assert_eq!(client(&nested(max + 1)), ClientMsg::Other);
+    }
+
+    #[test]
+    fn escapes_whitespace_and_duplicate_keys_decode() {
+        assert_eq!(
+            client(" {\t\"type\" : \"comp\\u006cete\", \"\\u0069d\":\"\\ud83d\\ude00\\n\"}\r\n"),
+            ClientMsg::Complete("\u{1f600}\n".to_owned())
+        );
+        // The last duplicate wins, also when it has the wrong type.
+        assert_eq!(
+            client(r#"{"id":"1","id":"2","type":"ping","type":"complete"}"#),
+            ClientMsg::Complete("2".to_owned())
+        );
+        assert_eq!(
+            client(r#"{"id":"1","id":2,"type":"complete"}"#),
+            ClientMsg::Other
+        );
+        // Only the server may write an empty id.
+        assert_eq!(client(r#"{"id":"","type":"complete"}"#), ClientMsg::Other);
+        assert_eq!(
+            server(r#"{"id":"","type":"complete"}"#),
+            ServerFrame::Complete(String::new())
+        );
+    }
+
+    #[test]
+    fn payload_shapes_are_checked_like_the_server() {
+        let subscribe = |payload: &str| {
+            client(&format!(
+                r#"{{"id":"1","type":"subscribe","payload":{payload}}}"#
+            ))
+        };
+        for payload in [
+            r#"{"query":"{ a }"}"#,
+            r#"{"query":"{ a }","operationName":null,"variables":null,"extensions":null}"#,
+            r#"{"query":"{ a }","operationName":"A","variables":{"x":1},"extensions":{}}"#,
+        ] {
+            assert_eq!(
+                subscribe(payload),
+                ClientMsg::Subscribe("1".to_owned()),
+                "{payload}"
+            );
+        }
+        for payload in [
+            "null",
+            "[]",
+            "{}",
+            r#"{"query":1}"#,
+            r#"{"query":"{ a }","operationName":1}"#,
+            r#"{"query":"{ a }","variables":[]}"#,
+            r#"{"query":"{ a }","extensions":"x"}"#,
+        ] {
+            assert_eq!(subscribe(payload), ClientMsg::Other, "{payload}");
+        }
+
+        let init = |payload: &str| client(&format!(r#"{{"type":"connection_init"{payload}}}"#));
+        for payload in ["", r#","payload":null"#, r#","payload":{"token":"t"}"#] {
+            assert_eq!(init(payload), ClientMsg::Init, "{payload}");
+        }
+        for payload in [r#","payload":1"#, r#","payload":[]"#] {
+            assert_eq!(init(payload), ClientMsg::Other, "{payload}");
+        }
+    }
+}

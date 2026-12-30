@@ -297,5 +297,17 @@ mod tests {
             (before..=after).contains(&line),
             "line {line} not in {before}..={after}"
         );
+
+        let before = line!();
+        let (msg, file, line) = test_panic::capture(|| {
+            let _ = tester.query("{ stall }").execute_blocking();
+        });
+        let after = line!();
+        assert!(msg.contains("can never complete"), "{msg}");
+        assert_eq!(file, file!());
+        assert!(
+            (before..=after).contains(&line),
+            "line {line} not in {before}..={after}"
+        );
     }
 }

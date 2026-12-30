@@ -6,18 +6,14 @@ use std::sync::Arc;
 use artemis_core::{RequestData, ScalarCoercer, SchemaBuilder, Value};
 use artemis_dataloader::{BatchLoader, DataLoader, LoaderConfig, LoaderObserver, TryBatchLoader};
 
-#[cfg(doc)]
-use crate::context::Ctx;
 use crate::context::LoaderContext;
-#[cfg(doc)]
-use crate::diagnostics::DiagnosticCode;
 use crate::directive::DirectiveWiring;
 use crate::error::Error;
 use crate::loaders::LoaderFactory;
 use crate::scalar::FnScalar;
 
 #[cfg(doc)]
-use super::Requirements;
+use super::registrations::doc_links::*;
 use super::registrations::impl_resolver_methods;
 use super::{ScalarRegistration, ScalarRegistrationMode, ServerBuilder};
 

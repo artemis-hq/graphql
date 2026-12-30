@@ -21,6 +21,11 @@ use artemis_server::{Request, Server, Value, codes, stream, stream::Stream};
 
 use crate::common::{DropFlag, TokioTimer};
 
+/// Real-clock timeout of the synchronous tests: they assert that the first
+/// resolver ran, so it must not expire before execution starts, even on a
+/// loaded machine.
+const SYNC_TIMEOUT: Duration = Duration::from_millis(50);
+
 /// Spin briefly until the real clock passes `deadline` so synchronous
 /// cooperative-cancellation tests exercise `Instant::now() >= deadline`
 /// without blocking worker threads in 100ms `std::thread::sleep` loops.
@@ -115,7 +120,7 @@ async fn serial_mutation_aborts_before_starting_subsequent_fields() {
     // Sync m1 exceeds timeout -> sync m2 must never run.
     let server = Server::builder()
         .sdl("type Query { ok: Boolean } type Mutation { m1: Int! m2: Int! }")
-        .timeout(Some(Duration::from_millis(5)))
+        .timeout(Some(SYNC_TIMEOUT))
         .query("ok", |_| Ok(true))
         .mutation("m1", move |ctx| {
             m1_flag.store(true, Ordering::SeqCst);
@@ -171,7 +176,7 @@ async fn sync_parallel_fields_and_lists_abort_cooperatively() {
 
     let server = Server::builder()
         .sdl("type Query { a: Int! b: Int! items: [Item!]! } type Item { val: Int! }")
-        .timeout(Some(Duration::from_millis(5)))
+        .timeout(Some(SYNC_TIMEOUT))
         .query("a", |ctx| {
             wait_past_deadline(ctx.deadline());
             Ok(1)
@@ -324,7 +329,7 @@ async fn federation_sync_entities_abort_on_timeout() {
 
     let server = Server::builder()
         .sdl(sdl)
-        .timeout(Some(Duration::from_millis(5)))
+        .timeout(Some(SYNC_TIMEOUT))
         .query("ok", |_| Ok(true))
         .entity("SyncSlow", move |ctx, rep| {
             if sc.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -525,7 +530,7 @@ async fn instrumentation_runs_cancelled_hooks_inner_to_outer_on_sync_timeout() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let server = Server::builder()
         .sdl("type Query { slowSync: Int! nextSync: Int! }")
-        .timeout(Some(Duration::from_millis(5)))
+        .timeout(Some(SYNC_TIMEOUT))
         .instrumentation(TraceInst {
             name: "outer",
             events: Arc::clone(&events),

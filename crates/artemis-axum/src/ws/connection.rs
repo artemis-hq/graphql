@@ -505,6 +505,8 @@ where
         let mut progress = false;
 
         // 1. Graceful shutdown (only while open -> may move to Closing).
+        // Cheap lock-free load here; `Notify` registration happens only right
+        // before `poll_conn` returns `Poll::Pending` without self-waking.
         if self.shutdown.is_triggered() {
             self.shutdown.release_wait();
             if self.phase().is_open() {

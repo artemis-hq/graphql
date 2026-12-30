@@ -1733,19 +1733,23 @@ impl ServerBuilder {
     ///     .build()
     ///     .unwrap();
     /// ```
-    pub fn query<F, Out, M>(mut self, field_name: impl Into<String>, f: F) -> Self
+    // `query`, `query_async_fn`, `subscription_async_fn` and `entity_async_fn` take
+    // `self`, not `mut self`: rustc quotes their signatures in users' errors
+    // (`tests/ui`).
+    pub fn query<F, Out, M>(self, field_name: impl Into<String>, f: F) -> Self
     where
         F: Fn(Ctx<'_>) -> Out + Send + Sync + 'static,
         M: marker::Sealed,
         Out: FieldOutput<M>,
     {
         use registrations::RegistrationSink as _;
-        self.record_built_field(
+        let mut this = self;
+        this.record_built_field(
             Target::Root(OperationType::Query),
             field_name.into(),
             Out::into_built(f, marker::Token(())),
         );
-        self
+        this
     }
 
     /// Register a named `async fn(&Ctx<'_>) -> Result<T, Error>` on the query
@@ -1766,7 +1770,7 @@ impl ServerBuilder {
     ///     .build()
     ///     .unwrap();
     /// ```
-    pub fn query_async_fn<F, T, M>(mut self, field_name: impl Into<String>, f: F) -> Self
+    pub fn query_async_fn<F, T, M>(self, field_name: impl Into<String>, f: F) -> Self
     where
         F: for<'a> AsyncCtxFn<'a>,
         for<'a> <F as AsyncCtxFn<'a>>::Fut: Future<Output = Result<T, Error>> + Send,
@@ -1774,12 +1778,13 @@ impl ServerBuilder {
         T: FieldItem<M>,
     {
         use registrations::RegistrationSink as _;
-        self.record_built_field(
+        let mut this = self;
+        this.record_built_field(
             Target::Root(OperationType::Query),
             field_name.into(),
             T::build_borrowing_async(f, marker::Token(())),
         );
-        self
+        this
     }
 
     /// Register a named `async fn(&Ctx<'_>) -> Result<S, Error>` as the
@@ -1812,7 +1817,7 @@ impl ServerBuilder {
     ///     .build()
     ///     .unwrap();
     /// ```
-    pub fn subscription_async_fn<F, S>(mut self, field_name: impl Into<String>, f: F) -> Self
+    pub fn subscription_async_fn<F, S>(self, field_name: impl Into<String>, f: F) -> Self
     where
         F: for<'a> AsyncCtxFn<'a>,
         for<'a> <F as AsyncCtxFn<'a>>::Fut: Future<Output = Result<S, Error>> + Send,
@@ -1820,12 +1825,13 @@ impl ServerBuilder {
         S::Item: IntoEvent,
     {
         use registrations::RegistrationSink as _;
-        self.record_built_subscribe(
+        let mut this = self;
+        this.record_built_subscribe(
             Target::Root(OperationType::Subscription),
             field_name.into(),
             build_subscription_async_fn(f),
         );
-        self
+        this
     }
 
     /// Register a named `async fn(&EntityCtx<'_>, Representation) -> Result<T, Error>`
@@ -1864,14 +1870,15 @@ impl ServerBuilder {
     ///     .build()
     ///     .unwrap();
     /// ```
-    pub fn entity_async_fn<F, T>(mut self, type_name: impl Into<String>, f: F) -> Self
+    pub fn entity_async_fn<F, T>(self, type_name: impl Into<String>, f: F) -> Self
     where
         F: for<'a> AsyncEntityCtxFn<'a>,
         for<'a> <F as AsyncEntityCtxFn<'a>>::Fut: Future<Output = Result<T, Error>> + Send,
         T: IntoResolvedValue + Send + 'static,
     {
         use registrations::RegistrationSink as _;
-        self.record_entity(type_name.into(), build_entity_async_fn(f).make);
-        self
+        let mut this = self;
+        this.record_entity(type_name.into(), build_entity_async_fn(f).make);
+        this
     }
 }

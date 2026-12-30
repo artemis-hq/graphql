@@ -222,6 +222,15 @@ impl ExplicitRoot {
 /// (`spec/SdlIndex.tla`). [`finish`](Self::finish) consumes the state and
 /// returns the resolved [`RootSlot`]s, so an event after resolution does not
 /// compile.
+///
+/// - [`Implicit`](Self::Implicit): no `schema { ... }` definition has been
+///   seen yet. `extend schema { op: T }` records explicit bindings (first-wins,
+///   tracking duplicates) while keeping default names (`Query`, `Mutation`,
+///   `Subscription`) eligible for any unbound operation.
+/// - [`Explicit`](Self::Explicit): a `schema { ... }` definition was seen;
+///   only explicitly declared root operations (from `schema` or
+///   `extend schema`, with `schema` taking precedence over `extend schema` and
+///   first-wins within each) are resolved, never implicit default names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RootState {
     Implicit { declared: [ExtRoot; 3] },
@@ -360,7 +369,6 @@ mod tests {
     const S_SCHEMA_B: StrSpan = StrSpan { start: 1, len: 1 };
     const S_EXT_A: StrSpan = StrSpan { start: 2, len: 7 };
     const S_EXT_B: StrSpan = StrSpan { start: 9, len: 5 };
-    const S_EXT_C: StrSpan = StrSpan { start: 14, len: 5 };
     const S_GHOST: StrSpan = StrSpan { start: 19, len: 8 };
 
     fn apply(events: &[RootEvent]) -> RootState {
@@ -370,106 +378,154 @@ mod tests {
             .fold(RootState::new(), RootState::transition)
     }
 
+    /// Implicit state with `root` in `slot` and the other roots unbound.
+    fn implicit(root: Root, slot: ExtRoot) -> RootState {
+        let mut declared = [ExtRoot::Unbound; 3];
+        declared[root.index()] = slot;
+        RootState::Implicit { declared }
+    }
+
+    fn explicit(root: Root, slot: ExplicitRoot) -> RootState {
+        let mut declared = [ExplicitRoot::Unbound; 3];
+        declared[root.index()] = slot;
+        RootState::Explicit { declared }
+    }
+
+    /// Pins every `(slot, event)` pair of [`RootState::transition`] against
+    /// `spec/SdlIndex.tla`: 3 implicit and 5 explicit slot states, each under
+    /// `SchemaDef`, `BindSchema`, and `BindExt`. Events after `finish` do not
+    /// compile because `finish` consumes `self`.
     #[test]
-    fn root_state_transitions_and_precedence() {
-        // Implicit BindExt: Unbound -> Bound -> Duplicate (absorbing, first-wins).
-        let imp_bound = apply(&[RootEvent::BindExt(Root::Mutation, S_EXT_A)]);
-        let imp_dup = imp_bound
-            .transition(RootEvent::BindExt(Root::Mutation, S_EXT_B))
-            .transition(RootEvent::BindExt(Root::Mutation, S_EXT_C));
-        assert_eq!(
-            imp_dup,
-            RootState::Implicit {
-                declared: [
-                    ExtRoot::Unbound,
-                    ExtRoot::Duplicate {
-                        first: S_EXT_A,
-                        duplicate: S_EXT_B,
-                    },
-                    ExtRoot::Unbound,
-                ],
-            }
-        );
+    #[allow(clippy::too_many_lines)]
+    fn root_state_transition_table_agrees_with_model() {
+        use ExplicitRoot as X;
+        use ExtRoot as E;
 
-        // SchemaDef promotes Implicit -> Explicit preserving ext bindings, and is idempotent.
-        let exp_from_ext = imp_bound.transition(RootEvent::SchemaDef);
-        assert_eq!(exp_from_ext.transition(RootEvent::SchemaDef), exp_from_ext);
-        assert_eq!(
-            exp_from_ext,
-            RootState::Explicit {
-                declared: [
-                    ExplicitRoot::Unbound,
-                    ExplicitRoot::FromExt(S_EXT_A),
-                    ExplicitRoot::Unbound,
-                ],
-            }
-        );
-
-        // Schema binding always supersedes ext bindings (whether single or duplicate),
-        // and DuplicateFromSchema is absorbing for subsequent schema/ext events.
-        for events in [
-            vec![
-                RootEvent::BindExt(Root::Mutation, S_EXT_A),
-                RootEvent::BindSchema(Root::Mutation, S_SCHEMA_A),
-            ],
-            vec![
-                RootEvent::BindExt(Root::Mutation, S_EXT_A),
-                RootEvent::BindExt(Root::Mutation, S_EXT_B),
-                RootEvent::BindSchema(Root::Mutation, S_SCHEMA_A),
-            ],
-            vec![
-                RootEvent::SchemaDef,
-                RootEvent::BindExt(Root::Mutation, S_EXT_A),
-                RootEvent::BindSchema(Root::Mutation, S_SCHEMA_A),
-                RootEvent::BindExt(Root::Mutation, S_EXT_C),
-                RootEvent::BindSchema(Root::Mutation, S_SCHEMA_B),
-            ],
-            vec![
-                RootEvent::BindSchema(Root::Mutation, S_SCHEMA_A),
-                RootEvent::BindExt(Root::Mutation, S_EXT_A),
-            ],
-        ] {
-            assert_eq!(
-                apply(&events),
-                RootState::Explicit {
-                    declared: [
-                        ExplicitRoot::Unbound,
-                        ExplicitRoot::DuplicateFromSchema {
-                            first: S_SCHEMA_A,
-                            duplicate: S_EXT_A,
-                        },
-                        ExplicitRoot::Unbound,
-                    ],
+        let next = StrSpan { start: 30, len: 3 };
+        // slot -> (after `SchemaDef`, after `BindSchema(next)`, after `BindExt(next)`)
+        let implicit_table = [
+            (E::Unbound, X::Unbound, X::FromSchema(next), E::Bound(next)),
+            (
+                E::Bound(S_EXT_A),
+                X::FromExt(S_EXT_A),
+                // The schema binding takes precedence over the earlier extension.
+                X::DuplicateFromSchema {
+                    first: next,
+                    duplicate: S_EXT_A,
                 },
-                "{events:?}"
-            );
-        }
+                E::Duplicate {
+                    first: S_EXT_A,
+                    duplicate: next,
+                },
+            ),
+            (
+                E::Duplicate {
+                    first: S_EXT_A,
+                    duplicate: S_EXT_B,
+                },
+                X::DuplicateFromExt {
+                    first: S_EXT_A,
+                    duplicate: S_EXT_B,
+                },
+                X::DuplicateFromSchema {
+                    first: next,
+                    duplicate: S_EXT_A,
+                },
+                // Absorbing: a third binding changes nothing.
+                E::Duplicate {
+                    first: S_EXT_A,
+                    duplicate: S_EXT_B,
+                },
+            ),
+        ];
+        // slot -> (after `BindSchema(next)`, after `BindExt(next)`); `SchemaDef`
+        // is idempotent in every explicit state.
+        let schema_dup = X::DuplicateFromSchema {
+            first: S_SCHEMA_A,
+            duplicate: S_SCHEMA_B,
+        };
+        let ext_dup = X::DuplicateFromExt {
+            first: S_EXT_A,
+            duplicate: S_EXT_B,
+        };
+        let explicit_table = [
+            (X::Unbound, X::FromSchema(next), X::FromExt(next)),
+            (
+                X::FromSchema(S_SCHEMA_A),
+                X::DuplicateFromSchema {
+                    first: S_SCHEMA_A,
+                    duplicate: next,
+                },
+                X::DuplicateFromSchema {
+                    first: S_SCHEMA_A,
+                    duplicate: next,
+                },
+            ),
+            (
+                X::FromExt(S_EXT_A),
+                X::DuplicateFromSchema {
+                    first: next,
+                    duplicate: S_EXT_A,
+                },
+                X::DuplicateFromExt {
+                    first: S_EXT_A,
+                    duplicate: next,
+                },
+            ),
+            (schema_dup, schema_dup, schema_dup),
+            (
+                ext_dup,
+                X::DuplicateFromSchema {
+                    first: next,
+                    duplicate: S_EXT_A,
+                },
+                ext_dup,
+            ),
+        ];
 
-        // Duplicate schema bindings keep first-wins and are absorbing.
-        let schema_dup = apply(&[
-            RootEvent::BindSchema(Root::Query, S_SCHEMA_A),
-            RootEvent::BindSchema(Root::Query, S_SCHEMA_B),
-            RootEvent::BindExt(Root::Query, S_EXT_C),
-        ]);
-        assert_eq!(
-            schema_dup,
-            RootState::Explicit {
-                declared: [
-                    ExplicitRoot::DuplicateFromSchema {
-                        first: S_SCHEMA_A,
-                        duplicate: S_SCHEMA_B,
-                    },
-                    ExplicitRoot::Unbound,
-                    ExplicitRoot::Unbound,
-                ],
+        for root in ALL_ROOTS {
+            assert_eq!(RootState::new(), implicit(root, E::Unbound));
+            for (slot, on_def, on_schema, on_ext) in implicit_table {
+                let state = implicit(root, slot);
+                assert_eq!(
+                    state.transition(RootEvent::SchemaDef),
+                    explicit(root, on_def),
+                    "{root:?} {slot:?} + SchemaDef"
+                );
+                assert_eq!(
+                    state.transition(RootEvent::BindSchema(root, next)),
+                    explicit(root, on_schema),
+                    "{root:?} {slot:?} + BindSchema"
+                );
+                assert_eq!(
+                    state.transition(RootEvent::BindExt(root, next)),
+                    implicit(root, on_ext),
+                    "{root:?} {slot:?} + BindExt"
+                );
             }
-        );
+            for (slot, on_schema, on_ext) in explicit_table {
+                let state = explicit(root, slot);
+                assert_eq!(
+                    state.transition(RootEvent::SchemaDef),
+                    state,
+                    "{root:?} {slot:?} + SchemaDef"
+                );
+                assert_eq!(
+                    state.transition(RootEvent::BindSchema(root, next)),
+                    explicit(root, on_schema),
+                    "{root:?} {slot:?} + BindSchema"
+                );
+                assert_eq!(
+                    state.transition(RootEvent::BindExt(root, next)),
+                    explicit(root, on_ext),
+                    "{root:?} {slot:?} + BindExt"
+                );
+            }
+        }
     }
 
     #[test]
     fn root_state_finish_resolves_defaults_explicit_and_missing() {
-        let imp_bound = apply(&[RootEvent::BindExt(Root::Mutation, S_EXT_A)]);
-        let exp_from_ext = imp_bound.transition(RootEvent::SchemaDef);
         let by_span = |span: StrSpan| match span {
             S_EXT_A => RootLookup::Object(2),
             S_SCHEMA_A => RootLookup::Object(3),
@@ -481,13 +537,55 @@ mod tests {
             "Subscription" => RootLookup::NonObject(Kind::Enum),
             _ => RootLookup::Missing,
         };
+        let imp_bound = apply(&[RootEvent::BindExt(Root::Mutation, S_EXT_A)]);
+        let imp_dup = imp_bound.transition(RootEvent::BindExt(Root::Mutation, S_EXT_B));
+        let dup_slot = RootSlot::Duplicate {
+            first: PrimaryRootSlot::Valid(2),
+            duplicate: S_EXT_B,
+        };
+
+        // Implicit: unbound slots fall back to default-named object types.
         assert_eq!(
             imp_bound.finish(by_span, by_default),
             [RootSlot::Valid(0), RootSlot::Valid(2), RootSlot::Unset]
         );
         assert_eq!(
-            exp_from_ext.finish(by_span, by_default),
+            imp_dup.finish(by_span, by_default),
+            [RootSlot::Valid(0), dup_slot, RootSlot::Unset]
+        );
+        assert_eq!(
+            apply(&[RootEvent::BindExt(Root::Subscription, S_GHOST)])
+                .finish(by_span, |_| RootLookup::Missing),
+            [RootSlot::Unset, RootSlot::Unset, RootSlot::Missing(S_GHOST)]
+        );
+
+        // Explicit: default names are never bound.
+        assert_eq!(
+            imp_bound
+                .transition(RootEvent::SchemaDef)
+                .finish(by_span, by_default),
             [RootSlot::Unset, RootSlot::Valid(2), RootSlot::Unset]
+        );
+        assert_eq!(
+            imp_dup
+                .transition(RootEvent::SchemaDef)
+                .finish(by_span, by_default),
+            [RootSlot::Unset, dup_slot, RootSlot::Unset]
+        );
+        assert_eq!(
+            apply(&[
+                RootEvent::BindSchema(Root::Query, S_SCHEMA_A),
+                RootEvent::BindSchema(Root::Query, S_SCHEMA_B),
+            ])
+            .finish(by_span, by_default),
+            [
+                RootSlot::Duplicate {
+                    first: PrimaryRootSlot::Valid(3),
+                    duplicate: S_SCHEMA_B,
+                },
+                RootSlot::Unset,
+                RootSlot::Unset,
+            ]
         );
         assert_eq!(
             apply(&[

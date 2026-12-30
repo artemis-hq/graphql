@@ -1154,6 +1154,17 @@ fn percent_encode(s: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn into_request_reports_caller_location() {
+        let http = HttpTester::new(axum::Router::new()).at("/bad uri");
+        let request = http.post("{ ok }");
+        let (msg, file, _) = crate::test_panic::capture(|| {
+            let _ = request.into_request();
+        });
+        assert!(msg.contains("a valid request"), "{msg}");
+        assert_eq!(file, file!());
+    }
+
     /// Verify `SseDecoder` maintains `0 <= pos <= scanned <= buf.len()` across
     /// split delimiters, compaction at >= 4096 bytes, and non-UTF-8 block errors.
     #[test]

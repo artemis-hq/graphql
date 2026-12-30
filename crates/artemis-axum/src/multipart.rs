@@ -241,24 +241,10 @@ mod tests {
     use artemis_server::stream::Stream;
 
     use super::*;
-    use crate::frame_buf::ReservePolicy;
+    use crate::frame_buf::encode_frame;
 
-    fn part_into(
-        frame_buf: &mut FrameBuf,
-        parts_emitted: &mut u8,
-        response: &GraphQLResponseBody,
-    ) -> Bytes {
-        let emitted = *parts_emitted;
-        let frame = frame_buf.write_json_frame(
-            ReservePolicy::StreamAmortized {
-                frames_emitted: emitted,
-            },
-            PART_HEAD,
-            response,
-            b"",
-        );
-        *parts_emitted = parts_emitted.saturating_add(1);
-        frame
+    fn part_into(buf: &mut FrameBuf, emitted: &mut u8, response: &GraphQLResponseBody) -> Bytes {
+        encode_frame(buf, emitted, PART_HEAD, response, b"")
     }
 
     /// Pins the slab buffer rows of `spec/MultipartBody.tla` (`WritePart`):

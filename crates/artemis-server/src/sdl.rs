@@ -354,6 +354,10 @@ struct SchemaIndexBuilder<'a> {
     extra_impl_chunks: Vec<RangeChunk>,
     directive_definitions: Vec<StrSpan>,
     federation_detected: bool,
+    /// Canonical [`Kind`] of each `TypeDefinition` across all documents (first
+    /// definition wins), collected before indexing definitions and extensions
+    /// in document order so mismatched extensions are rejected even when they
+    /// precede the definition.
     def_kinds: HashMap<&'a str, Kind, FnvBuildHasher>,
     root_state: RootState,
 }

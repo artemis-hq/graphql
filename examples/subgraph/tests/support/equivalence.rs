@@ -229,6 +229,7 @@ async fn assert_incremental_equivalent(hand: &Side, other: &Side, label: &str) {
         .into_iter()
         .map(|r| r.to_json_string())
         .collect();
+    assert!(expected.len() > 1, "not incremental: {expected:?}");
     let actual: Vec<String> = other
         .tester
         .query(INCREMENTAL)

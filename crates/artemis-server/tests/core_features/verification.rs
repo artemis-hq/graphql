@@ -9,7 +9,7 @@ use artemis_core::FieldError;
 use artemis_dataloader::{BatchLoader, DataLoader};
 use artemis_server::{
     DiagnosticCode as C, FederationMode, FilteredRequirements, Request, RequirementContext,
-    Requirements, Server, ServerBuilder, Value,
+    Requirements, Server, ServerBuilder, Value, stream,
 };
 
 const LIBRARY: &str = r"
@@ -1535,6 +1535,28 @@ struct TagScopingCase {
     expected: &'static [(C, &'static str)],
 }
 
+/// Two tags spread over root, object, and entity blocks (see the last two
+/// [`TAG_SCOPING_CASES`]).
+const MULTI_TAG_SDL: &str = r#"
+    extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+    extend type Query @federation__tag(name: "internal") { adminQ: String }
+    extend type Query @federation__tag(name: "beta") { betaQ: String }
+    type Query { publicQ: String }
+    type Mutation { publicMut: String }
+    extend type Mutation @federation__tag(name: "internal") { adminMut: String }
+    type Product @key(fields: "id") { id: ID! publicArg(x: Int): String }
+    extend type Product @federation__tag(name: "internal") { adminArg(x: Int): String }
+    extend type SecretEntity @key(fields: "id") @federation__tag(name: "internal") { id: ID! secretArg(x: Int): String }
+    type DualKey @key(fields: "id") { id: ID! }
+    extend type DualKey @key(fields: "sku") @federation__tag(name: "internal") { sku: ID! }
+    type OnlyTaggedResolvable @key(fields: "id", resolvable: false) { id: ID! }
+    extend type OnlyTaggedResolvable @key(fields: "sku") @federation__tag(name: "internal") { sku: ID! }
+    type WholeTagged @key(fields: "id") { id: ID! baseArg(x: Int): String }
+    extend type WholeTagged @federation__tag(name: "internal")
+    extend type SplitTagged @key(fields: "id") @federation__tag(name: "internal") { id: ID! }
+    extend type SplitTagged @key(fields: "sku") @federation__tag(name: "beta") { sku: ID! }
+"#;
+
 const TAG_SCOPING_CASES: &[TagScopingCase] = &[
     TagScopingCase {
         label: "plain_extend_type_query",
@@ -1603,31 +1625,29 @@ const TAG_SCOPING_CASES: &[TagScopingCase] = &[
     },
     TagScopingCase {
         label: "entities_keys_fieldless_and_multi_tags",
-        sdl: r#"
-            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
-            extend type Query @federation__tag(name: "internal") { adminQ: String }
-            extend type Query @federation__tag(name: "beta") { betaQ: String }
-            type Query { publicQ: String }
-            type Product @key(fields: "id") { id: ID! publicArg(x: Int): String }
-            extend type Product @federation__tag(name: "internal") { adminArg(x: Int): String }
-            extend type SecretEntity @key(fields: "id") @federation__tag(name: "internal") { id: ID! secretArg(x: Int): String }
-            type DualKey @key(fields: "id") { id: ID! }
-            extend type DualKey @key(fields: "sku") @federation__tag(name: "internal") { sku: ID! }
-            type OnlyTaggedResolvable @key(fields: "id", resolvable: false) { id: ID! }
-            extend type OnlyTaggedResolvable @key(fields: "sku") @federation__tag(name: "internal") { sku: ID! }
-            type WholeTagged @key(fields: "id") { id: ID! baseArg(x: Int): String }
-            extend type WholeTagged @federation__tag(name: "internal")
-            extend type SplitTagged @key(fields: "id") @federation__tag(name: "internal") { id: ID! }
-            extend type SplitTagged @key(fields: "sku") @federation__tag(name: "beta") { sku: ID! }
-        "#,
+        sdl: MULTI_TAG_SDL,
         tags: &["internal"],
         expected: &[
             (C::MissingResolver, "Query.betaQ"),
             (C::MissingResolver, "Query.publicQ"),
+            (C::MissingResolver, "Mutation.publicMut"),
             (C::MissingResolver, "Product.publicArg"),
             (C::MissingEntityResolver, "Product"),
             (C::MissingEntityResolver, "DualKey"),
+            // Its `sku` key is not tagged "internal".
             (C::MissingEntityResolver, "SplitTagged"),
+        ],
+    },
+    TagScopingCase {
+        label: "entities_keys_fieldless_and_multi_tags_both_ignored",
+        sdl: MULTI_TAG_SDL,
+        tags: &["internal", "beta"],
+        expected: &[
+            (C::MissingResolver, "Query.publicQ"),
+            (C::MissingResolver, "Mutation.publicMut"),
+            (C::MissingResolver, "Product.publicArg"),
+            (C::MissingEntityResolver, "Product"),
+            (C::MissingEntityResolver, "DualKey"),
         ],
     },
 ];
@@ -1643,13 +1663,31 @@ fn ignore_tag_extension_and_entity_scoping_matrix() {
             .tags
             .iter()
             .fold(FilteredRequirements::default(), |r, &t| r.ignore_tag(t));
-        let err = build_err(Server::builder().sdl(case.sdl).requirements(req));
+        let err = build_err(Server::builder().sdl(case.sdl).requirements(req.clone()));
         let want: Vec<_> = case
             .expected
             .iter()
             .map(|&(code, coord)| (code, Some(coord.to_owned())))
             .collect();
         assert_eq!(problems(&err), want, "{}: {err}", case.label);
+
+        // Wiring exactly what was reported is enough to build.
+        let mut builder = Server::builder().sdl(case.sdl).requirements(req);
+        for &(code, coord) in case.expected {
+            builder = match (code, coord.split_once('.')) {
+                (C::MissingResolver, Some((ty, field))) => {
+                    builder.resolver(ty, field, |_| Ok(Value::Null))
+                }
+                (C::MissingSubscribeResolver, Some((_, field))) => {
+                    builder.subscription(field, |_| Ok(stream::iter([Value::Null])))
+                }
+                (C::MissingEntityResolver, None) => builder.entity_from_representation(coord),
+                other => panic!("{}: unexpected problem {other:?}", case.label),
+            };
+        }
+        if let Err(e) = builder.build() {
+            panic!("{}: wiring the reported coordinates: {e}", case.label);
+        }
     }
 }
 
@@ -1671,6 +1709,10 @@ fn ignore_tag_sdl_printing_and_transformed_subgraph_scoping() {
     assert!(
         !service_sdl.contains("adminB: String @tag"),
         "{service_sdl}"
+    );
+    assert!(
+        service_sdl.contains(r#"extend type Query @tag(name: \"internal\")"#),
+        "the original extension is kept: {service_sdl}"
     );
 
     let transformed =

@@ -666,27 +666,33 @@ pub(crate) fn encode_frame_isolated(
     response: &GraphQLResponseBody,
     suffix: &[u8],
 ) -> Bytes {
-    let encode = |fb: &mut FrameBuf, count: &mut u8, resp: &GraphQLResponseBody| {
-        let frame = fb.write_json_frame(
-            ReservePolicy::StreamAmortized {
-                frames_emitted: *count,
-            },
-            prefix,
-            resp,
-            suffix,
-        );
-        *count = count.saturating_add(1);
-        frame
-    };
-    if let Ok(frame) =
-        std::panic::catch_unwind(AssertUnwindSafe(|| encode(frame_buf, emitted, response)))
-    {
+    if let Ok(frame) = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        encode_frame(frame_buf, emitted, prefix, response, suffix)
+    })) {
         return frame;
     }
     let old = std::mem::replace(stream, ResponseStream::finished());
     let _ = std::panic::catch_unwind(AssertUnwindSafe(move || drop(old)));
     let err = GraphQLResponseBody::from_errors(vec![GraphQLError::new("Internal server error")]);
-    encode(frame_buf, emitted, &err)
+    encode_frame(frame_buf, emitted, prefix, &err, suffix)
+}
+
+/// Write one HTTP streaming frame (`prefix + response JSON + suffix`) into
+/// `frame_buf` and count it in `emitted`, which drives the slab reservation.
+/// Consecutive frames share one slab allocation until it is full.
+pub(crate) fn encode_frame(
+    frame_buf: &mut FrameBuf,
+    emitted: &mut u8,
+    prefix: &[u8],
+    response: &GraphQLResponseBody,
+    suffix: &[u8],
+) -> Bytes {
+    let policy = ReservePolicy::StreamAmortized {
+        frames_emitted: *emitted,
+    };
+    let frame = frame_buf.write_json_frame(policy, prefix, response, suffix);
+    *emitted = emitted.saturating_add(1);
+    frame
 }
 
 #[cfg(test)]
