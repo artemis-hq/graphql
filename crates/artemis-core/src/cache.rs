@@ -87,6 +87,40 @@ const MAX_SHARDS: usize = 32;
 /// Minimum entries per shard before increasing the shard count.
 const MIN_ENTRIES_PER_SHARD: usize = 16;
 
+/// Largest power of two representable in `usize`.
+const MAX_POWER_OF_TWO_USIZE: usize = 1usize << (usize::BITS - 1);
+
+/// Upper bound on the per-shard capacity used to size [`TinyLfuFilter`].
+///
+/// Caps per-shard filter memory at 160 KiB (128 KiB doorkeeper + 32 KiB
+/// Count-Min Sketch, <= 5 MiB across [`MAX_SHARDS`] saturated shards) so huge
+/// `max_entries` values (such as `usize::MAX` for byte-bounded caches) never
+/// overflow `next_power_of_two()` or trigger OOM allocations, while remaining
+/// exact for caches up to 131,072 entries across 32 shards.
+const MAX_FILTER_SHARD_CAP: usize = 4_096;
+
+/// Maximum doorkeeper Bloom filter width in bits (`1_048_576` bits = 128 KiB).
+const MAX_DOORKEEPER_BITS: usize = match (MAX_FILTER_SHARD_CAP * 8 * 32).checked_next_power_of_two()
+{
+    Some(bits) => bits,
+    None => panic!("MAX_FILTER_SHARD_CAP overflows doorkeeper_bits"),
+};
+
+/// Maximum Count-Min Sketch row width in 4-bit counters (`16_384` = 32 KiB across 4 rows).
+const MAX_SKETCH_WIDTH: usize = match (MAX_FILTER_SHARD_CAP * 4).checked_next_power_of_two() {
+    Some(width) => width,
+    None => panic!("MAX_FILTER_SHARD_CAP overflows sketch_width"),
+};
+
+const _: () = {
+    assert!(MAX_DOORKEEPER_BITS >= 1024);
+    assert!(MAX_DOORKEEPER_BITS.is_power_of_two());
+    assert!(MAX_DOORKEEPER_BITS.is_multiple_of(64));
+    assert!(MAX_SKETCH_WIDTH >= 64);
+    assert!(MAX_SKETCH_WIDTH.is_power_of_two());
+    assert!(MAX_SKETCH_WIDTH.is_multiple_of(16));
+};
+
 /// Number of cache-line-padded hit/miss counter stripes (power of two).
 const COUNTER_STRIPES: usize = 16;
 
@@ -1935,19 +1969,20 @@ impl ShardState {
     }
 
     fn ensure_capacity_for_one_more(&mut self) {
-        let needed_len = self.len + 1;
-        if needed_len * 2 <= self.slots.len() {
+        let needed_len = self.len.saturating_add(1);
+        if needed_len.saturating_mul(2) <= self.slots.len() {
             return;
         }
         let max_cap = self
             .max_entries
             .saturating_mul(2)
-            .next_power_of_two()
+            .checked_next_power_of_two()
+            .unwrap_or(MAX_POWER_OF_TWO_USIZE)
             .max(2);
         let new_cap = if self.slots.is_empty() {
             4usize.min(max_cap)
         } else {
-            (self.slots.len() * 2).min(max_cap)
+            self.slots.len().saturating_mul(2).min(max_cap)
         };
         let mut new_slots = Vec::with_capacity(new_cap);
         new_slots.resize_with(new_cap, || Entry::Empty);
@@ -1980,10 +2015,10 @@ impl ShardState {
     /// candidate's effective frequency (preserving any resident entry's live
     /// frequency).
     fn consult_admission_filter(&mut self, key_hash: u64, resident: Option<(usize, usize)>) -> u8 {
-        let max_entries = self.max_entries;
+        let effective_cap = self.max_entries.min(self.max_bytes.max(self.len));
         let filter = self
             .admission
-            .get_or_insert_with(|| Box::new(TinyLfuFilter::new(max_entries)));
+            .get_or_insert_with(|| Box::new(TinyLfuFilter::new(effective_cap)));
         let (cand_freq, aged) = filter.record_candidate(key_hash);
         if aged {
             for slot in &self.slots {
@@ -2159,7 +2194,7 @@ impl ShardState {
         let mut extra_victims: Vec<usize> = Vec::new();
         let mut victim_count = 0usize;
         let mut freed_bytes = 0usize;
-        let max_steps = ring_len * 2;
+        let max_steps = ring_len.saturating_mul(2);
         for _ in 0..max_steps {
             if has_room(victim_count, freed_bytes) {
                 break;
@@ -2252,18 +2287,26 @@ struct TinyLfuFilter {
 
 impl TinyLfuFilter {
     fn new(shard_cap: usize) -> Self {
-        let doorkeeper_reset = shard_cap.saturating_mul(8).max(64);
+        let capped = shard_cap.min(MAX_FILTER_SHARD_CAP);
+        let doorkeeper_reset = capped.saturating_mul(8).max(64);
         // 32 bits per expected insert with 4 hashes gives ~0.019% peak FP rate
         // (< 0.002% average), using only 1 KiB per shard at default settings.
         let doorkeeper_bits = doorkeeper_reset
             .saturating_mul(32)
             .max(1024)
-            .next_power_of_two();
+            .checked_next_power_of_two()
+            .unwrap_or(MAX_DOORKEEPER_BITS)
+            .min(MAX_DOORKEEPER_BITS);
         let doorkeeper_words = doorkeeper_bits / 64;
 
-        let sketch_width = shard_cap.saturating_mul(4).max(64).next_power_of_two();
+        let sketch_width = capped
+            .saturating_mul(4)
+            .max(64)
+            .checked_next_power_of_two()
+            .unwrap_or(MAX_SKETCH_WIDTH)
+            .min(MAX_SKETCH_WIDTH);
         let sketch_row_words = (sketch_width / 16).max(1);
-        let sketch_reset = shard_cap.saturating_mul(10).max(64);
+        let sketch_reset = capped.saturating_mul(10).max(64);
 
         Self {
             doorkeeper: vec![0u64; doorkeeper_words],
@@ -4172,5 +4215,228 @@ mod tests {
             }
         }
         assert_eq!(ins_checked, 60);
+    }
+
+    #[test]
+    fn tiny_lfu_filter_clamps_huge_shard_cap_without_overflow_or_oom() {
+        for shard_cap in [
+            0usize,
+            1,
+            32,
+            MAX_FILTER_SHARD_CAP,
+            MAX_FILTER_SHARD_CAP + 1,
+            1 << 20,
+            1 << 30,
+            1usize << (usize::BITS - 9),
+            (1usize << (usize::BITS - 9)) + 1,
+            usize::MAX / 32,
+            usize::MAX / 2,
+            usize::MAX,
+        ] {
+            let mut filter = TinyLfuFilter::new(shard_cap);
+            let doorkeeper_bits = filter.doorkeeper.len() * 64;
+            assert!(doorkeeper_bits.is_power_of_two());
+            assert_eq!(filter.doorkeeper_bit_mask, doorkeeper_bits - 1);
+            assert!(
+                doorkeeper_bits <= MAX_DOORKEEPER_BITS,
+                "doorkeeper too large for shard_cap={shard_cap}: {doorkeeper_bits} bits"
+            );
+
+            let sketch_width = filter.sketch_row_words * 16;
+            assert!(sketch_width.is_power_of_two());
+            assert_eq!(filter.sketch_col_mask, sketch_width - 1);
+            assert_eq!(filter.sketch.len(), filter.sketch_row_words * 4);
+            assert!(
+                sketch_width <= MAX_SKETCH_WIDTH,
+                "sketch too large for shard_cap={shard_cap}: {sketch_width} cols"
+            );
+
+            // Exercise all filter operations to verify indexing and masks stay in bounds.
+            filter.note_admitted(0x1111_2222_3333_4444);
+            assert_eq!(filter.record_candidate(0xDEAD_BEEF_CAFE_BABE), (1, false));
+            let (freq, _) = filter.record_candidate(0xDEAD_BEEF_CAFE_BABE);
+            assert!(freq >= 2);
+            filter.clear();
+        }
+    }
+
+    #[test]
+    fn huge_max_entries_configs_never_overflow_filter_or_table_sizing() {
+        let doc = Arc::new(ast::parse("{ a }").into_result().unwrap());
+
+        // 1. Default max_bytes (4 MiB) + max_document_bytes (64 KiB) with
+        // max_entries(usize::MAX): 32 shards of 128 KiB each. Inserting 65
+        // distinct 64 KiB entries guarantees at least one shard fills by bytes
+        // and lazily allocates `TinyLfuFilter`.
+        let byte_bounded =
+            DocumentCache::with_config(DocumentCacheConfig::new().max_entries(usize::MAX));
+        assert_eq!(byte_bounded.shards().len(), MAX_SHARDS);
+        let mut rejected_key = None;
+        for i in 0..=64u8 {
+            let key = [i; 32];
+            if !byte_bounded.insert_by_sha256(key, 64 * 1024, Arc::clone(&doc)) {
+                rejected_key = Some(key);
+                break;
+            }
+        }
+        let key =
+            rejected_key.expect("65 x 64 KiB inserts must saturate at least one 128 KiB shard");
+        // Second insert of the same key passes the doorkeeper and evicts a cold resident.
+        assert!(byte_bounded.insert_by_sha256(key, 64 * 1024, Arc::clone(&doc)));
+        assert!(byte_bounded.stats().evictions >= 1);
+        assert_atomic_occupancy_exact(&byte_bounded);
+
+        // 2. Single-shard max_entries(usize::MAX): exercises BOTH
+        // `ensure_capacity_for_one_more` (where `max_entries * 2` overflows
+        // `next_power_of_two`) and byte-bounded `TinyLfuFilter` sizing.
+        let single = DocumentCache::with_config(
+            DocumentCacheConfig::new()
+                .max_entries(usize::MAX)
+                .max_bytes(64)
+                .max_document_bytes(64),
+        );
+        assert_eq!(single.shards().len(), 1);
+        // Insert 6 small entries (6 * 10 = 60 bytes), forcing table growth past 4 slots.
+        for i in 0..6u8 {
+            assert!(single.insert_by_sha256([i; 32], 10, Arc::clone(&doc)));
+        }
+        assert_eq!(single.len(), 6);
+        assert_eq!(single.bytes(), 60);
+        // 7th entry exceeds 64 bytes -> one-shot rejection allocates TinyLfuFilter,
+        // second attempt evicts a cold resident.
+        assert!(!single.insert_by_sha256([99; 32], 10, Arc::clone(&doc)));
+        assert!(single.insert_by_sha256([99; 32], 10, Arc::clone(&doc)));
+        assert!(single.bytes() <= 64);
+        assert_atomic_occupancy_exact(&single);
+        // Byte-bounded 64-byte shard should keep its doorkeeper compact rather
+        // than sizing to the global max cap.
+        {
+            let guard = single.shards()[0].read();
+            let filter = guard.admission.as_ref().expect("filter lazily allocated");
+            assert!(
+                filter.doorkeeper.len() * mem::size_of::<u64>() <= 4 * 1024,
+                "64-byte shard should allocate a compact doorkeeper, got {} bytes",
+                filter.doorkeeper.len() * mem::size_of::<u64>()
+            );
+        }
+
+        // 3. Two-shard max_entries(usize::MAX): shard `max_entries` is
+        // `usize::MAX / 2 + 1`, which also overflows `saturating_mul(2).next_power_of_two()`.
+        let two_shard = DocumentCache::with_config(
+            DocumentCacheConfig::new()
+                .max_entries(usize::MAX)
+                .max_bytes(2048)
+                .max_document_bytes(1024),
+        );
+        assert_eq!(two_shard.shards().len(), 2);
+        for i in 0..10u8 {
+            two_shard.insert_by_sha256([i; 32], 512, Arc::clone(&doc));
+        }
+        assert!(two_shard.bytes() <= 2048);
+        assert_atomic_occupancy_exact(&two_shard);
+
+        // 4. Boundary `max_entries` around `1 << (usize::BITS - 2)` where
+        // `max_entries.saturating_mul(2)` crosses the `next_power_of_two` limit
+        // in `ShardState::ensure_capacity_for_one_more`.
+        for boundary_entries in [
+            1usize << (usize::BITS - 2),
+            (1usize << (usize::BITS - 2)) + 1,
+            usize::MAX,
+        ] {
+            let mut state = ShardState::new(boundary_entries, 32);
+            for i in 0..8u8 {
+                let outcome = state.insert_inner(
+                    InsertKey::Sha256([i; 32]),
+                    u64::from(i).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                    4,
+                    Arc::clone(&doc),
+                );
+                assert_eq!(outcome, InsertOutcome::ADMITTED_NO_EVICT);
+            }
+            assert!(state.slots.len().is_power_of_two());
+            assert!(state.slots.len() >= 16);
+            assert_table_consistent(&state);
+            let h = 0xCAFE_BABE_1234_5678_u64;
+            assert_eq!(
+                state.insert_inner(InsertKey::Sha256([99; 32]), h, 4, Arc::clone(&doc)),
+                InsertOutcome::RejectedByAdmission
+            );
+            assert!(matches!(
+                state.insert_inner(InsertKey::Sha256([99; 32]), h, 4, Arc::clone(&doc)),
+                InsertOutcome::Admitted {
+                    evicted_count: 1,
+                    evicted_bytes: 4
+                }
+            ));
+            assert_table_consistent(&state);
+        }
+    }
+
+    #[test]
+    fn huge_max_bytes_and_max_document_bytes_never_overflow_on_insert_or_eviction() {
+        let doc = Arc::new(ast::parse("{ a }").into_result().unwrap());
+
+        // 1. Huge max_bytes and max_document_bytes (usize::MAX across all three bounds).
+        let huge_all = DocumentCache::with_config(
+            DocumentCacheConfig::new()
+                .max_entries(usize::MAX)
+                .max_bytes(usize::MAX)
+                .max_document_bytes(usize::MAX),
+        );
+        assert_eq!(huge_all.shards().len(), 1);
+        let k1 = [1u8; 32];
+        let k2 = [2u8; 32];
+        assert!(huge_all.insert_by_sha256(k1, usize::MAX, Arc::clone(&doc)));
+        assert_eq!(huge_all.bytes(), usize::MAX);
+        // In-place update at usize::MAX must not overflow (bumps k1's freq to 2).
+        assert!(huge_all.insert_by_sha256(k1, usize::MAX, Arc::clone(&doc)));
+        // Second key cannot fit: attempt 1 enters doorkeeper (freq 1), attempt 2
+        // ties k1 (freq 2), attempt 3 beats k1 (freq 3 > 2), evicts k1, and admits k2.
+        assert!(!huge_all.insert_by_sha256(k2, 1, Arc::clone(&doc)));
+        assert!(!huge_all.insert_by_sha256(k2, 1, Arc::clone(&doc)));
+        assert!(huge_all.insert_by_sha256(k2, 1, Arc::clone(&doc)));
+        assert_eq!(huge_all.len(), 1);
+        assert_eq!(huge_all.bytes(), 1);
+        assert!(huge_all.peek_by_sha256(&k1).is_none());
+        assert!(huge_all.peek_by_sha256(&k2).is_some());
+        assert_atomic_occupancy_exact(&huge_all);
+
+        // 2. Small max_entries with huge max_bytes & max_document_bytes.
+        let entry_bounded_huge_bytes = DocumentCache::with_config(
+            DocumentCacheConfig::new()
+                .max_entries(2)
+                .max_bytes(usize::MAX)
+                .max_document_bytes(usize::MAX),
+        );
+        assert!(entry_bounded_huge_bytes.insert_by_sha256(
+            [1; 32],
+            usize::MAX / 2,
+            Arc::clone(&doc)
+        ));
+        assert!(entry_bounded_huge_bytes.insert_by_sha256(
+            [2; 32],
+            usize::MAX - usize::MAX / 2,
+            Arc::clone(&doc)
+        ));
+        assert_eq!(entry_bounded_huge_bytes.bytes(), usize::MAX);
+        assert!(!entry_bounded_huge_bytes.insert_by_sha256([3; 32], 10, Arc::clone(&doc)));
+        assert!(entry_bounded_huge_bytes.insert_by_sha256([3; 32], 10, Arc::clone(&doc)));
+        assert_eq!(entry_bounded_huge_bytes.len(), 2);
+        assert_atomic_occupancy_exact(&entry_bounded_huge_bytes);
+
+        // 3. Multi-shard huge max_entries + huge max_bytes with normal max_document_bytes.
+        let multi_huge = DocumentCache::with_config(
+            DocumentCacheConfig::new()
+                .max_entries(usize::MAX)
+                .max_bytes(usize::MAX)
+                .max_document_bytes(64 * 1024),
+        );
+        assert_eq!(multi_huge.shards().len(), MAX_SHARDS);
+        for i in 0..16u8 {
+            assert!(multi_huge.insert_by_sha256([i; 32], 1024, Arc::clone(&doc)));
+        }
+        assert_eq!(multi_huge.len(), 16);
+        assert_eq!(multi_huge.bytes(), 16 * 1024);
+        assert_atomic_occupancy_exact(&multi_huge);
     }
 }
