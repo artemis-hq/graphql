@@ -17,12 +17,16 @@
 //
 // Every invocation:
 //   1. Fails if any `.asis` file is tracked in git (`git ls-files '*.asis'`).
-//   2. Validates `scripts/tla/manifest.mjs` against all tracked `.tla`/`.cfg`
-//      files so new extra configs or helper modules cannot be silently skipped.
+//   2. Validates `scripts/tla/manifest.mjs` against all tracked and untracked
+//      (non-ignored) `.tla`/`.cfg` files so new extra configs, helper modules,
+//      or probes cannot be silently skipped.
 //   3. Runs `scripts/tla/node_modules/.bin/tla` with `-noGenerateSpecTE` (and
 //      `-continue` for positive/standard runs), isolated `-metadir` temp dirs,
 //      and removes any temporary `.asis` files afterward.
 //   4. Fails if any `.asis` file remains in the repository at exit.
+//
+// Exit status: 0 everything passed, 1 a check failed, 2 usage, manifest, or
+// environment error, 128+N killed by signal N.
 
 import { execFileSync, spawn } from "node:child_process";
 import {
@@ -34,8 +38,9 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { cpus, tmpdir } from "node:os";
+import { constants as osConstants, cpus, tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -53,8 +58,10 @@ const TLA_BIN = join(SCRIPT_DIR, "node_modules", ".bin", "tla");
 
 const VIOLATION_HEADERS = [
   [/^Error: Invariant (\S+) is violated/, "invariant"],
+  [/^Error: Property (\S+) is violated by the initial state/, "property"],
   [/^Error: Action property (\S+) is violated/, "action property"],
   [/^Error: Temporal property (\S+) was violated/, "temporal property"],
+  [/^Error: Temporal properties (.+) were violated/, "temporal property"],
   [/^Error: Temporal properties were violated/, "temporal property"],
   [/^Error: Deadlock reached/, "deadlock"],
 ];
@@ -62,30 +69,63 @@ const TRACE_LINE =
   /^(State \d+:|\/\\ |Back to state|Error: The (behavior up to this point is|following behavior constitutes a counter-example):?|\s|$)/;
 const isProbeName = (name) => /^probe/i.test(name ?? "");
 
+// Exit codes of a run that explored the model: no error, deadlock, safety
+// violation, liveness violation. Anything else is the checker failing.
+const FINISHED_EXIT_CODES = new Set([0, 11, 12, 13]);
+
+const ENTRY_KINDS = new Set(["positive", "probes", "negative"]);
+
+// Directories never scanned for `.asis` files.
+const ASIS_SCAN_SKIP = new Set([".git", "node_modules", "target"]);
+
+/** Live `tla` processes and temp dirs, released on exit or on a signal. */
+const liveChildren = new Set();
+const liveTempDirs = new Set();
+
+function makeTempDir(prefix) {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  liveTempDirs.add(dir);
+  return dir;
+}
+
+function removeTempDir(dir) {
+  liveTempDirs.delete(dir);
+  try {
+    rmSync(dir, { recursive: true, force: true });
+  } catch {
+    // best-effort temp cleanup
+  }
+}
+
 function toPosix(p) {
   return p.replace(/\\/g, "/");
 }
 
-function git(args, { allowFailure = false } = {}) {
-  try {
-    return execFileSync("git", args, {
-      cwd: REPO_ROOT,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    }).trim();
-  } catch (err) {
-    if (allowFailure) return null;
-    throw err;
-  }
+/** Run a git command whose output is NUL-separated paths (`-z`). Throws on failure. */
+function gitPaths(args) {
+  return execFileSync("git", args, {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+    maxBuffer: 256 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "pipe"],
+  })
+    .split("\0")
+    .filter(Boolean);
 }
 
-function gitLines(args, opts) {
-  const out = git(args, opts);
-  if (!out) return [];
-  return out
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
+/** Tracked plus untracked (non-ignored) files that exist in the working tree. */
+function workingTreeFiles(pattern) {
+  return new Set(
+    gitPaths([
+      "ls-files",
+      "-z",
+      "--cached",
+      "--others",
+      "--exclude-standard",
+      "--",
+      pattern,
+    ]).filter((p) => existsSync(join(REPO_ROOT, p))),
+  );
 }
 
 function getTlaVersion() {
@@ -99,15 +139,64 @@ function getTlaVersion() {
   }
 }
 
+const CFG_KEYWORD_RE =
+  /^(SPECIFICATION|INIT|NEXT|CONSTANTS?|INVARIANTS?|PROPERTIES|PROPERTY|VIEW|SYMMETRY|CONSTRAINTS?|ACTION_CONSTRAINTS?|CHECK_DEADLOCK|ALIAS|POSTCONDITION)$/;
+const CFG_CHECK_KEYWORD_RE = /^(INVARIANTS?|PROPERTIES|PROPERTY)$/;
+
 /**
- * Strip TLA+ comments (`(* ... *)` and `\* ...`) and extract declared `Probe*`
- * invariant identifiers from a `.cfg` file.
+ * Split `.cfg` text into `{ keyword, text }` sections with comments (`\* ...`
+ * and nestable `(* ... *)`) removed. Section keywords are recognized anywhere on
+ * a line, as `tla` does, and never inside comments or strings.
  */
+function parseCfgSections(source) {
+  const sections = [{ keyword: "", text: "" }];
+  // Strings and line comments mean nothing inside a block comment.
+  const CODE_TOKEN_RE = /"(?:[^"\\\n]|\\.)*"|\\\*.*|\(\*|\w+|[\s\S]/y;
+  const COMMENT_TOKEN_RE = /\(\*|\*\)|[\s\S]/y;
+  let commentDepth = 0;
+  for (let at = 0; at < source.length; ) {
+    const re = commentDepth > 0 ? COMMENT_TOKEN_RE : CODE_TOKEN_RE;
+    re.lastIndex = at;
+    const [token] = re.exec(source);
+    at += token.length;
+    if (token === "(*") {
+      commentDepth += 1;
+    } else if (commentDepth > 0) {
+      if (token === "*)") commentDepth -= 1;
+    } else if (token.startsWith("\\*")) {
+      // line comment
+    } else if (CFG_KEYWORD_RE.test(token)) {
+      sections.push({ keyword: token, text: token });
+    } else {
+      sections.at(-1).text += token;
+    }
+    // A block comment separates tokens like a space does.
+    if (token === "*)") sections.at(-1).text += " ";
+  }
+  return sections;
+}
+
+/** Names listed under `INVARIANT(S)` / `PROPERTY` / `PROPERTIES`, in order. */
+function declaredChecksFromCfg(cfgAbsPath) {
+  return parseCfgSections(readFileSync(cfgAbsPath, "utf8"))
+    .filter(({ keyword }) => CFG_CHECK_KEYWORD_RE.test(keyword))
+    .flatMap(({ keyword, text }) =>
+      (text.slice(keyword.length).match(/\w+/g) ?? []).map((name) => ({
+        name,
+        isInvariant: keyword.startsWith("INVARIANT"),
+      })),
+    );
+}
+
+/** `Probe*` checks declared in a `.cfg` file (comments and constants excluded). */
 function declaredProbesFromCfg(cfgAbsPath) {
-  const text = readFileSync(cfgAbsPath, "utf8")
-    .replace(/\(\*[\s\S]*?\*\)/g, " ")
-    .replace(/\\\*.*/g, "");
-  return [...new Set(text.match(/\bprobe\w*/gi) ?? [])];
+  return [
+    ...new Set(
+      declaredChecksFromCfg(cfgAbsPath)
+        .map((c) => c.name)
+        .filter(isProbeName),
+    ),
+  ];
 }
 
 /**
@@ -117,39 +206,32 @@ function declaredProbesFromCfg(cfgAbsPath) {
  * the search.
  */
 function stripChecksFromCfg(cfgAbsPath) {
-  const lines = readFileSync(cfgAbsPath, "utf8").split(/\r?\n/);
-  const out = [];
-  let skipping = false;
-  const SECTION_RE =
-    /^\s*(SPECIFICATION|INIT|NEXT|CONSTANTS?|INVARIANTS?|PROPERTIES|PROPERTY|VIEW|SYMMETRY|CONSTRAINT|ACTION_CONSTRAINT|CHECK_DEADLOCK|ALIAS|POSTCONDITION)\b/;
-  const SKIP_SECTION_RE = /^\s*(INVARIANTS?|PROPERTIES|PROPERTY)\b/;
-
-  for (const line of lines) {
-    if (SECTION_RE.test(line)) {
-      skipping = SKIP_SECTION_RE.test(line);
-      if (skipping) continue;
-    }
-    if (!skipping) out.push(line);
-  }
-  return out.join("\n") + "\n";
+  return (
+    parseCfgSections(readFileSync(cfgAbsPath, "utf8"))
+      .filter(({ keyword }) => !CFG_CHECK_KEYWORD_RE.test(keyword))
+      .map(({ text }) => text)
+      .join("\n") + "\n"
+  );
 }
 
 /**
- * Discover all tracked `.tla` and `.cfg` files and validate manifest integrity.
+ * Discover all `.tla` and `.cfg` files (tracked, plus untracked files that are
+ * not ignored, so a new spec is checked before `git add`) and validate manifest
+ * integrity.
  * Returns `{ entriesByCfg, entriesBySpec, specDirs }`.
  */
 function discoverAndValidateCatalog() {
-  const trackedTlas = new Set(gitLines(["ls-files", "*.tla"]));
-  const trackedCfgs = new Set(gitLines(["ls-files", "*.cfg"]));
+  const knownTlas = workingTreeFiles("*.tla");
+  const knownCfgs = workingTreeFiles("*.cfg");
   const errors = [];
 
-  // Every helper module must exist in tracked `.tla` files and have no matching `.cfg`.
+  // Every helper module must exist and have no matching `.cfg`.
   for (const helperPath of Object.keys(HELPER_MODULES)) {
-    if (!trackedTlas.has(helperPath)) {
-      errors.push(`manifest HELPER_MODULES entry not tracked in git: ${helperPath}`);
+    if (!knownTlas.has(helperPath)) {
+      errors.push(`manifest HELPER_MODULES entry not found in repository: ${helperPath}`);
     }
     const matchingCfg = helperPath.replace(/\.tla$/, ".cfg");
-    if (trackedCfgs.has(matchingCfg)) {
+    if (knownCfgs.has(matchingCfg)) {
       errors.push(
         `manifest HELPER_MODULES entry unexpectedly has a matching .cfg: ${matchingCfg}`,
       );
@@ -157,54 +239,71 @@ function discoverAndValidateCatalog() {
   }
 
   // Every `.tla` file without a matching `.cfg` must be listed in HELPER_MODULES.
-  for (const tlaPath of trackedTlas) {
+  for (const tlaPath of knownTlas) {
     const matchingCfg = tlaPath.replace(/\.tla$/, ".cfg");
-    if (!trackedCfgs.has(matchingCfg) && !(tlaPath in HELPER_MODULES)) {
+    if (!knownCfgs.has(matchingCfg) && !(tlaPath in HELPER_MODULES)) {
       errors.push(
-        `tracked .tla has no matching .cfg and is not in HELPER_MODULES: ${tlaPath}`,
+        `.tla has no matching .cfg and is not in HELPER_MODULES: ${tlaPath}`,
       );
     }
   }
 
-  // Every EXTRA_CONFIGS entry must exist in git and point to a tracked `.tla`.
+  // Every EXTRA_CONFIGS entry must exist, point to an existing `.tla`,
+  // and carry the expectations its kind is judged by (none may pass vacuously).
   for (const [cfgPath, meta] of Object.entries(EXTRA_CONFIGS)) {
-    if (!trackedCfgs.has(cfgPath)) {
-      errors.push(`manifest EXTRA_CONFIGS entry not tracked in git: ${cfgPath}`);
+    if (!knownCfgs.has(cfgPath)) {
+      errors.push(`manifest EXTRA_CONFIGS entry not found in repository: ${cfgPath}`);
     }
-    if (!trackedTlas.has(meta.spec)) {
+    if (!knownTlas.has(meta.spec)) {
       errors.push(
         `manifest EXTRA_CONFIGS entry ${cfgPath} references missing spec: ${meta.spec}`,
       );
     }
-  }
-
-  // Every DEFAULT_CONFIG_OVERRIDES entry must exist in git.
-  for (const cfgPath of Object.keys(DEFAULT_CONFIG_OVERRIDES)) {
-    if (!trackedCfgs.has(cfgPath)) {
+    if (knownTlas.has(cfgPath.replace(/\.cfg$/, ".tla"))) {
       errors.push(
-        `manifest DEFAULT_CONFIG_OVERRIDES entry not tracked in git: ${cfgPath}`,
+        `manifest EXTRA_CONFIGS entry has a matching .tla (use DEFAULT_CONFIG_OVERRIDES): ${cfgPath}`,
+      );
+    }
+    if (!ENTRY_KINDS.has(meta.kind)) {
+      errors.push(`manifest EXTRA_CONFIGS entry ${cfgPath} has unknown kind: ${meta.kind}`);
+    }
+    if (meta.kind === "probes" && !meta.probes?.length) {
+      errors.push(`manifest EXTRA_CONFIGS "probes" entry lists no probes: ${cfgPath}`);
+    }
+    if (meta.kind === "negative" && !meta.expectedViolations?.length) {
+      errors.push(
+        `manifest EXTRA_CONFIGS "negative" entry lists no expectedViolations: ${cfgPath}`,
       );
     }
   }
 
-  // Every SPEC_DEPENDENTS key and target must exist in git.
+  // Every DEFAULT_CONFIG_OVERRIDES entry must exist.
+  for (const cfgPath of Object.keys(DEFAULT_CONFIG_OVERRIDES)) {
+    if (!knownCfgs.has(cfgPath)) {
+      errors.push(
+        `manifest DEFAULT_CONFIG_OVERRIDES entry not found in repository: ${cfgPath}`,
+      );
+    }
+  }
+
+  // Every SPEC_DEPENDENTS key and target must exist.
   for (const [src, deps] of Object.entries(SPEC_DEPENDENTS)) {
-    if (!trackedTlas.has(src)) {
-      errors.push(`manifest SPEC_DEPENDENTS key not tracked in git: ${src}`);
+    if (!knownTlas.has(src)) {
+      errors.push(`manifest SPEC_DEPENDENTS key not found in repository: ${src}`);
     }
     for (const dep of deps) {
-      if (!trackedTlas.has(dep)) {
-        errors.push(`manifest SPEC_DEPENDENTS target not tracked in git: ${dep}`);
+      if (!knownTlas.has(dep)) {
+        errors.push(`manifest SPEC_DEPENDENTS target not found in repository: ${dep}`);
       }
     }
   }
 
   // Every `.cfg` file without a matching `.tla` must be listed in EXTRA_CONFIGS.
-  for (const cfgPath of trackedCfgs) {
+  for (const cfgPath of knownCfgs) {
     const matchingTla = cfgPath.replace(/\.cfg$/, ".tla");
-    if (!trackedTlas.has(matchingTla) && !(cfgPath in EXTRA_CONFIGS)) {
+    if (!knownTlas.has(matchingTla) && !(cfgPath in EXTRA_CONFIGS)) {
       errors.push(
-        `tracked .cfg has no matching .tla and is not in EXTRA_CONFIGS: ${cfgPath}`,
+        `.cfg has no matching .tla and is not in EXTRA_CONFIGS: ${cfgPath}`,
       );
     }
   }
@@ -219,9 +318,9 @@ function discoverAndValidateCatalog() {
     entriesBySpec.get(entry.spec).push(entry);
   };
 
-  for (const tlaPath of [...trackedTlas].sort()) {
+  for (const tlaPath of [...knownTlas].sort()) {
     const cfgPath = tlaPath.replace(/\.tla$/, ".cfg");
-    if (!trackedCfgs.has(cfgPath)) continue;
+    if (!knownCfgs.has(cfgPath)) continue;
     const override = DEFAULT_CONFIG_OVERRIDES[cfgPath] ?? {};
     registerEntry({
       spec: tlaPath,
@@ -239,7 +338,7 @@ function discoverAndValidateCatalog() {
 
   for (const cfgPath of Object.keys(EXTRA_CONFIGS).sort()) {
     const meta = EXTRA_CONFIGS[cfgPath];
-    if (!trackedCfgs.has(cfgPath)) continue;
+    if (!knownCfgs.has(cfgPath)) continue;
     registerEntry({
       spec: meta.spec,
       cfg: cfgPath,
@@ -263,6 +362,40 @@ function discoverAndValidateCatalog() {
     }
   }
 
+  // `-continue` reports only the first invariant a state violates, in `.cfg`
+  // order, so a rule listed after a probe could be violated without being seen.
+  for (const entry of entriesByCfg.values()) {
+    if (entry.kind !== "positive") continue;
+    const names = declaredChecksFromCfg(join(REPO_ROOT, entry.cfg))
+      .filter((c) => c.isInvariant)
+      .map((c) => c.name);
+    const firstProbe = names.findIndex(isProbeName);
+    const hidden = firstProbe < 0 ? [] : names.slice(firstProbe).filter((n) => !isProbeName(n));
+    if (hidden.length > 0) {
+      errors.push(
+        `invariant(s) listed after a probe, which can mask them, in ${entry.cfg}: ${hidden.join(", ")}`,
+      );
+    }
+  }
+
+  // Every probe a spec defines must be checked by at least one of its configs.
+  for (const [specPath, entries] of entriesBySpec) {
+    if (!knownTlas.has(specPath)) continue;
+    const checked = new Set(
+      entries.flatMap((entry) => [
+        ...declaredProbesFromCfg(join(REPO_ROOT, entry.cfg)),
+        ...(entry.probes ?? []),
+        ...entry.separateProbes,
+      ]),
+    );
+    const source = readFileSync(join(REPO_ROOT, specPath), "utf8");
+    for (const [, probe] of source.matchAll(/^(Probe\w*)\s*==/gm)) {
+      if (!checked.has(probe)) {
+        errors.push(`probe defined in ${specPath} is not checked by any config: ${probe}`);
+      }
+    }
+  }
+
   if (errors.length > 0) {
     console.error("TLA+ manifest validation failed:");
     for (const err of errors) console.error(`  - ${err}`);
@@ -271,7 +404,7 @@ function discoverAndValidateCatalog() {
   }
 
   const specDirs = new Set([REPO_ROOT]);
-  for (const p of [...trackedTlas, ...trackedCfgs]) {
+  for (const p of [...knownTlas, ...knownCfgs]) {
     specDirs.add(join(REPO_ROOT, dirname(p)));
   }
 
@@ -279,31 +412,50 @@ function discoverAndValidateCatalog() {
 }
 
 function findCommittedAsis() {
-  return gitLines(["ls-files", "*.asis"]);
+  return gitPaths(["ls-files", "-z", "--", "*.asis"]);
 }
 
-function findFilesystemAsis(specDirs) {
+/**
+ * Every `.asis` file in the working tree, at any depth. Walks the filesystem
+ * because `.asis` is gitignored. Build output, dependencies, and nested git
+ * checkouts are not scanned.
+ */
+function findFilesystemAsis() {
   const found = [];
-  for (const dir of specDirs) {
-    if (!existsSync(dir)) continue;
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (entry.isFile() && entry.name.endsWith(".asis")) {
+  const visit = (dir) => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return; // removed while walking
+    }
+    if (dir !== REPO_ROOT && entries.some((e) => e.name === ".git")) return;
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        if (!ASIS_SCAN_SKIP.has(entry.name)) visit(join(dir, entry.name));
+      } else if (entry.name.endsWith(".asis")) {
         found.push(toPosix(relative(REPO_ROOT, join(dir, entry.name))));
       }
     }
-  }
+  };
+  visit(REPO_ROOT);
   return found.sort();
 }
 
-function cleanupAsisFiles(specDirs, committedSet) {
+/**
+ * Remove temporary `.asis` files: any in a spec directory (including leftovers
+ * of an interrupted run), and any elsewhere that did not exist before this run.
+ */
+function cleanupAsisFiles(specDirs, preexisting) {
   let removed = 0;
-  for (const rel of findFilesystemAsis(specDirs)) {
-    if (committedSet.has(rel)) continue;
+  for (const rel of findFilesystemAsis()) {
+    const abs = join(REPO_ROOT, rel);
+    if (preexisting.has(rel) && !specDirs.has(dirname(abs))) continue;
     try {
-      unlinkSync(join(REPO_ROOT, rel));
+      unlinkSync(abs);
       removed += 1;
     } catch {
-      // ignore race if already deleted
+      // already deleted, or not deletable: `enforceNoLeftoverAsis` reports it
     }
   }
   return removed;
@@ -319,9 +471,9 @@ function enforceNoCommittedAsis() {
   }
 }
 
-function enforceNoLeftoverAsis(specDirs) {
+function enforceNoLeftoverAsis() {
   const committed = findCommittedAsis();
-  const untracked = findFilesystemAsis(specDirs);
+  const untracked = findFilesystemAsis();
   if (committed.length > 0 || untracked.length > 0) {
     console.error("FAIL: stray .asis file(s) present in repository:");
     for (const f of new Set([...committed, ...untracked])) {
@@ -341,20 +493,94 @@ function createSemaphore(limit) {
         return;
       }
       await new Promise((resolveWait) => waiters.push(resolveWait));
-      active += 1;
     },
     release() {
-      active -= 1;
+      // Hand the permit straight to the next waiter. Freeing it first would let
+      // an `acquire()` that runs before the waiter resumes exceed the limit.
       const next = waiters.shift();
       if (next) next();
+      else active -= 1;
     },
   };
 }
 
+/** Names in a violation header; one liveness trace may violate several properties. */
+function violatedNames(list) {
+  return (list ?? "").split(/,\s*(?:and\s+)?|\s+and\s+/);
+}
+
 /**
- * Spawn `tla` with an isolated `-metadir` and parse its stdout/stderr into
- * structured violations, state counts, and checker errors.
+ * Parse `tla` output lines into structured violations, state counts, and
+ * checker errors.
  */
+function createOutputParser() {
+  const findings = new Map();
+  const notes = [];
+  const failure = [];
+  let current;
+  let isFailing = false;
+  let stats = "";
+  let depth = "";
+
+  const handleLine = (line) => {
+    for (const [pattern, kind] of VIOLATION_HEADERS) {
+      const match = line.match(pattern);
+      if (!match) continue;
+      current = { lines: [] };
+      for (const name of violatedNames(match[1])) {
+        const key = `${kind}:${name}`;
+        const seen = findings.get(key);
+        if (seen) seen.count += 1;
+        else findings.set(key, { kind, name, lines: current.lines, count: 1 });
+      }
+      return;
+    }
+    if (current && TRACE_LINE.test(line)) {
+      if (!line.startsWith("Error:") && !(line === "" && current.lines.at(-1) === "")) {
+        current.lines.push(line);
+      }
+      return;
+    }
+    current = undefined;
+    const counts = line.match(/^\d+ states generated, (\d+) distinct states found/);
+    if (counts) stats = `${counts[1]} distinct states`;
+    const depthMatch = line.match(/depth of the complete state graph search is (\d+)/);
+    if (depthMatch) depth = `, depth ${depthMatch[1]}`;
+    if (/^Warning: The stuttering/.test(line)) notes.push(line);
+    if (/^\w*Error: /.test(line)) isFailing = true;
+    if (
+      isFailing &&
+      failure.length < 16 &&
+      line !== "" &&
+      !/^(State \d+:|\/\\ |\w+ = )/.test(line)
+    ) {
+      failure.push(line.slice(0, 400));
+    }
+  };
+
+  return {
+    handleLine,
+    finish: () => ({ findings: [...findings.values()], notes, failure, stats, depth }),
+  };
+}
+
+/**
+ * Why a run cannot be trusted as a complete check, or `undefined`. Fails closed:
+ * an exit code or `Error:` line this script does not understand is never a pass.
+ */
+function checkerErrorReason({ exit, parsed }) {
+  if (exit.kind === "spawn-error") return `could not run ${TLA_BIN}: ${exit.message}`;
+  if (exit.kind === "signal") return `killed by ${exit.signal}`;
+  if (!FINISHED_EXIT_CODES.has(exit.code)) return `exit ${exit.code}`;
+  if (parsed.failure.length > 0) return `unrecognized error, exit ${exit.code}`;
+  if (exit.code !== 0 && parsed.findings.length === 0) {
+    return `exit ${exit.code} without a recognized violation`;
+  }
+  if (exit.code === 0 && parsed.stats === "") return "exit 0 without a state count";
+  return undefined;
+}
+
+/** Spawn `tla` with an isolated `-metadir` and parse its stdout/stderr. */
 async function runTlaProcess({
   specAbs,
   cfgAbs,
@@ -363,9 +589,11 @@ async function runTlaProcess({
   nodeOptions,
   semaphore,
 }) {
-  if (semaphore) await semaphore.acquire();
-  return new Promise((resolveRun) => {
-    const metaDir = mkdtempSync(join(tmpdir(), "artemis-tla-meta-"));
+  await semaphore.acquire();
+  let metaDir;
+  let child;
+  try {
+    metaDir = makeTempDir("artemis-tla-meta-");
     const args = [basename(specAbs)];
     if (continueOnError) args.push("-continue");
     args.push("-noGenerateSpecTE", "-metadir", metaDir, "-config", cfgAbs, ...extraArgs);
@@ -376,126 +604,42 @@ async function runTlaProcess({
     }
 
     const start = Date.now();
-    const child = spawn(TLA_BIN, args, {
+    child = spawn(TLA_BIN, args, {
       cwd: dirname(specAbs),
       env,
       stdio: ["ignore", "pipe", "pipe"],
     });
+    liveChildren.add(child);
 
-    const findings = new Map();
-    const other = [];
-    const failure = [];
+    const parser = createOutputParser();
     const stderr = [];
-    let current;
-    let isFailing = false;
-    let stats = "";
-    let depth = "";
+    createInterface({ input: child.stdout }).on("line", parser.handleLine);
+    createInterface({ input: child.stderr }).on("line", (line) => {
+      if (!line.startsWith("npm warn") && line !== "") stderr.push(line);
+    });
 
-    const handleLine = (line) => {
-      const header = VIOLATION_HEADERS.find(([pattern]) => pattern.test(line));
-      if (header) {
-        const name = line.match(header[0])[1] ?? "";
-        const key = `${header[1]}:${name}`;
-        const seen = findings.get(key);
-        if (seen) {
-          seen.count += 1;
-          current = { lines: [] };
-        } else {
-          current = { kind: header[1], name, lines: [], count: 1 };
-          findings.set(key, current);
-        }
-        return;
-      }
-      if (current && TRACE_LINE.test(line)) {
-        if (!line.startsWith("Error:") && !(line === "" && current.lines.at(-1) === "")) {
-          current.lines.push(line);
-        }
-        return;
-      }
-      current = undefined;
-      const counts = line.match(/^\d+ states generated, (\d+) distinct states found/);
-      if (counts) stats = `${counts[1]} distinct states`;
-      const depthMatch = line.match(/depth of the complete state graph search is (\d+)/);
-      if (depthMatch) depth = `, depth ${depthMatch[1]}`;
-      if (/^Warning: The stuttering/.test(line)) other.push(line);
-      if (/^\w*Error: /.test(line)) isFailing = true;
-      if (
-        isFailing &&
-        failure.length < 16 &&
-        line !== "" &&
-        !/^(State \d+:|\/\\ |\w+ = )/.test(line)
-      ) {
-        failure.push(line.slice(0, 400));
-      }
+    const exit = await new Promise((resolveExit) => {
+      child.on("error", (err) => resolveExit({ kind: "spawn-error", message: err.message }));
+      child.on("close", (code, signal) =>
+        resolveExit(signal ? { kind: "signal", signal } : { kind: "code", code }),
+      );
+    });
+    const parsed = parser.finish();
+    return {
+      ...parsed,
+      stderr,
+      ms: Date.now() - start,
+      checkerError: checkerErrorReason({ exit, parsed }),
     };
+  } finally {
+    if (child) liveChildren.delete(child);
+    if (metaDir) removeTempDir(metaDir);
+    semaphore.release();
+  }
+}
 
-    let stdoutBuf = "";
-    child.stdout.on("data", (chunk) => {
-      stdoutBuf += chunk.toString("utf8");
-      let nl;
-      while ((nl = stdoutBuf.indexOf("\n")) !== -1) {
-        handleLine(stdoutBuf.slice(0, nl).replace(/\r$/, ""));
-        stdoutBuf = stdoutBuf.slice(nl + 1);
-      }
-    });
-
-    let stderrBuf = "";
-    child.stderr.on("data", (chunk) => {
-      stderrBuf += chunk.toString("utf8");
-      let nl;
-      while ((nl = stderrBuf.indexOf("\n")) !== -1) {
-        const line = stderrBuf.slice(0, nl).replace(/\r$/, "");
-        if (!line.startsWith("npm warn") && line !== "") stderr.push(line);
-        stderrBuf = stderrBuf.slice(nl + 1);
-      }
-    });
-
-    let settled = false;
-    const finalize = (result) => {
-      if (settled) return;
-      settled = true;
-      if (semaphore) semaphore.release();
-      try {
-        rmSync(metaDir, { recursive: true, force: true });
-      } catch {
-        // best-effort temp cleanup
-      }
-      resolveRun(result);
-    };
-
-    child.on("error", (err) => {
-      finalize({
-        code: 2,
-        isFinished: false,
-        ms: Date.now() - start,
-        findings: [],
-        stats,
-        depth,
-        other,
-        failure: [`could not run ${TLA_BIN}: ${err.message}`],
-        stderr,
-      });
-    });
-
-    child.on("close", (code) => {
-      if (stdoutBuf.length > 0) handleLine(stdoutBuf.replace(/\r$/, ""));
-      if (stderrBuf.length > 0 && !stderrBuf.startsWith("npm warn")) {
-        stderr.push(stderrBuf.replace(/\r$/, ""));
-      }
-      const isFinished = [0, 11, 12, 13].includes(code);
-      finalize({
-        code,
-        isFinished,
-        ms: Date.now() - start,
-        findings: [...findings.values()],
-        stats,
-        depth,
-        other,
-        failure,
-        stderr,
-      });
-    });
-  });
+function describeCheckerError(res) {
+  return [res.checkerError, ...res.failure, ...res.stderr].join(" | ");
 }
 
 async function checkIsolatedProbes({
@@ -506,16 +650,15 @@ async function checkIsolatedProbes({
   nodeOptions,
   semaphore,
 }) {
-  const tempDir = mkdtempSync(join(tmpdir(), "artemis-tla-probes-"));
-  const strippedCfg = join(tempDir, basename(cfgAbs));
-  writeFileSync(strippedCfg, stripChecksFromCfg(cfgAbs), "utf8");
-
+  const tempDir = makeTempDir("artemis-tla-probes-");
   const reached = [];
   const unreached = [];
   const checkerErrors = [];
   const wallStart = Date.now();
 
   try {
+    const strippedCfg = join(tempDir, basename(cfgAbs));
+    writeFileSync(strippedCfg, stripChecksFromCfg(cfgAbs), "utf8");
     const outcomes = await Promise.all(
       probes.map(async (probe) => {
         const res = await runTlaProcess({
@@ -530,22 +673,25 @@ async function checkIsolatedProbes({
       }),
     );
     for (const { probe, res } of outcomes) {
-      if (!res.isFinished) {
-        checkerErrors.push({ probe, res });
+      if (res.checkerError) {
+        checkerErrors.push(`CHECKER ERROR on probe ${probe}: ${describeCheckerError(res)}`);
         continue;
       }
       const hit = res.findings.some(
         (f) => f.kind === "invariant" && f.name.toLowerCase() === probe.toLowerCase(),
       );
-      if (hit) reached.push(probe);
-      else unreached.push(probe);
+      if (hit) {
+        reached.push(probe);
+      } else if (res.findings.length > 0) {
+        // The run stops at its first finding, so the probe was not decided.
+        const found = res.findings.map((f) => `${f.kind} ${f.name}`.trim()).join(", ");
+        checkerErrors.push(`CHECKER ERROR on probe ${probe}: run stopped at ${found}`);
+      } else {
+        unreached.push(probe);
+      }
     }
   } finally {
-    try {
-      rmSync(tempDir, { recursive: true, force: true });
-    } catch {
-      // best-effort temp cleanup
-    }
+    removeTempDir(tempDir);
   }
 
   return { reached, unreached, checkerErrors, totalMs: Date.now() - wallStart };
@@ -572,10 +718,7 @@ async function runEntry(entry, semaphore) {
       summary: `${reached.length}/${entry.probes.length} probes reached`,
       details: [
         ...unreached.map((p) => `UNREACHABLE  ${p}`),
-        ...checkerErrors.map(
-          ({ probe, res }) =>
-            `CHECKER ERROR on ${probe} (exit ${res.code}): ${[...res.failure, ...res.stderr].join(" | ")}`,
-        ),
+        ...checkerErrors,
       ],
     };
   }
@@ -589,31 +732,37 @@ async function runEntry(entry, semaphore) {
     semaphore,
   });
 
-  if (!res.isFinished) {
+  if (res.checkerError) {
     return {
       entry,
       ok: false,
       ms: res.ms,
-      summary: `checker error (exit ${res.code})`,
+      summary: `checker error (${res.checkerError})`,
       details: [...res.failure, ...res.stderr],
     };
   }
 
   if (entry.kind === "negative") {
-    const violatedNames = new Set(res.findings.map((f) => f.name));
-    const missing = entry.expectedViolations.filter((name) => !violatedNames.has(name));
-    const ok = missing.length === 0;
+    const observed = new Set(res.findings.map((f) => f.name || f.kind));
+    const missing = entry.expectedViolations.filter((name) => !observed.has(name));
+    const unexpected = [...observed].filter(
+      (name) => !isProbeName(name) && !entry.expectedViolations.includes(name),
+    );
+    const ok = missing.length === 0 && unexpected.length === 0;
     return {
       entry,
       ok,
       ms: res.ms,
       summary: `negative (${entry.expectedViolations.length - missing.length}/${entry.expectedViolations.length} expected violations observed${res.stats ? `, ${res.stats}` : ""})`,
-      details: ok
-        ? []
-        : [
-            `EXPECTED VIOLATION(S) NOT OBSERVED: ${missing.join(", ")}`,
-            `Observed violations: ${[...violatedNames].join(", ") || "(none)"}`,
-          ],
+      details: [
+        ...(missing.length > 0
+          ? [
+              `EXPECTED VIOLATION(S) NOT OBSERVED: ${missing.join(", ")}`,
+              `Observed violations: ${[...observed].join(", ") || "(none)"}`,
+            ]
+          : []),
+        ...(unexpected.length > 0 ? [`UNEXPECTED VIOLATION(S): ${unexpected.join(", ")}`] : []),
+      ],
     };
   }
 
@@ -646,11 +795,7 @@ async function runEntry(entry, semaphore) {
     extraMs += iso.totalMs;
     const hitSet = new Set(iso.reached.map((p) => p.toLowerCase()));
     unreached = unreached.filter((p) => !hitSet.has(p.toLowerCase()));
-    for (const { probe, res: pRes } of iso.checkerErrors) {
-      details.push(
-        `CHECKER ERROR on masked probe ${probe} (exit ${pRes.code}): ${[...pRes.failure, ...pRes.stderr].join(" | ")}`,
-      );
-    }
+    details.push(...iso.checkerErrors);
   }
 
   // Check separate probes (e.g. `ProbePlanted` on artemis-test plant configs,
@@ -668,11 +813,7 @@ async function runEntry(entry, semaphore) {
     });
     extraMs += iso.totalMs;
     unreached.push(...iso.unreached);
-    for (const { probe, res: pRes } of iso.checkerErrors) {
-      details.push(
-        `CHECKER ERROR on separate probe ${probe} (exit ${pRes.code}): ${[...pRes.failure, ...pRes.stderr].join(" | ")}`,
-      );
-    }
+    details.push(...iso.checkerErrors);
   }
 
   for (const f of real) {
@@ -683,6 +824,7 @@ async function runEntry(entry, semaphore) {
     const repeats = f.count > 1 ? ` (${f.count} violating states; shortest trace shown)` : "";
     details.push(`${title}${repeats}\n${f.lines.join("\n").trim()}`);
   }
+  if (real.length > 0) details.push(...res.notes);
   for (const probe of unreached) {
     details.push(`UNREACHABLE  ${probe}`);
   }
@@ -695,30 +837,40 @@ async function runEntry(entry, semaphore) {
     entry,
     ok,
     ms: res.ms + extraMs,
-    summary: `${res.stats || "checked"}${res.depth}${probeText}`,
+    summary: `${res.stats || "no state count"}${res.depth}${probeText}`,
     details,
   };
 }
 
 function getChangedFiles(baseRef) {
-  let diffFiles = gitLines(["diff", "--name-only", `${baseRef}...HEAD`], {
-    allowFailure: true,
-  });
-  if (diffFiles === null) {
-    diffFiles = gitLines(["diff", "--name-only", baseRef, "HEAD"], {
-      allowFailure: true,
-    });
-  }
-  if (diffFiles === null) {
-    console.error(`check.mjs: could not diff against base ref "${baseRef}"`);
+  let base;
+  try {
+    base = execFileSync(
+      "git",
+      ["rev-parse", "--verify", "--quiet", "--end-of-options", `${baseRef}^{commit}`],
+      { cwd: REPO_ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    ).trim();
+  } catch {
+    // An unknown base must never look like "nothing changed".
+    console.error(`check.mjs: base ref "${baseRef}" is not a commit in this repository`);
     process.exit(2);
   }
+  let diffFiles;
+  try {
+    diffFiles = gitPaths(["diff", "--name-only", "-z", `${base}...HEAD`]);
+  } catch {
+    // No merge base (unrelated or shallow history): compare the trees directly.
+    diffFiles = gitPaths(["diff", "--name-only", "-z", base, "HEAD"]);
+  }
   // Include local unstaged/staged/untracked changes when running locally.
-  const localUnstaged = gitLines(["diff", "--name-only"], { allowFailure: true }) ?? [];
-  const localStaged = gitLines(["diff", "--cached", "--name-only"], { allowFailure: true }) ?? [];
-  const localUntracked =
-    gitLines(["ls-files", "--others", "--exclude-standard"], { allowFailure: true }) ?? [];
-  return [...new Set([...diffFiles, ...localUnstaged, ...localStaged, ...localUntracked])];
+  return [
+    ...new Set([
+      ...diffFiles,
+      ...gitPaths(["diff", "--name-only", "-z"]),
+      ...gitPaths(["diff", "--cached", "--name-only", "-z"]),
+      ...gitPaths(["ls-files", "-z", "--others", "--exclude-standard"]),
+    ]),
+  ];
 }
 
 function selectChangedEntries(baseRef, catalog, { includeHeavy }) {
@@ -821,6 +973,14 @@ function parseArgs(argv) {
     targets: [],
   };
 
+  const setMode = (mode) => {
+    if (opts.mode && opts.mode !== mode) {
+      console.error(`check.mjs: --${opts.mode} and --${mode} cannot be combined`);
+      process.exit(2);
+    }
+    opts.mode = mode;
+  };
+
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--help" || arg === "-h") {
@@ -844,21 +1004,21 @@ function parseArgs(argv) {
       );
       process.exit(0);
     } else if (arg === "--canary") {
-      opts.mode = "canary";
+      setMode("canary");
     } else if (arg === "--all") {
-      opts.mode = "all";
+      setMode("all");
     } else if (arg === "--check-no-asis") {
-      opts.mode = "check-no-asis";
+      setMode("check-no-asis");
     } else if (arg === "--changed") {
-      opts.mode = "changed";
+      setMode("changed");
       opts.baseRef = argv[++i];
-      if (!opts.baseRef) {
+      if (!opts.baseRef || opts.baseRef.startsWith("-")) {
         console.error("check.mjs: --changed requires a <base-ref> argument");
         process.exit(2);
       }
     } else if (arg === "--jobs" || arg === "-j") {
-      const n = Number.parseInt(argv[++i], 10);
-      if (!Number.isFinite(n) || n < 1) {
+      const n = Number(argv[++i]);
+      if (!Number.isInteger(n) || n < 1) {
         console.error("check.mjs: --jobs requires a positive integer");
         process.exit(2);
       }
@@ -877,7 +1037,11 @@ function parseArgs(argv) {
     }
   }
 
-  if (!opts.mode && opts.targets.length > 0) {
+  if (opts.targets.length > 0) {
+    if (opts.mode) {
+      console.error(`check.mjs: --${opts.mode} does not take file paths: ${opts.targets.join(" ")}`);
+      process.exit(2);
+    }
     opts.mode = "files";
   }
   if (!opts.mode) {
@@ -905,7 +1069,13 @@ async function runWithConcurrency(entries, maxJobs) {
     while (queue.length > 0) {
       const bucket = queue.shift();
       for (const entry of bucket) {
-        const res = await runEntry(entry, semaphore);
+        const res = await runEntry(entry, semaphore).catch((err) => ({
+          entry,
+          ok: false,
+          ms: 0,
+          summary: "runner error",
+          details: [String(err?.stack ?? err)],
+        }));
         results.push(res);
         const tag = res.ok ? "PASS" : "FAIL";
         const secs = (res.ms / 1000).toFixed(2).padStart(5);
@@ -924,6 +1094,22 @@ async function runWithConcurrency(entries, maxJobs) {
   return results;
 }
 
+/**
+ * On Ctrl-C or CI cancellation, stop every `tla` process and remove temp dirs
+ * and `.asis` files, which `finally` blocks never get to do.
+ */
+function installSignalHandlers(specDirs, preexistingAsis) {
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+    process.once(signal, () => {
+      for (const child of liveChildren) child.kill("SIGKILL");
+      for (const dir of liveTempDirs) removeTempDir(dir);
+      cleanupAsisFiles(specDirs, preexistingAsis);
+      console.error(`check.mjs: interrupted by ${signal}`);
+      process.exit(128 + osConstants.signals[signal]);
+    });
+  }
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
 
@@ -932,7 +1118,7 @@ async function main() {
   const catalog = discoverAndValidateCatalog();
 
   if (opts.mode === "check-no-asis") {
-    enforceNoLeftoverAsis(catalog.specDirs);
+    enforceNoLeftoverAsis();
     console.log(
       `PASS: 0 .asis files and manifest complete (${catalog.entriesByCfg.size} configs across ${catalog.entriesBySpec.size} specs).`,
     );
@@ -982,7 +1168,7 @@ async function main() {
   }
 
   if (entries.length === 0) {
-    enforceNoLeftoverAsis(catalog.specDirs);
+    enforceNoLeftoverAsis();
     console.log("PASS: no TLA+ specs affected; 0 .asis files and manifest valid.");
     return;
   }
@@ -996,18 +1182,19 @@ async function main() {
     `Running ${entries.length} TLA+ config(s) with tla@${getTlaVersion()} (jobs=${opts.jobs})...`,
   );
   const start = Date.now();
-  const committedSet = new Set(findCommittedAsis());
+  const preexistingAsis = new Set(findFilesystemAsis());
+  installSignalHandlers(catalog.specDirs, preexistingAsis);
   let results;
   try {
     results = await runWithConcurrency(entries, opts.jobs);
   } finally {
-    const removed = cleanupAsisFiles(catalog.specDirs, committedSet);
+    const removed = cleanupAsisFiles(catalog.specDirs, preexistingAsis);
     if (removed > 0) {
       console.log(`Cleaned up ${removed} temporary .asis file(s).`);
     }
   }
 
-  enforceNoLeftoverAsis(catalog.specDirs);
+  enforceNoLeftoverAsis();
 
   const failed = results.filter((r) => !r.ok);
   const wall = ((Date.now() - start) / 1000).toFixed(2);
@@ -1021,4 +1208,9 @@ async function main() {
   }
 }
 
-await main();
+try {
+  await main();
+} catch (err) {
+  console.error(`check.mjs: ${err?.stack ?? err}`);
+  process.exit(2);
+}
