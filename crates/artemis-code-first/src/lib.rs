@@ -28,20 +28,23 @@ pub use artemis_server::schema::{
     register_resolver_output, resolver_output_type_ref, value_to_ast,
 };
 pub use artemis_server::{
-    ContextData, CustomScalar, FromCtx, FromEntityCtx, FromRequestCtx, Id, JsonCoercer,
-    LocalContext, LocalContextUpdate, RequestCtx, ScalarCoercer, WithLocal, impl_from_request_ctx,
+    ContextData, CustomScalar, FromCtx, FromEntityCtx, FromRepresentation, FromRequestCtx, Id,
+    JsonCoercer, LocalContext, LocalContextUpdate, RepresentationExt, RequestCtx, ScalarCoercer,
+    WithLocal, impl_from_request_ctx,
 };
 pub use schema::{Schema, SchemaBuilder};
 pub use types::{External, ExternalType};
 
-/// Code-first `#[object]` attribute macro and the six unified data-type
+/// Code-first `#[object]` attribute macro, the six unified schema-metadata
 /// derives (`SimpleObject`, `InputObject`, `Enum`, `Scalar`, `Union`,
-/// `Interface`, re-exported from `artemis-schema-first`). Enabled by the
-/// default `macros` feature.
+/// `Interface`), and the `Representation` derive (re-exported from
+/// `artemis-schema-first`). Enabled by the default `macros` feature.
 #[cfg(feature = "macros")]
 pub use artemis_code_first_macros::object;
 #[cfg(feature = "macros")]
-pub use artemis_schema_first::{Enum, InputObject, Interface, Scalar, SimpleObject, Union};
+pub use artemis_schema_first::{
+    Enum, InputObject, Interface, Representation, Scalar, SimpleObject, Union,
+};
 
 /// Re-exports used by macro expansions so callers do not need extra imports.
 #[doc(hidden)]

@@ -23,15 +23,20 @@ use crate::context::{Ctx, EntityCtx, LoaderContext, Shared};
 #[cfg(doc)]
 use crate::diagnostics::DiagnosticCode;
 use crate::directive::DirectiveWiring;
-use crate::entity::{BorrowingEntityBatchAsyncFn, EntityBatchFn, FieldKey};
+use crate::entity::{
+    BorrowingEntityBatchAsyncFn, BorrowingEntityBatchTypedAsyncFn, EntityBatchFn,
+    EntityBatchTypedFn, FieldKey, TryKeyFn, TypedKey,
+};
 use crate::error::Error;
 use crate::handler::{
-    AsyncCtxFn, AsyncEntityBatchCtxFn, EntityOutput, EventOutput, FieldItem, FieldOutput,
-    IntoEntityResolver, IntoFieldResolver, IntoListStreamResolver, IntoSubscriptionResolver,
-    SubscriptionOutput, build_subscription_event_async_fn, marker,
+    AsyncCtxFn, AsyncEntityBatchCtxFn, AsyncTypedEntityBatchCtxFn, AsyncTypedEntityCtxFn,
+    EntityOutput, EventOutput, FieldItem, FieldOutput, IntoEntityResolver, IntoFieldResolver,
+    IntoListStreamResolver, IntoSubscriptionResolver, SubscriptionOutput, TypedEntityOutput,
+    build_entity_typed_async_fn, build_subscription_event_async_fn, marker,
 };
 use crate::loaders::LoaderFactory;
 use crate::local::IntoResolvedValue;
+use crate::representation::FromRepresentation;
 use crate::scalar::FnScalar;
 #[cfg(doc)]
 use crate::server::Server;
@@ -845,6 +850,40 @@ impl ServerBuilder {
         self.push_built_entity(type_name, Out::into_built(f, marker::Token(())))
     }
 
+    /// Register a typed per-representation entity resolver for entity type
+    /// `type_name`: synchronous, async, or fallible-setup async
+    /// (`Result<Fut, Error>`).
+    ///
+    /// Each representation is deserialized into `K` via
+    /// [`FromRepresentation`] before invoking `f`; malformed or missing fields
+    /// fail only that entity slot with `BAD_USER_INPUT` without affecting
+    /// sibling entities in the same `_entities` batch.
+    pub fn entity_typed<K, F, Out, M>(self, type_name: impl Into<String>, f: F) -> Self
+    where
+        K: FromRepresentation + 'static,
+        F: Fn(EntityCtx<'_>, K) -> Out + Send + Sync + 'static,
+        M: marker::Sealed,
+        Out: TypedEntityOutput<K, M>,
+    {
+        self.push_built_entity(type_name, Out::into_built(f, marker::Token(())))
+    }
+
+    /// Register a named `async fn(&EntityCtx<'_>, K) -> Result<T, Error>` as a
+    /// typed per-representation entity resolver for entity type `type_name`.
+    ///
+    /// Each representation is deserialized into `K` via
+    /// [`FromRepresentation`] before invoking `f`; futures in a batch run
+    /// concurrently and may borrow `&EntityCtx<'_>` across `.await`.
+    pub fn entity_typed_async_fn<K, F, T>(self, type_name: impl Into<String>, f: F) -> Self
+    where
+        K: FromRepresentation + Send + 'static,
+        F: for<'a> AsyncTypedEntityCtxFn<'a, K>,
+        for<'a> <F as AsyncTypedEntityCtxFn<'a, K>>::Fut: Future<Output = Result<T, Error>> + Send,
+        T: IntoResolvedValue + Send + 'static,
+    {
+        self.push_built_entity(type_name, build_entity_typed_async_fn(f))
+    }
+
     /// Register a trait-based entity resolver for entity type `type_name`: any
     /// `artemis-federation` [`EntityResolver`] (receiving every representation
     /// of the type in a request as one batch) or [`crate::AsyncEntityResolver`]
@@ -935,6 +974,50 @@ impl ServerBuilder {
                 f,
                 shared: Arc::clone(shared),
                 _out: PhantomData::<fn() -> T>,
+            })
+        })
+    }
+
+    /// Register an async batch entity resolver receiving typed
+    /// representations (`Vec<K>` where `K: FromRepresentation`).
+    ///
+    /// Each representation is parsed before `f` runs: invalid representations
+    /// fail their own `_entities` slot with `BAD_USER_INPUT` without failing
+    /// valid siblings in the same batch (and `f` is skipped entirely when
+    /// every representation fails to parse).
+    pub fn entity_batch_typed<K, F, Fut, T>(self, type_name: impl Into<String>, f: F) -> Self
+    where
+        K: FromRepresentation + 'static,
+        F: Fn(EntityCtx<'_>, Vec<K>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Vec<Result<T, Error>>, Error>> + Send + 'static,
+        T: IntoResolvedValue + 'static,
+    {
+        self.push_plain_entity(type_name, move |shared| {
+            Arc::new(EntityBatchTypedFn {
+                f,
+                shared: Arc::clone(shared),
+                _key: PhantomData::<fn() -> K>,
+            })
+        })
+    }
+
+    /// Register a named
+    /// `async fn(&EntityCtx<'_>, Vec<K>) -> Result<Vec<Result<T, Error>>, Error>`
+    /// as a typed async batch entity resolver whose future may borrow
+    /// `&EntityCtx<'_>` across `.await`.
+    pub fn entity_batch_typed_async_fn<K, F, T>(self, type_name: impl Into<String>, f: F) -> Self
+    where
+        K: FromRepresentation + Send + 'static,
+        F: for<'a> AsyncTypedEntityBatchCtxFn<'a, K>,
+        for<'a> <F as AsyncTypedEntityBatchCtxFn<'a, K>>::Fut:
+            Future<Output = Result<Vec<Result<T, Error>>, Error>> + Send,
+        T: IntoResolvedValue + 'static,
+    {
+        self.push_plain_entity(type_name, move |shared| {
+            Arc::new(BorrowingEntityBatchTypedAsyncFn {
+                f,
+                shared: Arc::clone(shared),
+                _types: PhantomData::<fn() -> (K, T)>,
             })
         })
     }
@@ -1088,6 +1171,99 @@ impl ServerBuilder {
             type_name,
             Box::new(LoaderEntityFactory::<L, _> {
                 key,
+                name: Some(loader_name.into()),
+                _types: PhantomData,
+            }),
+        )
+    }
+
+    /// Back entity type `type_name` with this request's `DataLoader<L>`,
+    /// deserializing each representation directly into `L::Key` via
+    /// [`FromRepresentation`].
+    ///
+    /// Invalid or missing fields produce structured per-item `BAD_USER_INPUT`
+    /// errors without breaking sibling entities in the same `_entities` batch.
+    pub fn entity_loader_typed<L>(self, type_name: impl Into<String>) -> Self
+    where
+        L: BatchLoader + 'static,
+        L::Key: FromRepresentation,
+        L::Value: IntoResolvedValue,
+        L::Error: Into<Error>,
+    {
+        self.push_entity(
+            type_name,
+            Box::new(LoaderEntityFactory::<L, TypedKey> {
+                key: TypedKey,
+                name: None,
+                _types: PhantomData,
+            }),
+        )
+    }
+
+    /// Like [`ServerBuilder::entity_loader_typed`], with the loader registered
+    /// under `loader_name`.
+    pub fn entity_loader_named_typed<L>(
+        self,
+        type_name: impl Into<String>,
+        loader_name: impl Into<String>,
+    ) -> Self
+    where
+        L: BatchLoader + 'static,
+        L::Key: FromRepresentation,
+        L::Value: IntoResolvedValue,
+        L::Error: Into<Error>,
+    {
+        self.push_entity(
+            type_name,
+            Box::new(LoaderEntityFactory::<L, TypedKey> {
+                key: TypedKey,
+                name: Some(loader_name.into()),
+                _types: PhantomData,
+            }),
+        )
+    }
+
+    /// Back entity type `type_name` with this request's `DataLoader<L>`,
+    /// projecting each representation with a fallible closure returning
+    /// `Result<L::Key, Error>` so structured `BAD_USER_INPUT` errors are
+    /// preserved per item.
+    pub fn entity_loader_try_with_key<L>(
+        self,
+        type_name: impl Into<String>,
+        key: impl Fn(&Representation) -> Result<L::Key, Error> + Send + Sync + 'static,
+    ) -> Self
+    where
+        L: BatchLoader + 'static,
+        L::Value: IntoResolvedValue,
+        L::Error: Into<Error>,
+    {
+        self.push_entity(
+            type_name,
+            Box::new(LoaderEntityFactory::<L, _> {
+                key: TryKeyFn(key),
+                name: None,
+                _types: PhantomData,
+            }),
+        )
+    }
+
+    /// Like [`ServerBuilder::entity_loader_try_with_key`], with the loader
+    /// registered under `loader_name`.
+    pub fn entity_loader_named_try_with_key<L>(
+        self,
+        type_name: impl Into<String>,
+        loader_name: impl Into<String>,
+        key: impl Fn(&Representation) -> Result<L::Key, Error> + Send + Sync + 'static,
+    ) -> Self
+    where
+        L: BatchLoader + 'static,
+        L::Value: IntoResolvedValue,
+        L::Error: Into<Error>,
+    {
+        self.push_entity(
+            type_name,
+            Box::new(LoaderEntityFactory::<L, _> {
+                key: TryKeyFn(key),
                 name: Some(loader_name.into()),
                 _types: PhantomData,
             }),

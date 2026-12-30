@@ -1,0 +1,542 @@
+//! Typed deserialization from Apollo Federation `_entities`
+//! [`Representation`]s.
+//!
+//! Federation representations always carry `"__typename"` and may carry extra
+//! fields from `@requires` directives or wider `@key`s. [`FromRepresentation`]
+//! mirrors [`FromValue`] with representation-aware semantics: `"__typename"`
+//! and unknown extra fields are ignored by default (use
+//! `#[graphql(deny_unknown_fields)]` on `#[derive(Representation)]` to reject
+//! extra fields), and missing or malformed fields return structured
+//! `BAD_USER_INPUT` errors naming the GraphQL type and dotted field path.
+
+use artemis_core::{OrderedMap, Value};
+use artemis_federation::Representation;
+
+use crate::error::{Error, codes};
+use crate::value::{FromValue, FromValueRef};
+
+/// Deserialize a typed key or representation struct from an Apollo Federation
+/// `_entities` [`Representation`].
+///
+/// Derive it with `artemis-schema-first`'s `#[derive(Representation)]`, or
+/// implement it manually using [`representation_field`] and
+/// [`representation_field_or_else`].
+///
+/// Unlike plain [`FromValue`] input objects, implementations must ignore
+/// `"__typename"` and should ignore unknown extra fields (such as `@requires`
+/// fields or fields from wider `@key` directives) unless explicitly configured
+/// to reject them.
+pub trait FromRepresentation: Sized {
+    /// Parse `Self` from a borrowed federation representation.
+    fn from_representation(rep: &Representation) -> Result<Self, Error>;
+
+    /// Parse `Self` from an owned federation representation, moving owned data
+    /// out when possible.
+    ///
+    /// Defaults to calling [`Self::from_representation`].
+    #[inline]
+    fn from_representation_owned(rep: Representation) -> Result<Self, Error> {
+        Self::from_representation(&rep)
+    }
+}
+
+impl FromRepresentation for Representation {
+    #[inline]
+    fn from_representation(rep: &Representation) -> Result<Self, Error> {
+        Ok(rep.clone())
+    }
+
+    #[inline]
+    fn from_representation_owned(rep: Representation) -> Result<Self, Error> {
+        Ok(rep)
+    }
+}
+
+impl FromRepresentation for Value {
+    #[inline]
+    fn from_representation(rep: &Representation) -> Result<Self, Error> {
+        Ok(Self::Object(rep.fields().clone()))
+    }
+
+    #[inline]
+    fn from_representation_owned(rep: Representation) -> Result<Self, Error> {
+        Ok(rep.into_value())
+    }
+}
+
+impl FromRepresentation for OrderedMap<String, Value> {
+    #[inline]
+    fn from_representation(rep: &Representation) -> Result<Self, Error> {
+        Ok(rep.fields().clone())
+    }
+
+    #[inline]
+    fn from_representation_owned(rep: Representation) -> Result<Self, Error> {
+        Ok(rep.into_fields())
+    }
+}
+
+impl<T: FromRepresentation> FromRepresentation for Box<T> {
+    #[inline]
+    fn from_representation(rep: &Representation) -> Result<Self, Error> {
+        T::from_representation(rep).map(Self::new)
+    }
+
+    #[inline]
+    fn from_representation_owned(rep: Representation) -> Result<Self, Error> {
+        T::from_representation_owned(rep).map(Self::new)
+    }
+}
+
+mod private {
+    use artemis_federation::Representation;
+
+    pub trait Sealed {}
+
+    impl Sealed for Representation {}
+}
+
+/// Convenience extension methods on [`Representation`] for typed extraction
+/// via [`FromRepresentation`], [`FromValue`], and [`FromValueRef`].
+pub trait RepresentationExt: private::Sealed {
+    /// Deserialize `self` into a typed struct implementing
+    /// [`FromRepresentation`].
+    fn deserialize<T: FromRepresentation>(&self) -> Result<T, Error>;
+
+    /// Extract field `name` converted via [`FromValue`], returning a
+    /// structured `BAD_USER_INPUT` error when missing or malformed.
+    fn field<T: FromValue>(&self, name: &str) -> Result<T, Error>;
+
+    /// Extract field `name` converted via [`FromValue`], supplying `absent()`
+    /// when the field is absent from the representation.
+    fn field_or_else<T: FromValue>(
+        &self,
+        name: &str,
+        absent: impl FnOnce() -> T,
+    ) -> Result<T, Error>;
+
+    /// Borrow field `name` converted via [`FromValueRef`] without allocating.
+    fn field_ref<'a, T: FromValueRef<'a>>(&'a self, name: &str) -> Result<T, Error>;
+}
+
+impl RepresentationExt for Representation {
+    #[inline]
+    fn deserialize<T: FromRepresentation>(&self) -> Result<T, Error> {
+        T::from_representation(self)
+    }
+
+    #[inline]
+    fn field<T: FromValue>(&self, name: &str) -> Result<T, Error> {
+        representation_field(self, self.type_name(), name)
+    }
+
+    #[inline]
+    fn field_or_else<T: FromValue>(
+        &self,
+        name: &str,
+        absent: impl FnOnce() -> T,
+    ) -> Result<T, Error> {
+        representation_field_or_else(self, self.type_name(), name, absent)
+    }
+
+    #[inline]
+    fn field_ref<'a, T: FromValueRef<'a>>(&'a self, name: &str) -> Result<T, Error> {
+        representation_field_ref(self, self.type_name(), name)
+    }
+}
+
+#[inline]
+fn display_type_name<'a>(rep: &'a Representation, fallback: &'a str) -> &'a str {
+    let tn = rep.type_name();
+    if tn.is_empty() { fallback } else { tn }
+}
+
+fn is_graphql_name(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !matches!(first, b'_' | b'A'..=b'Z' | b'a'..=b'z') {
+        return false;
+    }
+    bytes.all(|b| matches!(b, b'_' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'))
+}
+
+#[cold]
+#[inline(never)]
+fn missing_representation_field(type_name: &str, field: &str) -> Error {
+    Error::new(format!(
+        "representation for \"{type_name}\" is missing required field \"{field}\""
+    ))
+    .with_code(codes::BAD_USER_INPUT)
+}
+
+#[cold]
+#[inline(never)]
+fn unknown_representation_field(type_name: &str, field: &str) -> Error {
+    Error::new(format!(
+        "representation for \"{type_name}\" has unknown field \"{field}\""
+    ))
+    .with_code(codes::BAD_USER_INPUT)
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_representation_field(type_name: &str, field: &str, err: &Error) -> Error {
+    let raw = err.message();
+    let mut msg = raw.as_str();
+    let mut path = String::from(field);
+    while let Some((head, rest)) = msg.split_once(": ")
+        && let Some((ty, sub)) = head.split_once('.')
+        && is_graphql_name(ty)
+        && is_graphql_name(sub)
+    {
+        path.push('.');
+        path.push_str(sub);
+        msg = rest;
+    }
+    if let Some(head) = msg.strip_suffix(" is missing")
+        && let Some((ty, sub)) = head.split_once('.')
+        && is_graphql_name(ty)
+        && is_graphql_name(sub)
+    {
+        path.push('.');
+        path.push_str(sub);
+        return missing_representation_field(type_name, &path);
+    }
+    Error::new(format!(
+        "representation for \"{type_name}\" has invalid field \"{path}\": {msg}"
+    ))
+    .with_code(codes::BAD_USER_INPUT)
+}
+
+/// Extract `field` from `rep` and convert it to `T`.
+///
+/// An absent field uses [`FromValue::absent`] (`None` for `Option<T>`, error
+/// otherwise). Errors have code `BAD_USER_INPUT` and include the
+/// representation's `__typename` (or `fallback_type_name` if empty) and the
+/// dotted field path for nested input objects.
+#[inline]
+pub fn representation_field<T: FromValue>(
+    rep: &Representation,
+    fallback_type_name: &str,
+    field: &str,
+) -> Result<T, Error> {
+    match rep.get(field) {
+        Some(v) => T::from_value(v).map_err(|e| {
+            invalid_representation_field(display_type_name(rep, fallback_type_name), field, &e)
+        }),
+        None => T::absent().ok_or_else(|| {
+            missing_representation_field(display_type_name(rep, fallback_type_name), field)
+        }),
+    }
+}
+
+/// Like [`representation_field`], with `absent` supplying the value when
+/// `field` is not present in `rep`.
+#[inline]
+pub fn representation_field_or_else<T: FromValue>(
+    rep: &Representation,
+    fallback_type_name: &str,
+    field: &str,
+    absent: impl FnOnce() -> T,
+) -> Result<T, Error> {
+    match rep.get(field) {
+        Some(v) => T::from_value(v).map_err(|e| {
+            invalid_representation_field(display_type_name(rep, fallback_type_name), field, &e)
+        }),
+        None => Ok(absent()),
+    }
+}
+
+/// Like [`representation_field`], borrowing `T` directly from `rep` without
+/// allocating (see [`FromValueRef`]).
+#[inline]
+pub fn representation_field_ref<'a, T: FromValueRef<'a>>(
+    rep: &'a Representation,
+    fallback_type_name: &str,
+    field: &str,
+) -> Result<T, Error> {
+    match rep.get(field) {
+        Some(v) => T::from_value_ref(v).map_err(|e| {
+            invalid_representation_field(display_type_name(rep, fallback_type_name), field, &e)
+        }),
+        None => T::absent().ok_or_else(|| {
+            missing_representation_field(display_type_name(rep, fallback_type_name), field)
+        }),
+    }
+}
+
+/// Verify that `rep` contains no fields outside `allowed` (always allowing
+/// `"__typename"`).
+///
+/// Used by `#[derive(Representation)]` when `#[graphql(deny_unknown_fields)]`
+/// is enabled.
+pub fn representation_deny_unknown_fields(
+    rep: &Representation,
+    fallback_type_name: &str,
+    allowed: &[&str],
+) -> Result<(), Error> {
+    for key in rep.fields().keys() {
+        if key == "__typename" {
+            continue;
+        }
+        if !allowed.contains(&key.as_str()) {
+            return Err(unknown_representation_field(
+                display_type_name(rep, fallback_type_name),
+                key,
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ErrorPolicy;
+    use crate::value::{input_field, input_object};
+
+    struct MarketContextInput {
+        country: String,
+        region: RegionInput,
+    }
+
+    struct RegionInput {
+        code: i64,
+    }
+
+    impl FromValue for RegionInput {
+        fn from_value(value: &Value) -> Result<Self, Error> {
+            let obj = input_object(value, "RegionInput")?;
+            Ok(Self {
+                code: input_field(obj, "RegionInput", "code")?,
+            })
+        }
+    }
+
+    impl FromValue for MarketContextInput {
+        fn from_value(value: &Value) -> Result<Self, Error> {
+            let obj = input_object(value, "MarketContextInput")?;
+            Ok(Self {
+                country: input_field(obj, "MarketContextInput", "country")?,
+                region: input_field(obj, "MarketContextInput", "region")?,
+            })
+        }
+    }
+
+    struct VariantKey {
+        sku: String,
+        note: Option<String>,
+        market_context: MarketContextInput,
+        count: i64,
+    }
+
+    impl FromRepresentation for VariantKey {
+        fn from_representation(rep: &Representation) -> Result<Self, Error> {
+            Ok(Self {
+                sku: representation_field(rep, "VariantKey", "sku")?,
+                note: representation_field(rep, "VariantKey", "note")?,
+                market_context: representation_field(rep, "VariantKey", "marketContext")?,
+                count: representation_field_or_else(rep, "VariantKey", "count", || 1)?,
+            })
+        }
+    }
+
+    fn make_rep(value: Value) -> Representation {
+        Representation::new(value).expect("valid representation")
+    }
+
+    fn assert_bad_user_input(err: Error, expected_msg: &str) {
+        let fe = ErrorPolicy::default().map(err);
+        assert_eq!(fe.message, expected_msg);
+        assert_eq!(
+            fe.extensions.get("code").and_then(Value::as_str),
+            Some(codes::BAD_USER_INPUT)
+        );
+    }
+
+    #[test]
+    fn built_in_from_representation_impls_round_trip() {
+        let rep = make_rep(Value::object([
+            ("__typename", Value::from("Product")),
+            ("sku", Value::from("abc")),
+        ]));
+        assert_eq!(Representation::from_representation(&rep).unwrap(), rep);
+        assert_eq!(
+            Representation::from_representation_owned(rep.clone()).unwrap(),
+            rep
+        );
+        assert_eq!(
+            Value::from_representation(&rep).unwrap(),
+            rep.clone().into_value()
+        );
+        assert_eq!(
+            Value::from_representation_owned(rep.clone()).unwrap(),
+            rep.clone().into_value()
+        );
+        assert_eq!(
+            OrderedMap::<String, Value>::from_representation(&rep).unwrap(),
+            *rep.fields()
+        );
+        assert_eq!(
+            OrderedMap::<String, Value>::from_representation_owned(rep.clone()).unwrap(),
+            rep.clone().into_fields()
+        );
+        let boxed: Box<Representation> = rep.deserialize().unwrap();
+        assert_eq!(*boxed, rep);
+        let boxed_owned = Box::<Representation>::from_representation_owned(rep.clone()).unwrap();
+        assert_eq!(*boxed_owned, rep);
+    }
+
+    #[test]
+    fn representation_ext_reads_fields_and_ignores_extra_fields() {
+        let rep = make_rep(Value::object([
+            ("__typename", Value::from("ProductVariant")),
+            ("sku", Value::from("S1")),
+            ("extraRequires", Value::Int(99)),
+            (
+                "marketContext",
+                Value::object([
+                    ("country", Value::from("US")),
+                    ("region", Value::object([("code", Value::Int(42))])),
+                ]),
+            ),
+        ]));
+        let parsed: VariantKey = rep.deserialize().unwrap();
+        assert_eq!(parsed.sku, "S1");
+        assert_eq!(parsed.note, None);
+        assert_eq!(parsed.market_context.country, "US");
+        assert_eq!(parsed.market_context.region.code, 42);
+        assert_eq!(parsed.count, 1);
+
+        assert_eq!(rep.field::<String>("sku").unwrap(), "S1");
+        assert_eq!(rep.field_ref::<&str>("sku").unwrap(), "S1");
+        assert_eq!(rep.field_or_else::<i64>("count", || 7).unwrap(), 7);
+    }
+
+    #[test]
+    fn structured_errors_format_missing_invalid_and_nested_paths() {
+        // Missing top-level required field.
+        let missing_sku = make_rep(Value::object([(
+            "__typename",
+            Value::from("ProductVariant"),
+        )]));
+        assert_bad_user_input(
+            VariantKey::from_representation(&missing_sku).err().unwrap(),
+            "representation for \"ProductVariant\" is missing required field \"sku\"",
+        );
+
+        // Nested missing field (1 level deep).
+        let missing_country = make_rep(Value::object([
+            ("__typename", Value::from("ProductVariant")),
+            ("sku", Value::from("S1")),
+            (
+                "marketContext",
+                Value::object([("region", Value::object([("code", Value::Int(1))]))]),
+            ),
+        ]));
+        assert_bad_user_input(
+            VariantKey::from_representation(&missing_country)
+                .err()
+                .unwrap(),
+            "representation for \"ProductVariant\" is missing required field \"marketContext.country\"",
+        );
+
+        // Deeply nested missing field (2 levels deep).
+        let missing_code = make_rep(Value::object([
+            ("__typename", Value::from("ProductVariant")),
+            ("sku", Value::from("S1")),
+            (
+                "marketContext",
+                Value::object([
+                    ("country", Value::from("US")),
+                    ("region", Value::empty_object()),
+                ]),
+            ),
+        ]));
+        assert_bad_user_input(
+            VariantKey::from_representation(&missing_code)
+                .err()
+                .unwrap(),
+            "representation for \"ProductVariant\" is missing required field \"marketContext.region.code\"",
+        );
+
+        // Deeply nested invalid field type (2 levels deep).
+        let invalid_code = make_rep(Value::object([
+            ("__typename", Value::from("ProductVariant")),
+            ("sku", Value::from("S1")),
+            (
+                "marketContext",
+                Value::object([
+                    ("country", Value::from("US")),
+                    ("region", Value::object([("code", Value::from("oops"))])),
+                ]),
+            ),
+        ]));
+        assert_bad_user_input(
+            VariantKey::from_representation(&invalid_code)
+                .err()
+                .unwrap(),
+            "representation for \"ProductVariant\" has invalid field \"marketContext.region.code\": expected Int, found String",
+        );
+
+        // Non-object nested field.
+        let non_object_ctx = make_rep(Value::object([
+            ("__typename", Value::from("ProductVariant")),
+            ("sku", Value::from("S1")),
+            ("marketContext", Value::Int(123)),
+        ]));
+        assert_bad_user_input(
+            VariantKey::from_representation(&non_object_ctx)
+                .err()
+                .unwrap(),
+            "representation for \"ProductVariant\" has invalid field \"marketContext\": expected input object MarketContextInput, found Int",
+        );
+
+        // Option field: absent -> None, null -> None, wrong type -> BAD_USER_INPUT.
+        let null_note = make_rep(Value::object([
+            ("__typename", Value::from("ProductVariant")),
+            ("note", Value::Null),
+        ]));
+        assert_eq!(null_note.field::<Option<String>>("note").unwrap(), None);
+        let bad_note = make_rep(Value::object([
+            ("__typename", Value::from("ProductVariant")),
+            ("note", Value::Int(9)),
+        ]));
+        assert_bad_user_input(
+            bad_note.field::<Option<String>>("note").err().unwrap(),
+            "representation for \"ProductVariant\" has invalid field \"note\": expected String, found Int",
+        );
+
+        // Empty __typename falls back to struct type name.
+        let empty_typename = make_rep(Value::object([("__typename", Value::from(""))]));
+        assert_bad_user_input(
+            VariantKey::from_representation(&empty_typename)
+                .err()
+                .unwrap(),
+            "representation for \"VariantKey\" is missing required field \"sku\"",
+        );
+    }
+
+    #[test]
+    fn deny_unknown_fields_allows_typename_and_rejects_extras() {
+        let ok = make_rep(Value::object([
+            ("__typename", Value::from("ProductVariant")),
+            ("sku", Value::from("S1")),
+        ]));
+        assert!(representation_deny_unknown_fields(&ok, "VariantKey", &["sku"]).is_ok());
+
+        let extra = make_rep(Value::object([
+            ("__typename", Value::from("ProductVariant")),
+            ("sku", Value::from("S1")),
+            ("weight", Value::Int(5)),
+        ]));
+        assert_bad_user_input(
+            representation_deny_unknown_fields(&extra, "VariantKey", &["sku"])
+                .err()
+                .unwrap(),
+            "representation for \"ProductVariant\" has unknown field \"weight\"",
+        );
+    }
+}

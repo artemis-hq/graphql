@@ -5,7 +5,7 @@ use quote::ToTokens;
 
 use crate::diag::Errors;
 use crate::emit::{self, Callee, CratePath};
-use crate::func::{self, Func, Gen, Role};
+use crate::func::{self, Func, Gen};
 use crate::sdl::Root;
 use crate::types::unwrap_named;
 
@@ -58,11 +58,7 @@ pub(super) fn plan_registration(
         Target::Entity { mode, .. } => match mode {
             EntityMode::Single => Some(RegistrationPlan::Standard),
             EntityMode::Batch => {
-                let inputs = f
-                    .params
-                    .iter()
-                    .filter(|p| matches!(p.role, Role::Input { .. } | Role::Representations))
-                    .count();
+                let inputs = f.batch_keys_count();
                 if inputs != 1 {
                     errors.at(
                         f.ident.span(),
@@ -196,7 +192,15 @@ pub(super) fn emit_registration_chain(
                 });
             }
             (EntityMode::Batch, RegistrationPlan::Batch(batch_out)) => {
-                emit::ident(out, "entity_batch", cs);
+                emit::ident(
+                    out,
+                    if f.typed_reps_elem().is_some() {
+                        "entity_batch_typed"
+                    } else {
+                        "entity_batch"
+                    },
+                    cs,
+                );
                 emit::group(out, Delimiter::Parenthesis, cs, |args| {
                     emit::str_lit(args, ty, cs);
                     emit::punct(args, ',', Spacing::Alone, cs);
@@ -208,33 +212,47 @@ pub(super) fn emit_registration_chain(
             (
                 EntityMode::LoaderKey { loader, name },
                 RegistrationPlan::EntityKey { returns_option },
-            ) => {
-                emit::ident(
-                    out,
-                    if name.is_some() {
-                        "entity_loader_named_with_key"
-                    } else {
-                        "entity_loader_with_key"
-                    },
-                    cs,
-                );
-                emit::colon2(out, cs);
-                emit::punct(out, '<', Spacing::Alone, cs);
-                loader.to_tokens(out);
-                emit::punct(out, '>', Spacing::Alone, cs);
-                emit::group(out, Delimiter::Parenthesis, cs, |args| {
-                    emit::str_lit(args, ty, cs);
-                    emit::punct(args, ',', Spacing::Alone, cs);
-                    if let Some(n) = name {
-                        n.to_tokens(args);
-                        emit::punct(args, ',', Spacing::Alone, cs);
-                    }
-                    func::emit_entity_key_closure(&g, f, *returns_option, args);
-                });
-            }
+            ) => emit_loader_key_chain(&g, f, ty, loader, name.as_ref(), *returns_option, out),
             _ => unreachable!("mismatched entity plan"),
         },
     }
+}
+
+fn emit_loader_key_chain(
+    g: &Gen<'_>,
+    f: &Func<'_>,
+    ty: &str,
+    loader: &syn::Type,
+    name: Option<&syn::LitStr>,
+    returns_option: bool,
+    out: &mut TokenStream,
+) {
+    let cs = Span::call_site();
+    let has_typed_rep = f.has_typed_rep();
+    let method = match (name.is_some(), has_typed_rep) {
+        (false, false) => "entity_loader_with_key",
+        (true, false) => "entity_loader_named_with_key",
+        (false, true) => "entity_loader_try_with_key",
+        (true, true) => "entity_loader_named_try_with_key",
+    };
+    emit::ident(out, method, cs);
+    emit::colon2(out, cs);
+    emit::punct(out, '<', Spacing::Alone, cs);
+    loader.to_tokens(out);
+    emit::punct(out, '>', Spacing::Alone, cs);
+    emit::group(out, Delimiter::Parenthesis, cs, |args| {
+        emit::str_lit(args, ty, cs);
+        emit::punct(args, ',', Spacing::Alone, cs);
+        if let Some(n) = name {
+            n.to_tokens(args);
+            emit::punct(args, ',', Spacing::Alone, cs);
+        }
+        if has_typed_rep {
+            func::emit_entity_key_try_closure(g, f, returns_option, args);
+        } else {
+            func::emit_entity_key_closure(g, f, returns_option, args);
+        }
+    });
 }
 
 /// Emit `.entity_loader(...)` / `.entity_loader_named(...)` /

@@ -12,8 +12,10 @@ use crate::common::{data, run, v};
 use artemis_bench::corpora::federation::PRODUCTS_SDL;
 use artemis_server::{
     EntityCtx, Error, ErrorOrigin, FEDERATED_TRACING_EXTENSION_KEY, FederatedTracingOptions,
-    FederatedTracingRequest, FieldError, Representation, Request, SelectedField,
-    SelectionSetLookahead, Server, Value, codes, decode_ftv1,
+    FederatedTracingRequest, FieldError, FromRepresentation, Representation, Request,
+    SelectedField, SelectionSetLookahead, Server, Value, codes, decode_ftv1, input_field,
+    input_object, representation_deny_unknown_fields, representation_field,
+    representation_field_or_else,
 };
 
 fn field<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
@@ -1120,5 +1122,379 @@ fn entity_resolvers_apply_fallback_and_transformers() {
     assert_eq!(
         loader_err.errors[0].extensions.get("origin"),
         Some(&Value::from("unmapped"))
+    );
+}
+// ---------------------------------------------------------------------------
+// Typed Federation `@key` representations (`FromRepresentation` + `ServerBuilder::*_typed`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct MarketContext {
+    country: String,
+    language: String,
+    currency: String,
+}
+
+impl artemis_server::FromValue for MarketContext {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        let obj = input_object(value, "MarketContextInput")?;
+        Ok(Self {
+            country: input_field(obj, "MarketContextInput", "country")?,
+            language: input_field(obj, "MarketContextInput", "language")?,
+            currency: input_field(obj, "MarketContextInput", "currency")?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct VariantKey {
+    sku: Option<String>,
+    internal_sku: Option<String>,
+    market_context: Option<MarketContext>,
+    selections: Vec<String>,
+}
+
+impl FromRepresentation for VariantKey {
+    fn from_representation(rep: &Representation) -> Result<Self, Error> {
+        Ok(Self {
+            sku: representation_field(rep, "VariantKey", "sku")?,
+            internal_sku: representation_field(rep, "VariantKey", "internalSku")?,
+            market_context: representation_field(rep, "VariantKey", "marketContext")?,
+            selections: representation_field_or_else(rep, "VariantKey", "selections", Vec::new)?,
+        })
+    }
+}
+
+struct StrictVariantKey {
+    sku: String,
+}
+
+impl FromRepresentation for StrictVariantKey {
+    fn from_representation(rep: &Representation) -> Result<Self, Error> {
+        representation_deny_unknown_fields(rep, "StrictVariantKey", &["sku"])?;
+        Ok(Self {
+            sku: representation_field(rep, "StrictVariantKey", "sku")?,
+        })
+    }
+}
+
+#[derive(Clone, Default)]
+struct VariantLoader {
+    batches: Arc<Mutex<Vec<usize>>>,
+}
+
+impl artemis_dataloader::BatchLoader for VariantLoader {
+    type Key = VariantKey;
+    type Value = Value;
+    type Error = std::convert::Infallible;
+
+    fn load_batch(
+        &self,
+        keys: &[VariantKey],
+    ) -> impl Future<Output = Result<HashMap<VariantKey, Value>, Self::Error>> + Send {
+        self.batches.lock().unwrap().push(keys.len());
+        let map = keys
+            .iter()
+            .filter_map(|k| {
+                let id = k.sku.as_deref().or(k.internal_sku.as_deref())?;
+                if id == "missing" {
+                    return None;
+                }
+                let country = k
+                    .market_context
+                    .as_ref()
+                    .map_or("NONE", |m| m.country.as_str());
+                Some((
+                    k.clone(),
+                    Value::object([
+                        ("sku", Value::from(id)),
+                        ("label", Value::from(format!("{id}@{country}"))),
+                    ]),
+                ))
+            })
+            .collect();
+        std::future::ready(Ok(map))
+    }
+}
+
+const TYPED_REP_SDL: &str = r#"
+    extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key", "@external", "@requires"])
+    input MarketContextInput { country: String! language: String! currency: String! }
+    type Query { ping: Boolean }
+    type SyncVariant @key(fields: "sku") {
+        sku: String!
+        label: String!
+        weight: Int @external
+        summary: String @requires(fields: "weight")
+    }
+    type AsyncVariant @key(fields: "sku") { sku: String! label: String! }
+    type BatchVariant @key(fields: "sku") { sku: String! label: String! }
+    type LoadedVariant @key(fields: "sku") { sku: String! label: String! }
+    type StrictVariant @key(fields: "sku") { sku: String! }
+    type WiredVariant @key(fields: "sku") { sku: String! label: String! }
+"#;
+
+async fn resolve_async_variant_named(
+    ctx: &EntityCtx<'_>,
+    key: VariantKey,
+) -> Result<Option<Value>, Error> {
+    assert_eq!(ctx.type_name(), "AsyncVariant");
+    std::future::ready(()).await;
+    let id = key
+        .sku
+        .or(key.internal_sku)
+        .ok_or_else(|| Error::new("missing sku").with_code(codes::BAD_USER_INPUT))?;
+    Ok(Some(Value::object([
+        ("sku", Value::from(id.as_str())),
+        ("label", Value::from(format!("async:{id}"))),
+    ])))
+}
+
+async fn resolve_batch_variant_named(
+    ctx: &EntityCtx<'_>,
+    keys: Vec<VariantKey>,
+) -> Result<Vec<Result<Value, Error>>, Error> {
+    assert_eq!(ctx.type_name(), "WiredVariant");
+    std::future::ready(()).await;
+    Ok(keys
+        .into_iter()
+        .map(|k| {
+            let id = k
+                .sku
+                .or(k.internal_sku)
+                .ok_or_else(|| Error::new("missing sku").with_code(codes::BAD_USER_INPUT))?;
+            Ok(Value::object([
+                ("sku", Value::from(id.as_str())),
+                ("label", Value::from(format!("batch:{id}"))),
+            ]))
+        })
+        .collect())
+}
+
+fn build_typed_rep_server() -> (Server, VariantLoader, Arc<Mutex<usize>>) {
+    let loader = VariantLoader::default();
+    let named_loader = loader.clone();
+    let batch_calls = Arc::new(Mutex::new(0usize));
+    let batch_calls_ref = Arc::clone(&batch_calls);
+
+    let server = Server::builder()
+        .sdl(TYPED_REP_SDL)
+        .loader(loader.clone())
+        .loader_factory_named("variants", move || {
+            artemis_dataloader::DataLoader::new(named_loader.clone())
+        })
+        .query("ping", |_| Ok(true))
+        .entity_typed("SyncVariant", |_ctx, key: VariantKey| {
+            let sku = key.sku.or(key.internal_sku).ok_or_else(|| {
+                Error::new("need sku or internalSku").with_code(codes::BAD_USER_INPUT)
+            })?;
+            let country = key
+                .market_context
+                .as_ref()
+                .map_or("DEFAULT", |m| m.country.as_str());
+            Ok(Value::object([
+                ("sku", Value::from(sku.as_str())),
+                ("label", Value::from(format!("{sku}:{country}"))),
+                (
+                    "summary",
+                    Value::from(format!("sel={}", key.selections.len())),
+                ),
+            ]))
+        })
+        .entity_typed_async_fn("AsyncVariant", resolve_async_variant_named)
+        .entity_batch_typed("BatchVariant", move |_ctx, keys: Vec<VariantKey>| {
+            *batch_calls_ref.lock().unwrap() += 1;
+            async move {
+                Ok(keys
+                    .into_iter()
+                    .map(|k| {
+                        let sku = k.sku.or(k.internal_sku).unwrap_or_default();
+                        Ok(Value::object([
+                            ("sku", Value::from(sku.as_str())),
+                            ("label", Value::from(format!("b:{sku}"))),
+                        ]))
+                    })
+                    .collect())
+            }
+        })
+        .entity_loader_typed::<VariantLoader>("LoadedVariant")
+        .entity_typed("StrictVariant", |_ctx, key: StrictVariantKey| {
+            Ok(Value::object([("sku", Value::from(key.sku))]))
+        })
+        .wire_schema(|ctx| {
+            ctx.entity_batch_typed_async_fn("WiredVariant", resolve_batch_variant_named);
+        })
+        .build()
+        .expect("server builds");
+
+    (server, loader, batch_calls)
+}
+
+#[test]
+fn typed_representation_builders_isolate_errors_and_ignore_requires_fields() {
+    let (server, loader, batch_calls) = build_typed_rep_server();
+
+    // Nested composite key, extra `@requires` ignored, invalid sibling isolated.
+    let resp = run(
+        &server,
+        Request::new(
+            "{ENTITIES}... on SyncVariant { sku label summary } ... on AsyncVariant { sku label } ... on BatchVariant { sku label } ... on LoadedVariant { sku label } ... on StrictVariant { sku } ... on WiredVariant { sku label } } }"
+                .replace("{ENTITIES}", ENTITIES),
+        )
+        .variable(
+            "representations",
+            v(r#"[
+                { __typename: "SyncVariant", sku: "A1", weight: 42, marketContext: { country: "US", language: "en", currency: "USD" } },
+                { __typename: "SyncVariant", sku: "BAD", marketContext: { country: 123, language: "en", currency: "USD" } },
+                { __typename: "AsyncVariant", internalSku: "I2" },
+                { __typename: "BatchVariant", sku: "B1" },
+                { __typename: "BatchVariant", sku: "B2", marketContext: { country: "US", language: "en" } },
+                { __typename: "BatchVariant", sku: "B3" },
+                { __typename: "LoadedVariant", sku: "L1", marketContext: { country: "DE", language: "de", currency: "EUR" } },
+                { __typename: "LoadedVariant", sku: "L2", marketContext: "nope" },
+                { __typename: "LoadedVariant", sku: "missing" },
+                { __typename: "LoadedVariant", internalSku: "L3" },
+                { __typename: "StrictVariant", sku: "S1", extra: 9 },
+                { __typename: "WiredVariant", sku: "W1" }
+            ]"#),
+        ),
+    );
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        concat!(
+            r#"{"_entities":["#,
+            r#"{"sku":"A1","label":"A1:US","summary":"sel=0"},"#,
+            "null,",
+            r#"{"sku":"I2","label":"async:I2"},"#,
+            r#"{"sku":"B1","label":"b:B1"},"#,
+            "null,",
+            r#"{"sku":"B3","label":"b:B3"},"#,
+            r#"{"sku":"L1","label":"L1@DE"},"#,
+            "null,null,",
+            r#"{"sku":"L3","label":"L3@NONE"},"#,
+            "null,",
+            r#"{"sku":"W1","label":"batch:W1"}"#,
+            r#"]}"#
+        )
+    );
+    // Valid LoadedVariant entries coalesced into a single batch of 3 keys.
+    assert_eq!(loader.batches.lock().unwrap().clone(), [3]);
+    assert_eq!(*batch_calls.lock().unwrap(), 1);
+
+    let errs: Vec<_> = resp
+        .errors
+        .iter()
+        .map(|e| {
+            (
+                e.path.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                e.message.as_str(),
+                e.extensions.get("code").and_then(Value::as_str),
+            )
+        })
+        .collect();
+    assert_eq!(
+        errs,
+        [
+            (
+                vec!["_entities".to_owned(), "1".to_owned()],
+                "representation for \"SyncVariant\" has invalid field \"marketContext.country\": expected String, found Int",
+                Some(codes::BAD_USER_INPUT),
+            ),
+            (
+                vec!["_entities".to_owned(), "4".to_owned()],
+                "representation for \"BatchVariant\" is missing required field \"marketContext.currency\"",
+                Some(codes::BAD_USER_INPUT),
+            ),
+            (
+                vec!["_entities".to_owned(), "7".to_owned()],
+                "representation for \"LoadedVariant\" has invalid field \"marketContext\": expected input object MarketContextInput, found String",
+                Some(codes::BAD_USER_INPUT),
+            ),
+            (
+                vec!["_entities".to_owned(), "10".to_owned()],
+                "representation for \"StrictVariant\" has unknown field \"extra\"",
+                Some(codes::BAD_USER_INPUT),
+            ),
+        ]
+    );
+}
+
+#[test]
+fn typed_batch_all_invalid_skips_callback() {
+    let (server, _loader, batch_calls) = build_typed_rep_server();
+    let all_bad = run(
+        &server,
+        Request::new(format!("{ENTITIES}... on BatchVariant {{ sku }} }} }}")).variable(
+            "representations",
+            v(r#"[
+                { __typename: "BatchVariant", marketContext: 1 },
+                { __typename: "BatchVariant", sku: 99 }
+            ]"#),
+        ),
+    );
+    assert_eq!(
+        all_bad.data.unwrap().to_json_string(),
+        r#"{"_entities":[null,null]}"#
+    );
+    assert_eq!(all_bad.errors.len(), 2);
+    assert_eq!(*batch_calls.lock().unwrap(), 0);
+}
+
+#[test]
+fn typed_named_loader_and_try_with_key_work() {
+    let loader = VariantLoader::default();
+    let named = loader.clone();
+    let server = Server::builder()
+        .sdl(
+            r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+            type Query { ping: Boolean }
+            type NamedLoaded @key(fields: "sku") { sku: String! label: String! }
+            type TryLoaded @key(fields: "sku") { sku: String! label: String! }
+            "#,
+        )
+        .loader_factory_named("variants", move || {
+            artemis_dataloader::DataLoader::new(named.clone())
+        })
+        .query("ping", |_| Ok(true))
+        .entity_loader_named_typed::<VariantLoader>("NamedLoaded", "variants")
+        .entity_loader_named_try_with_key::<VariantLoader>("TryLoaded", "variants", |rep| {
+            let key = VariantKey::from_representation(rep)?;
+            if key.sku.is_none() && key.internal_sku.is_none() {
+                return Err(
+                    Error::new("expected sku or internalSku").with_code(codes::BAD_USER_INPUT)
+                );
+            }
+            Ok(key)
+        })
+        .build()
+        .expect("server builds");
+
+    let resp = run(
+        &server,
+        Request::new(format!(
+            "{ENTITIES}... on NamedLoaded {{ sku label }} ... on TryLoaded {{ sku label }} }} }}"
+        ))
+        .variable(
+            "representations",
+            v(r#"[
+                { __typename: "NamedLoaded", sku: "N1" },
+                { __typename: "TryLoaded", internalSku: "T1" },
+                { __typename: "TryLoaded" }
+            ]"#),
+        ),
+    );
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"_entities":[{"sku":"N1","label":"N1@NONE"},{"sku":"T1","label":"T1@NONE"},null]}"#
+    );
+    assert_eq!(resp.errors.len(), 1);
+    assert_eq!(resp.errors[0].message, "expected sku or internalSku");
+    assert_eq!(
+        resp.errors[0]
+            .extensions
+            .get("code")
+            .and_then(Value::as_str),
+        Some(codes::BAD_USER_INPUT)
     );
 }

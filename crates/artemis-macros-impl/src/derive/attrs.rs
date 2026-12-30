@@ -312,6 +312,7 @@ pub(super) fn reject_generics(generics: &syn::Generics, derive: &str, errors: &m
 /// A trait a derive implements (used for error-recovery fallback impls).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Trait {
+    FromRepresentation,
     FromValue,
     BoxFromValue,
     IntoValue,
@@ -338,6 +339,16 @@ pub(super) fn fallback(
     traits
         .iter()
         .map(|t| match t {
+            Trait::FromRepresentation => quote! {
+                #[automatically_derived]
+                impl #impl_generics #krate::FromRepresentation for #ident #ty_generics #where_clause {
+                    fn from_representation(
+                        _: &#krate::Representation,
+                    ) -> ::core::result::Result<Self, #krate::Error> {
+                        ::core::unreachable!()
+                    }
+                }
+            },
             Trait::FromValue => quote! {
                 #[automatically_derived]
                 impl #impl_generics #krate::FromValue for #ident #ty_generics #where_clause {

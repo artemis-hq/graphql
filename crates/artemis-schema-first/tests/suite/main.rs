@@ -16,6 +16,7 @@ mod behaviour;
 mod extractors;
 mod list_streams;
 mod local_context;
+mod representation;
 mod sdl_checked;
 mod simple_object;
 mod subscriptions;

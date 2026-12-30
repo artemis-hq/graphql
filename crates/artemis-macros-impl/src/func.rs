@@ -18,6 +18,7 @@
 //! | `#[parent] p: &T` / `Arc<T>` / `T` / `&Value` / `Value`, `#[parent("field")] f: T` | the typed parent / raw parent value / one of its fields | `ctx.parent` / `parent_arc` / `parent_value` / `parent_field` |
 //! | `ctx: &Ctx<'_>` / `Ctx<'_>`, `ctx: EntityCtx<'_>` | the context itself | — |
 //! | `rep: Representation`, `reps: Vec<Representation>` | the raw representation(s) | — |
+//! | `#[rep] key: T`, `#[rep] keys: Vec<T>` in `#[entity]` / `#[entity_key]` | typed representation(s) | `T::from_representation` / `entity_batch_typed` |
 
 use proc_macro2::{Delimiter, Spacing, Span, TokenStream};
 use quote::{ToTokens, TokenStreamExt, format_ident};
@@ -81,7 +82,7 @@ impl Site {
             Self::EntityKey => {
                 matches!(
                     role,
-                    Role::Input { .. } | Role::Representation { by_ref: true }
+                    Role::Input { .. } | Role::Representation { by_ref: true } | Role::TypedRep
                 )
             }
             Self::Subscription => !matches!(role, Role::Parent { .. }),
@@ -113,7 +114,9 @@ impl Use {
         match role {
             Role::Ctx { by_ref: false } => Self::MoveCtx,
             Role::Ctx { by_ref: true } => Self::BorrowCtx,
-            Role::Representation { by_ref: false } | Role::Representations => Self::MoveRep,
+            Role::Representation { by_ref: false }
+            | Role::Representations
+            | Role::TypedReps { .. } => Self::MoveRep,
             Role::Representation { by_ref: true } => Self::BorrowRep,
             _ => Self::None,
         }
@@ -237,6 +240,12 @@ pub(crate) enum Role<'a> {
         by_ref: bool,
     },
     Representations,
+    /// `#[rep] key: T` in `#[entity]` / `#[entity_key]` (`T: FromRepresentation`).
+    TypedRep,
+    /// `#[rep] keys: Vec<T>` in `#[entity(batch)]` (`T: FromRepresentation`).
+    TypedReps {
+        elem: &'a Type,
+    },
     Data(Data<'a>),
     ContextData,
     Extract,
@@ -419,6 +428,33 @@ impl<'a> Func<'a> {
             _ => None,
         })
     }
+
+    /// Element type `T` when a batch entity function takes `#[rep] keys: Vec<T>`.
+    pub(crate) fn typed_reps_elem(&self) -> Option<&'a Type> {
+        self.params.iter().find_map(|p| match p.role {
+            Role::TypedReps { elem } => Some(elem),
+            _ => None,
+        })
+    }
+
+    /// Whether the function has a `#[rep] key: T` parameter.
+    pub(crate) fn has_typed_rep(&self) -> bool {
+        self.params.iter().any(|p| matches!(p.role, Role::TypedRep))
+    }
+
+    /// Count of batch keys parameters (`Role::Input`, `Role::Representations`,
+    /// or `Role::TypedReps`).
+    pub(crate) fn batch_keys_count(&self) -> usize {
+        self.params
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p.role,
+                    Role::Input { .. } | Role::Representations | Role::TypedReps { .. }
+                )
+            })
+            .count()
+    }
 }
 
 fn helper_name(attr: &syn::Attribute) -> Option<&'static str> {
@@ -441,6 +477,8 @@ fn helper_name(attr: &syn::Attribute) -> Option<&'static str> {
         Some("loader")
     } else if ident == "parent" {
         Some("parent")
+    } else if ident == "rep" {
+        Some("rep")
     } else {
         None
     }
@@ -455,7 +493,7 @@ pub(crate) struct StrippedHelper {
 }
 
 /// Remove parameter attributes (`#[arg]`, `#[field]`, `#[data]`, `#[extract]`,
-/// `#[local]`, `#[loader]`, `#[parent]`) from `sig.inputs` in place, returning
+/// `#[local]`, `#[loader]`, `#[parent]`, `#[rep]`) from `sig.inputs` in place, returning
 /// the first parameter attribute found per parameter (and reporting duplicates
 /// in `errors`).
 pub(crate) fn strip_helpers(sig: &mut Signature, errors: &mut Errors) -> Vec<StrippedHelper> {
@@ -763,7 +801,7 @@ fn role<'a>(
     }
     if site == Site::EntityKey {
         match helper {
-            None | Some(("field", _)) => {}
+            None | Some(("field" | "rep", _)) => {}
             Some((name, attr)) => {
                 errors.spanned(
                     attr,
@@ -959,6 +997,59 @@ fn role<'a>(
                         return None;
                     }
                     Some(Role::Parent { field })
+                }
+                "rep" => {
+                    if !site.is_entity() {
+                        errors.spanned(
+                            attr,
+                            "`#[rep]` is only available in #[entity] and #[entity_key] functions",
+                        );
+                        return None;
+                    }
+                    errors.take(args.check("#[rep]", &[], 0))?;
+                    if site == Site::EntityBatch {
+                        let Some(elem) = unwrap_named(ty, "Vec") else {
+                            errors.spanned(
+                                ty,
+                                "a batch #[entity] function takes typed representations as \
+                                 `#[rep] keys: Vec<T>` where `T: FromRepresentation`",
+                            );
+                            return None;
+                        };
+                        if let Some(inner) = unwrap_ref(elem) {
+                            errors.spanned(
+                                ty,
+                                format!(
+                                    "`#[rep]` deserializes owned values via `FromRepresentation`; \
+                                     take `Vec<{}>`",
+                                    inner.to_token_stream()
+                                ),
+                            );
+                            return None;
+                        }
+                        return Some(Role::TypedReps { elem });
+                    }
+                    if let Some(inner) = unwrap_ref(ty) {
+                        if is_named(inner, "Representation") {
+                            errors.spanned(
+                                ty,
+                                "`#[rep]` deserializes an owned value via `FromRepresentation`; \
+                                 take `Representation` by value (or drop `#[rep]` to borrow \
+                                 `&Representation`)",
+                            );
+                        } else {
+                            errors.spanned(
+                                ty,
+                                format!(
+                                    "`#[rep]` deserializes an owned value via `FromRepresentation`; \
+                                     take `{}` by value",
+                                    inner.to_token_stream()
+                                ),
+                            );
+                        }
+                        return None;
+                    }
+                    Some(Role::TypedRep)
                 }
                 _ => unreachable!("unknown parameter attribute `{kind}`"),
             }
@@ -1181,7 +1272,8 @@ fn param_kind(p: &Param<'_>) -> ParamKind {
         Role::Ctx { .. }
         | Role::EntityCtx { .. }
         | Role::Representation { .. }
-        | Role::Representations => ParamKind::Direct,
+        | Role::Representations
+        | Role::TypedReps { .. } => ParamKind::Direct,
         Role::Data(d) | Role::Local(d)
             if matches!(d, Data::OptRef(_) | Data::OptArc(_) | Data::OptOwned(_)) =>
         {
@@ -1261,6 +1353,32 @@ fn emit_method_turbo1_empty(
     ty.to_tokens(out);
     emit::punct(out, '>', Spacing::Alone, span);
     emit::empty_parens(out, empty, span);
+}
+
+/// Emit `<T as krate::FromRepresentation>::from_representation([&]rep)` at `span`.
+fn emit_from_representation(
+    out: &mut TokenStream,
+    krate: CratePath<'_>,
+    ty: &Type,
+    rep_ident: &str,
+    borrow_rep: bool,
+    span: Span,
+) {
+    emit::punct(out, '<', Spacing::Alone, span);
+    ty.to_tokens(out);
+    emit::ident(out, "as", span);
+    krate.emit(out, span);
+    emit::colon2(out, span);
+    emit::ident(out, "FromRepresentation", span);
+    emit::punct(out, '>', Spacing::Alone, span);
+    emit::colon2(out, span);
+    emit::ident(out, "from_representation", span);
+    emit::group(out, Delimiter::Parenthesis, span, |a| {
+        if borrow_rep {
+            emit::punct(a, '&', Spacing::Alone, span);
+        }
+        emit::ident(a, rep_ident, span);
+    });
 }
 
 /// Emit `krate::input_field::<T>(rep.fields(), type_name, name)` at `span`.
@@ -1596,10 +1714,14 @@ fn emit_extraction_expr(
                 });
             }
         }
+        Role::TypedRep => {
+            emit_from_representation(out, krate, ty, rep, g.site != Site::EntityKey, span);
+        }
         Role::Ctx { .. }
         | Role::EntityCtx { .. }
         | Role::Representation { .. }
-        | Role::Representations => unreachable!("direct parameter"),
+        | Role::Representations
+        | Role::TypedReps { .. } => unreachable!("direct parameter"),
     }
 }
 
@@ -1711,7 +1833,7 @@ fn emit_call(
                     }
                     emit::ident(args, rep, cs);
                 }
-                Role::Representations => emit::ident(args, rep, cs),
+                Role::Representations | Role::TypedReps { .. } => emit::ident(args, rep, cs),
                 _ if inline_extractions => {
                     emit_extraction_expr(g, f.is_async, p, ctx, rep, args);
                     if matches!(param_kind(p), ParamKind::Bound { fallible: true }) {
@@ -2096,9 +2218,13 @@ pub(crate) fn emit_entity_batch_closure(
     emit::punct(out, ':', Spacing::Alone, cs);
     emit::path(out, &["std", "vec", "Vec"], cs);
     emit::punct(out, '<', Spacing::Alone, cs);
-    krate.emit(out, cs);
-    emit::colon2(out, cs);
-    emit::ident(out, "Representation", cs);
+    if let Some(elem) = f.typed_reps_elem() {
+        elem.to_tokens(out);
+    } else {
+        krate.emit(out, cs);
+        emit::colon2(out, cs);
+        emit::ident(out, "Representation", cs);
+    }
     emit::punct(out, '>', Spacing::Alone, cs);
     emit::punct(out, '|', Spacing::Alone, cs);
     emit::group(out, Delimiter::Brace, cs, |body| {
@@ -2302,6 +2428,107 @@ pub(crate) fn emit_entity_key_closure(
     });
 }
 
+/// Emit the fallible key closure for `ServerBuilder::entity_loader_try_with_key`
+/// when an `#[entity_key]` function uses `#[rep]`.
+pub(crate) fn emit_entity_key_try_closure(
+    g: &Gen<'_>,
+    f: &Func<'_>,
+    returns_option: bool,
+    out: &mut TokenStream,
+) {
+    let cs = Span::call_site();
+    let rep = "__artemis_rep";
+    emit::ident(out, "move", cs);
+    emit::punct(out, '|', Spacing::Alone, cs);
+    emit::ident(out, rep, cs);
+    emit::punct(out, ':', Spacing::Alone, cs);
+    emit::punct(out, '&', Spacing::Alone, cs);
+    g.krate.emit(out, cs);
+    emit::colon2(out, cs);
+    emit::ident(out, "Representation", cs);
+    emit::punct(out, '|', Spacing::Alone, cs);
+    emit::group(out, Delimiter::Brace, cs, |body| {
+        let emit_call_inner = |target: &mut TokenStream| {
+            g.callee.to_tokens(target);
+            emit::group(target, Delimiter::Parenthesis, cs, |args| {
+                let mut first = true;
+                for p in &f.params {
+                    match &p.role {
+                        Role::Input { name, .. } => {
+                            if !first {
+                                emit::punct(args, ',', Spacing::Alone, cs);
+                            }
+                            first = false;
+                            let span = p.ty.span();
+                            emit_input_field(
+                                args,
+                                g.krate,
+                                p.ty,
+                                rep,
+                                g.type_name,
+                                name,
+                                g.empty,
+                                span,
+                            );
+                            emit::punct(args, '?', Spacing::Alone, span);
+                        }
+                        Role::TypedRep => {
+                            if !first {
+                                emit::punct(args, ',', Spacing::Alone, cs);
+                            }
+                            first = false;
+                            let span = p.ty.span();
+                            emit_from_representation(args, g.krate, p.ty, rep, false, span);
+                            emit::punct(args, '?', Spacing::Alone, span);
+                        }
+                        Role::Representation { by_ref: true } => {
+                            if !first {
+                                emit::punct(args, ',', Spacing::Alone, cs);
+                            }
+                            first = false;
+                            emit::ident(args, rep, p.ty.span());
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        };
+        if returns_option {
+            let missing_msg = format!(
+                "representation of {} does not contain its key fields",
+                g.type_name
+            );
+            emit_call_inner(body);
+            emit::punct(body, '.', Spacing::Alone, cs);
+            emit::ident(body, "ok_or_else", cs);
+            emit::group(body, Delimiter::Parenthesis, cs, |a| {
+                emit::punct(a, '|', Spacing::Joint, cs);
+                emit::punct(a, '|', Spacing::Alone, cs);
+                g.krate.emit(a, cs);
+                emit::colon2(a, cs);
+                emit::ident(a, "Error", cs);
+                emit::colon2(a, cs);
+                emit::ident(a, "new", cs);
+                emit::group(a, Delimiter::Parenthesis, cs, |m| {
+                    emit::str_lit(m, &missing_msg, cs);
+                });
+                emit::punct(a, '.', Spacing::Alone, cs);
+                emit::ident(a, "with_code", cs);
+                emit::group(a, Delimiter::Parenthesis, cs, |c| {
+                    g.krate.emit(c, cs);
+                    emit::colon2(c, cs);
+                    emit::ident(c, "codes", cs);
+                    emit::colon2(c, cs);
+                    emit::ident(c, "BAD_USER_INPUT", cs);
+                });
+            });
+        } else {
+            emit::path(body, &["core", "result", "Result", "Ok"], cs);
+            emit::group(body, Delimiter::Parenthesis, cs, emit_call_inner);
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2492,8 +2719,8 @@ mod tests {
         ("loader", Site::EntityKey),
     ];
 
-    const HELPERS: [&str; 8] = [
-        "none", "arg", "field", "data", "extract", "local", "loader", "parent",
+    const HELPERS: [&str; 9] = [
+        "none", "arg", "field", "data", "extract", "local", "loader", "parent", "rep",
     ];
 
     const TYPES: [&str; 18] = [
@@ -2553,7 +2780,7 @@ mod tests {
                 "err"
             }
         };
-        if s == "loader" && !matches!(h, "none" | "field") {
+        if s == "loader" && !matches!(h, "none" | "field" | "rep") {
             return "err";
         }
         match h {
@@ -2599,6 +2826,21 @@ mod tests {
                     "ParentOwned"
                 }
             }
+            "rep" => {
+                if !is_entity_site(s) {
+                    "err"
+                } else if s == "batch" {
+                    if matches!(t, "VecK" | "VecRep") {
+                        "TypedReps"
+                    } else {
+                        "err"
+                    }
+                } else if is_ref(t) {
+                    "err"
+                } else {
+                    "TypedRep"
+                }
+            }
             "none" => match t {
                 "CtxV" | "CtxR" | "ECtx" => context(s, is_async, t),
                 "LCtxV" => "LCtxV",
@@ -2619,7 +2861,7 @@ mod tests {
 
     fn model_admit(s: &str, r: &'static str) -> &'static str {
         if r == "err"
-            || (s == "loader" && !matches!(r, "Input" | "RepR"))
+            || (s == "loader" && !matches!(r, "Input" | "RepR" | "TypedRep"))
             || (s == "subscription" && matches!(r, "ParentRef" | "ParentOwned"))
         {
             "err"
@@ -2632,7 +2874,7 @@ mod tests {
         match r {
             "CtxV" => Use::MoveCtx,
             "CtxR" => Use::BorrowCtx,
-            "RepV" | "Reps" => Use::MoveRep,
+            "RepV" | "Reps" | "TypedReps" => Use::MoveRep,
             "RepR" => Use::BorrowRep,
             _ => Use::None,
         }
@@ -2663,6 +2905,8 @@ mod tests {
             Role::Representation { by_ref: false } => "RepV",
             Role::Representation { by_ref: true } => "RepR",
             Role::Representations => "Reps",
+            Role::TypedRep => "TypedRep",
+            Role::TypedReps { .. } => "TypedReps",
             Role::Data(d) => match d {
                 Data::Ref(_) | Data::OptRef(_) => "DataRef",
                 Data::Arc(_) | Data::OptArc(_) | Data::Owned(_) | Data::OptOwned(_) => "DataOwned",
@@ -2697,6 +2941,7 @@ mod tests {
             "local" => quote!(#[local]),
             "loader" => quote!(#[loader]),
             "parent" => quote!(#[parent]),
+            "rep" => quote!(#[rep]),
             _ => unreachable!(),
         };
         let ty_tok: TokenStream = match ty {
@@ -2763,7 +3008,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(rows, 6 * 2 * 8 * 18);
+        assert_eq!(rows, 6 * 2 * 9 * 18);
     }
 
     /// Exhaustively pins `decide_receiver` and `parse` against `spec/Params.tla`

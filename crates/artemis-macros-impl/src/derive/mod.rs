@@ -1,6 +1,6 @@
 //! Unified derives: `#[derive(SimpleObject)]`, `#[derive(InputObject)]`,
-//! `#[derive(Enum)]`, `#[derive(Scalar)]`, `#[derive(Union)]`, and
-//! `#[derive(Interface)]`.
+//! `#[derive(Representation)]`, `#[derive(Enum)]`, `#[derive(Scalar)]`,
+//! `#[derive(Union)]`, and `#[derive(Interface)]`.
 //!
 //! Each derive emits:
 //! - value conversions (`TypedObject`, `IntoValue`, `FromValue`,
@@ -15,6 +15,7 @@ mod attrs;
 mod enumeration;
 mod input_object;
 mod interface;
+mod representation;
 mod scalar;
 mod shared;
 mod simple_object;
@@ -30,6 +31,7 @@ use crate::emit::{CratePath, lazy};
 pub(crate) use enumeration::enumeration;
 pub(crate) use input_object::input_object;
 pub(crate) use interface::interface;
+pub(crate) use representation::representation;
 pub(crate) use scalar::scalar;
 pub(crate) use simple_object::simple_object;
 pub(crate) use union::union;

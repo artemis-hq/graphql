@@ -32,6 +32,12 @@
 \* `#[extract] data: ContextData` is an ordinary `Role::Extract` (its
 \* `FromCtx` impl returns `ctx.context_data()`).
 \*
+\* `#[rep]` extracts an owned typed representation via `FromRepresentation`
+\* (`Role::TypedRep` in `single` / `loader`, `Role::TypedReps` for `Vec<T>` in
+\* `batch`), borrowing `__artemis_rep` before any move in `single` / `loader`
+\* (so its `Use` is `None`) and moving the batch vector in `batch` (`Use` is
+\* `MoveRep`). Rejected outside entity sites and when given reference types.
+\*
 \* Pinned by func::tests::classification_agrees_with_the_model (every
 \* site x is_async x helper x type), func::tests::pairs_agree_with_the_model
 \* (every parameter row), and
@@ -45,7 +51,7 @@ EXTENDS Integers, Sequences, FiniteSets
 
 Sites == {"resolver", "subscription", "stream", "single", "batch", "loader"}
 ReceiverModes == {"free_fn", "self_arc", "parent"}
-Helpers == {"none", "arg", "field", "data", "extract", "local", "loader", "parent"}
+Helpers == {"none", "arg", "field", "data", "extract", "local", "loader", "parent", "rep"}
 \* CtxV `Ctx<'_>`, CtxR `&Ctx<'_>`, ECtx `EntityCtx<'_>` (Copy), RepV
 \* `Representation`, RepR `&Representation`, VecRep `Vec<Representation>`,
 \* DL `DataLoader<K, L>`, VecK `Vec<K>`, Plain `T`, RefPlain `&T`,
@@ -85,7 +91,7 @@ Input(t) == IF t \in Refs THEN "err" ELSE "Input"
 BatchInput(t) == IF t \in {"VecK", "VecRep"} THEN "Input" ELSE "err"
 
 Classify(s, a, h, t) ==
-    IF s = "loader" /\ h \notin {"none", "field"} THEN "err"
+    IF s = "loader" /\ h \notin {"none", "field", "rep"} THEN "err"
     ELSE CASE h \in {"arg", "field"} ->
                 IF (h = "arg" /\ IsEntity(s)) \/ (h = "field" /\ ~IsEntity(s)) THEN "err"
                 ELSE IF s = "batch" THEN BatchInput(t) ELSE Input(t)
@@ -105,6 +111,10 @@ Classify(s, a, h, t) ==
            [] h = "parent" ->
                 IF IsEntity(s) THEN "err"
                 ELSE IF t \in Refs THEN "ParentRef" ELSE "ParentOwned"
+           [] h = "rep" ->
+                IF ~IsEntity(s) THEN "err"
+                ELSE IF s = "batch" THEN (IF t \in {"VecK", "VecRep"} THEN "TypedReps" ELSE "err")
+                ELSE IF t \in Refs THEN "err" ELSE "TypedRep"
            [] h = "none" ->
                 IF t \in {"CtxV", "CtxR", "ECtx"} THEN Context(s, a, t)
                 ELSE IF t \in {"LCtxV", "LCtxR"} THEN (IF a /\ t = "LCtxR" THEN "err" ELSE t)
@@ -117,7 +127,9 @@ Classify(s, a, h, t) ==
                 ELSE IF s = "batch" THEN BatchInput(t)
                 ELSE Input(t)
 
-Keys(a, b) == (IF a \in {"Input", "Reps"} THEN 1 ELSE 0) + (IF b \in {"Input", "Reps"} THEN 1 ELSE 0)
+Keys(a, b) ==
+    (IF a \in {"Input", "Reps", "TypedReps"} THEN 1 ELSE 0)
+    + (IF b \in {"Input", "Reps", "TypedReps"} THEN 1 ELSE 0)
 
 \* `plan_registration`: a batch takes exactly one keys parameter; a loader
 \* entity cannot be async.
@@ -127,7 +139,7 @@ SiteOk(s, a, r_a, r_b) == (s /= "batch" \/ Keys(r_a, r_b) = 1) /\ (s /= "loader"
 \* and/or `&Representation`; a subscribe resolver has no parent value.
 Admit(s, r) ==
     IF r = "err"
-       \/ (s = "loader" /\ r \notin {"Input", "RepR"})
+       \/ (s = "loader" /\ r \notin {"Input", "RepR", "TypedRep"})
        \/ (s = "subscription" /\ r \in {"ParentRef", "ParentOwned"})
     THEN "err" ELSE r
 
@@ -146,7 +158,7 @@ DecideReceiver(s, m, hr, sr) ==
 \* "borrowed" or "moved"; a value is moved only if unused, and used only
 \* if not moved.
 UseOf(r) == CASE r = "CtxV" -> <<"ctx", "move">> [] r = "CtxR" -> <<"ctx", "borrow">>
-              [] r \in {"RepV", "Reps"} -> <<"rep", "move">> [] r = "RepR" -> <<"rep", "borrow">>
+              [] r \in {"RepV", "Reps", "TypedReps"} -> <<"rep", "move">> [] r = "RepR" -> <<"rep", "borrow">>
               [] OTHER -> <<"none", "none">>
 NoUses == [v \in {"ctx", "rep"} |-> "none"]
 Step(prev, how) == IF prev = "none" THEN (IF how = "move" THEN "moved" ELSE "borrowed")
@@ -189,7 +201,7 @@ Spec == Init /\ [][Next]_vars
 -----------------------------------------------------------------------------
 \* The roles the generated call passes as arguments at each site.
 Supplied(s) ==
-    CASE s = "loader" -> {"Input", "RepR"}
+      CASE s = "loader" -> {"Input", "RepR", "TypedRep"}
       [] s = "subscription" -> {
             "Input", "CtxV", "CtxR",
             "DataRef", "DataOwned", "CDat", "Extract",
@@ -202,12 +214,12 @@ Supplied(s) ==
             "Loader", "ParentRef", "ParentOwned"
          }
       [] s = "single" -> {
-            "Input", "ECtx", "RepV", "RepR",
+            "Input", "ECtx", "RepV", "RepR", "TypedRep",
             "DataRef", "DataOwned", "CDat", "Extract",
             "LocalRef", "LocalOwned", "LCtxV", "LCtxR", "Loader"
          }
       [] s = "batch" -> {
-            "Input", "ECtx", "Reps",
+            "Input", "ECtx", "Reps", "TypedReps",
             "DataRef", "DataOwned", "CDat", "Extract",
             "LocalRef", "LocalOwned", "LCtxV", "LCtxR", "Loader"
          }
@@ -221,7 +233,7 @@ BorrowingRoles == {"CtxV", "CtxR", "ECtx", "RepR", "LCtxR", "DataRef", "LocalRef
 \* Uses of the closure's context / representation(s) in the call. A
 \* by-value use moves a non-Copy value (`Ctx`, `Representation`,
 \* `Vec<Representation>`); `EntityCtx` is Copy.
-Moves(r) == IF r = "CtxV" THEN {"ctx"} ELSE IF r \in {"RepV", "Reps"} THEN {"rep"} ELSE {}
+Moves(r) == IF r = "CtxV" THEN {"ctx"} ELSE IF r \in {"RepV", "Reps", "TypedReps"} THEN {"rep"} ELSE {}
 Borrows(r) == IF r = "CtxR" THEN {"ctx"} ELSE IF r = "RepR" THEN {"rep"} ELSE {}
 UsesOf(r) == Moves(r) \cup Borrows(r)
 
@@ -258,6 +270,12 @@ ContextDataNotWrappedUnderData ==
 \* parameter is a reference form.
 ExtractIsOwned ==
     accepted => (~(p1[1] = "extract" /\ p1[2] \in DataRefs) /\ ~(p2[1] = "extract" /\ p2[2] \in DataRefs))
+\* `#[rep]` is only accepted in entity sites (`single`, `batch`, `loader`).
+TypedRepOnlyInEntity ==
+    accepted => (~(p1[1] = "rep" /\ ~IsEntity(site)) /\ ~(p2[1] = "rep" /\ ~IsEntity(site)))
+\* `#[rep]` always produces owned values (references are rejected).
+TypedRepIsOwned ==
+    accepted => (~(p1[1] = "rep" /\ p1[2] \in Refs) /\ ~(p2[1] = "rep" /\ p2[2] \in Refs))
 \* Every accepted receiver is actually supplied by the enclosing container and site.
 EveryReceiverSupplied ==
     (table = "receiver") =>
@@ -297,6 +315,13 @@ ProbeReceiverParent == ~(table = "receiver" /\ recv = "parent")
 ProbeRejectedComplexEntitySelf == ~(table = "receiver" /\ rMode = "parent" /\ site = "single" /\ hasRecv /\ recv = "err")
 ProbeRejectedLoaderSelf == ~(table = "receiver" /\ rMode = "self_arc" /\ site = "loader" /\ hasRecv /\ recv = "err")
 ProbeRejectedFreeFnSelf == ~(table = "receiver" /\ rMode = "free_fn" /\ hasRecv /\ recv = "err")
+ProbeRepSingle == ~(table = "params" /\ accepted /\ site = "single" /\ r1 = "TypedRep")
+ProbeRepBatch == ~(table = "params" /\ accepted /\ site = "batch" /\ r1 = "TypedReps")
+ProbeRepLoader == ~(table = "params" /\ accepted /\ site = "loader" /\ r1 = "TypedRep")
+ProbeRepAndRepMove == ~(table = "params" /\ accepted /\ site = "single" /\ r1 = "TypedRep" /\ r2 = "RepV")
+ProbeRejectedRepResolver == ~(table = "params" /\ site = "resolver" /\ p1[1] = "rep" /\ ~accepted)
+ProbeRejectedRepRef == ~(table = "params" /\ site = "single" /\ p1[1] = "rep" /\ p1[2] = "RefPlain" /\ ~accepted)
+ProbeRejectedRepBatchNonVec == ~(table = "params" /\ site = "batch" /\ p1[1] = "rep" /\ p1[2] = "Plain" /\ ~accepted)
 ProbeResolver == Probe("resolver")
 ProbeSubscription == Probe("subscription")
 ProbeStream == Probe("stream")

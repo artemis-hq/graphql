@@ -89,6 +89,11 @@ pub fn derive_input_object(item: TokenStream) -> TokenStream {
     derive::input_object(item)
 }
 
+/// `#[derive(Representation)]`.
+pub fn derive_representation(item: TokenStream) -> TokenStream {
+    derive::representation(item)
+}
+
 /// `#[derive(Enum)]`.
 pub fn derive_enum(item: TokenStream) -> TokenStream {
     derive::enumeration(item)

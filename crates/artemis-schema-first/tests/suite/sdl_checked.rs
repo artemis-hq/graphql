@@ -871,3 +871,130 @@ mod self_references {
         );
     }
 }
+
+/// `#[rep]` on `#[entity]`, `#[entity(batch)]`, and `#[entity_key]` stays sound
+/// under compile-time SDL checking (`schema = ...`).
+mod typed_rep_sdl_checked {
+    use std::collections::HashMap;
+
+    use artemis_schema_first::{Representation as DeriveRepresentation, resolvers};
+    use artemis_server::{Request, Server};
+
+    use super::{Author, Book, Genre, SCHEMA, make_book};
+
+    #[derive(DeriveRepresentation)]
+    struct IdRep {
+        id: String,
+    }
+
+    #[derive(Clone)]
+    struct CheckedAuthorLoader;
+
+    impl artemis_dataloader::BatchLoader for CheckedAuthorLoader {
+        type Key = String;
+        type Value = Author;
+        type Error = std::convert::Infallible;
+
+        async fn load_batch(
+            &self,
+            keys: &[String],
+        ) -> Result<HashMap<String, Author>, Self::Error> {
+            Ok(keys
+                .iter()
+                .map(|id| {
+                    (
+                        id.clone(),
+                        Author {
+                            id: id.clone(),
+                            name: format!("Author {id}"),
+                        },
+                    )
+                })
+                .collect())
+        }
+    }
+
+    struct RepEntities;
+
+    #[resolvers(schema = "tests/fixtures/library.graphql")]
+    impl RepEntities {
+        #[entity(Book)]
+        fn book(#[rep] key: IdRep) -> Book {
+            make_book(&key.id, "TypedBook", Genre::ScienceFiction)
+        }
+
+        #[entity_key(Author, loader = CheckedAuthorLoader)]
+        fn author_key(#[rep] key: IdRep) -> String {
+            key.id
+        }
+    }
+
+    struct RepBatchEntities;
+
+    #[resolvers(schema = "tests/fixtures/library.graphql")]
+    impl RepBatchEntities {
+        #[entity(Book, batch)]
+        fn books(#[rep] keys: Vec<IdRep>) -> Vec<Book> {
+            keys.into_iter()
+                .map(|k| make_book(&k.id, "BatchTypedBook", Genre::History))
+                .collect()
+        }
+
+        #[entity(Author)]
+        fn author(#[rep] key: IdRep) -> Author {
+            Author {
+                id: key.id,
+                name: "SingleTypedAuthor".into(),
+            }
+        }
+    }
+
+    #[test]
+    fn rep_param_works_with_compile_time_sdl_checks() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let build_with =
+            |reg: fn(artemis_server::ServerBuilder) -> artemis_server::ServerBuilder| {
+                let mut b = Server::builder()
+                    .sdl(SCHEMA)
+                    .loader(CheckedAuthorLoader)
+                    .query("book", |_| Ok(artemis_server::Value::Null))
+                    .query("books", |_| Ok(Vec::<artemis_server::Value>::new()))
+                    .query("count", |_| Ok(0))
+                    .query("titles", |_| Ok(Vec::<String>::new()))
+                    .query("rating", |_| Ok(artemis_server::Value::Null))
+                    .mutation("addBook", |_| Ok(make_book("x", "X", Genre::History)))
+                    .resolver("Book", "author", |_| {
+                        Ok(Author {
+                            id: "a1".into(),
+                            name: "A".into(),
+                        })
+                    });
+                b = reg(b);
+                b.build().unwrap()
+            };
+
+        let s1 = build_with(|b| b.register(RepEntities));
+        let r1 = rt
+            .block_on(s1.execute(Request::new(
+                r#"{ _entities(representations: [{ __typename: "Book", id: "b1" }, { __typename: "Author", id: "a1" }]) { ... on Book { title } ... on Author { name } } }"#,
+            )))
+            .to_json_string();
+        assert_eq!(
+            r1,
+            r#"{"data":{"_entities":[{"title":"TypedBook"},{"name":"Author a1"}]}}"#
+        );
+
+        let s2 = build_with(|b| b.register(RepBatchEntities));
+        let r2 = rt
+            .block_on(s2.execute(Request::new(
+                r#"{ _entities(representations: [{ __typename: "Book", id: "b2" }, { __typename: "Author", id: "a2" }]) { ... on Book { title } ... on Author { name } } }"#,
+            )))
+            .to_json_string();
+        assert_eq!(
+            r2,
+            r#"{"data":{"_entities":[{"title":"BatchTypedBook"},{"name":"SingleTypedAuthor"}]}}"#
+        );
+    }
+}
