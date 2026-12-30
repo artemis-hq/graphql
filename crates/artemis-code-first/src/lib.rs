@@ -28,8 +28,8 @@ pub use artemis_server::schema::{
     register_resolver_output, resolver_output_type_ref, value_to_ast,
 };
 pub use artemis_server::{
-    ContextData, CustomScalar, FromCtx, FromEntityCtx, Id, JsonCoercer, LocalContext,
-    LocalContextUpdate, ScalarCoercer, WithLocal,
+    ContextData, CustomScalar, FromCtx, FromEntityCtx, FromRequestCtx, Id, JsonCoercer,
+    LocalContext, LocalContextUpdate, RequestCtx, ScalarCoercer, WithLocal, impl_from_request_ctx,
 };
 pub use schema::{Schema, SchemaBuilder};
 pub use types::{External, ExternalType};

@@ -190,7 +190,7 @@
 //! | `#[data] x: &T`, `Option<&T>` | application or request data (`Ctx::data` / `Ctx::data_opt`) |
 //! | `#[data] x: Arc<T>`, `Option<Arc<T>>`, `T`, `Option<T>` | the same, shared or cloned (usable in `async fn`; uses `Ctx::data_arc` / `Ctx::data_arc_opt`) |
 //! | `data: ContextData` (with or without `#[data]` / `#[extract]`) | owned `'static` snapshot of request + app data (`Ctx::context_data`, usable in sync and `async fn`) |
-//! | `#[extract] x: T`, `Option<T>` | custom extractor implementing `FromCtx` (resolvers/subscriptions/streams) or `FromEntityCtx` (`#[entity]`), run synchronously before `async fn` starts |
+//! | `#[extract] x: T`, `Option<T>` | custom extractor implementing `FromRequestCtx` (works across both resolvers and `#[entity]` functions), `FromCtx` (resolvers/subscriptions/streams), or `FromEntityCtx` (`#[entity]`), run synchronously before `async fn` starts |
 //! | `#[local] x: &T`, `Option<&T>` | subtree local context (`Ctx::local` / `Ctx::local_opt`) |
 //! | `#[local] x: Arc<T>`, `Option<Arc<T>>`, `T`, `Option<T>` | the same, shared or cloned (usable in `async fn`) |
 //! | `local: &LocalContext` / `LocalContext` | the subtree `LocalContext` map (by value in `async fn`) |
@@ -224,20 +224,27 @@
 //!
 //! ## Custom extractors (`#[extract]`) and `ContextData`
 //!
-//! Implement `artemis_server::FromCtx` (and `FromEntityCtx` for `#[entity]`
-//! functions) on any owned domain context type — such as a parsed market
-//! context, tenant, or authenticated user — and take it with `#[extract]` in
-//! both sync and `async fn` resolvers. Extraction runs synchronously against
-//! `&Ctx<'_>` *before* the `async` future starts, so the future remains
-//! `'static` with zero lifetime issues and extraction errors short-circuit
-//! before polling:
+//! Implement `artemis_server::FromRequestCtx` once on any owned domain context
+//! type — such as a parsed market context, tenant, or authenticated user — and
+//! take it with `#[extract]` across sync and `async fn` resolvers,
+//! subscriptions, list streams, and `#[entity]` / `#[entity(batch)]` functions.
+//! (For direct `ctx.extract()` calls or `FromCtx` / `FromEntityCtx` bounds,
+//! also invoke `artemis_server::impl_from_request_ctx!(MyType);`. Use
+//! `FromCtx` or `FromEntityCtx` directly only when you need context-specific
+//! APIs such as arguments, parent, or representation metadata.) Extraction runs
+//! synchronously against `&Ctx<'_>` or `&EntityCtx<'_>` *before* the `async`
+//! future starts, so the future remains `'static` with zero lifetime issues
+//! and extraction errors short-circuit before polling:
 //!
-//! - `#[extract] market: MarketContext` calls `MarketContext::from_ctx(&ctx)?`
-//!   and propagates any `Error` (public or mapped) as a GraphQL field error.
+//! - `#[extract] market: MarketContext` calls
+//!   `MarketContext::from_request_ctx(&ctx)?` (or `from_ctx` /
+//!   `from_entity_ctx` when implemented, which take precedence) and propagates
+//!   any `Error` (public or mapped) as a GraphQL field error.
 //! - `#[extract] market: Option<MarketContext>` calls
-//!   `MarketContext::from_ctx_opt(&ctx)?`. By default, `from_ctx_opt` turns any
-//!   `Err` from `from_ctx` into `Ok(None)`; override `from_ctx_opt` when
-//!   absence (`Ok(None)`) should be distinguished from invalid input (`Err(_)`).
+//!   `MarketContext::from_request_ctx_opt(&ctx)?` (or `from_ctx_opt` /
+//!   `from_entity_ctx_opt`). By default, `from_request_ctx_opt` turns any `Err`
+//!   into `Ok(None)`; override it when absence (`Ok(None)`) should be
+//!   distinguished from invalid input (`Err(_)`).
 //! - For helpers that inspect several request/app data entries directly, take
 //!   `data: ContextData` by value (bare or with `#[extract]`). `ContextData`
 //!   is `'static` (it shares the stored values, never cloning them), and exposes `data`, `data_opt`,
@@ -245,15 +252,15 @@
 //!
 //! ```
 //! use artemis_schema_first::resolvers;
-//! use artemis_server::{ContextData, Ctx, Error, FromCtx, Request, Server};
+//! use artemis_server::{ContextData, Error, FromRequestCtx, Request, RequestCtx, Server};
 //!
 //! struct RequestHeaders { market: String }
 //!
 //! #[derive(Clone, Debug)]
 //! struct MarketContext { market: String }
 //!
-//! impl FromCtx for MarketContext {
-//!     fn from_ctx(ctx: &Ctx<'_>) -> Result<Self, Error> {
+//! impl FromRequestCtx for MarketContext {
+//!     fn from_request_ctx(ctx: &impl RequestCtx) -> Result<Self, Error> {
 //!         let headers = ctx.data_opt::<RequestHeaders>()
 //!             .ok_or_else(|| Error::new("missing market header").with_code("BAD_USER_INPUT"))?;
 //!         Ok(Self { market: headers.market.clone() })

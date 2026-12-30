@@ -476,3 +476,507 @@ fn extractors_work_in_subscriptions_and_entities() {
     assert_eq!(err_resp.errors.len(), 1);
     assert_eq!(err_resp.errors[0].message, "missing x-market header");
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn from_request_ctx_works_without_bridge_macro_and_supports_override() {
+    use artemis_server::{FromRequestCtx, RequestCtx, impl_from_request_ctx};
+
+    /// Unified extractor implementing ONLY `FromRequestCtx` (no
+    /// `impl_from_request_ctx!` invocation).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct UnifiedMarket {
+        market: String,
+        app: &'static str,
+    }
+
+    impl FromRequestCtx for UnifiedMarket {
+        fn from_request_ctx(ctx: &impl RequestCtx) -> Result<Self, Error> {
+            let app = ctx.data::<AppTag>()?.0;
+            let market = ctx
+                .data_opt::<RequestHeaders>()
+                .and_then(|h| h.market.clone())
+                .ok_or_else(|| {
+                    Error::new("missing unified market").with_code(codes::BAD_USER_INPUT)
+                })?;
+            Ok(Self { market, app })
+        }
+    }
+
+    /// Unified extractor with custom `from_request_ctx_opt` distinguishing
+    /// absence from invalid token (NO `impl_from_request_ctx!` invocation).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct UnifiedAuth {
+        name: String,
+    }
+
+    impl FromRequestCtx for UnifiedAuth {
+        fn from_request_ctx(ctx: &impl RequestCtx) -> Result<Self, Error> {
+            Self::from_request_ctx_opt(ctx)?.ok_or_else(|| {
+                Error::new("unified auth required").with_code(codes::UNAUTHENTICATED)
+            })
+        }
+
+        fn from_request_ctx_opt(ctx: &impl RequestCtx) -> Result<Option<Self>, Error> {
+            let Some(token) = ctx
+                .data_opt::<RequestHeaders>()
+                .and_then(|h| h.token.as_deref())
+            else {
+                return Ok(None);
+            };
+            let Some(name) = token.strip_prefix("valid:") else {
+                return Err(InvalidTokenError.into());
+            };
+            Ok(Some(Self {
+                name: name.to_owned(),
+            }))
+        }
+    }
+
+    /// Bridged via `impl_from_request_ctx!` (must compile unambiguously with
+    /// both `#[extract]` and direct `ctx.extract()` / `ctx.extract_opt()`).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct BridgedApp(&'static str);
+
+    impl FromRequestCtx for BridgedApp {
+        fn from_request_ctx(ctx: &impl RequestCtx) -> Result<Self, Error> {
+            Ok(Self(ctx.data::<AppTag>()?.0))
+        }
+    }
+    impl_from_request_ctx!(BridgedApp);
+
+    /// Implements `FromRequestCtx` AND overrides `FromCtx` for field resolvers,
+    /// while falling back to `FromRequestCtx` on entity resolvers.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Specialized(&'static str);
+
+    impl FromRequestCtx for Specialized {
+        fn from_request_ctx(_ctx: &impl RequestCtx) -> Result<Self, Error> {
+            Ok(Self("request-ctx"))
+        }
+    }
+
+    impl FromCtx for Specialized {
+        fn from_ctx(_ctx: &Ctx<'_>) -> Result<Self, Error> {
+            Ok(Self("ctx-override"))
+        }
+    }
+
+    struct UnifiedApi;
+
+    #[resolvers]
+    impl UnifiedApi {
+        #[query]
+        fn book() -> Value {
+            Value::object([("id", Value::from("b1"))])
+        }
+
+        #[query]
+        fn sync_market(#[extract] m: UnifiedMarket) -> String {
+            format!("{}:{}", m.app, m.market)
+        }
+
+        #[query]
+        async fn async_market(
+            #[extract] m: UnifiedMarket,
+            #[extract] opt: Option<UnifiedMarket>,
+            #[extract] b: BridgedApp,
+            #[extract] s: Specialized,
+            #[extract] s_opt: Option<Specialized>,
+        ) -> String {
+            tokio::task::yield_now().await;
+            assert_eq!(opt.as_ref(), Some(&m));
+            assert_eq!(s_opt.as_ref(), Some(&s));
+            format!("{}:{}:{}:{}", b.0, m.market, s.0, s_opt.unwrap().0)
+        }
+
+        #[query]
+        fn bridged_direct(ctx: &Ctx<'_>, #[extract] b: BridgedApp) -> String {
+            let direct: BridgedApp = ctx.extract().expect("direct extract");
+            let opt: Option<BridgedApp> = ctx.extract_opt().expect("direct extract_opt");
+            assert_eq!(direct, b);
+            assert_eq!(opt, Some(b.clone()));
+            b.0.to_owned()
+        }
+
+        #[query]
+        async fn query_auth(
+            #[extract] auth: UnifiedAuth,
+            #[extract] opt: Option<UnifiedAuth>,
+        ) -> String {
+            tokio::task::yield_now().await;
+            assert_eq!(opt.as_ref(), Some(&auth));
+            auth.name
+        }
+
+        #[query]
+        async fn query_auth_opt(#[extract] auth: Option<UnifiedAuth>) -> Option<String> {
+            tokio::task::yield_now().await;
+            auth.map(|a| a.name)
+        }
+
+        #[mutation]
+        async fn mutate_market(#[extract] m: UnifiedMarket) -> String {
+            tokio::task::yield_now().await;
+            m.market
+        }
+
+        #[resolver(Book)]
+        fn sync_label(
+            #[parent("id")] id: String,
+            #[extract] m: UnifiedMarket,
+            #[extract] s: Specialized,
+        ) -> String {
+            format!("{id}:{}:{}", m.market, s.0)
+        }
+
+        #[resolver(Book)]
+        async fn async_label(
+            #[parent("id")] id: String,
+            #[extract] auth: Option<UnifiedAuth>,
+            #[extract] s_opt: Option<Specialized>,
+        ) -> String {
+            tokio::task::yield_now().await;
+            let who = auth.map_or_else(|| "anon".to_owned(), |a| a.name);
+            format!("{id}:{who}:{}", s_opt.unwrap().0)
+        }
+
+        #[query(stream)]
+        async fn market_stream(
+            #[extract] m: UnifiedMarket,
+        ) -> impl Stream<Item = String> + Send + 'static {
+            tokio::task::yield_now().await;
+            iter([format!("{}-a", m.market), format!("{}-b", m.market)])
+        }
+
+        #[subscription]
+        async fn market_ticks(
+            #[extract] m: UnifiedMarket,
+        ) -> impl Stream<Item = String> + Send + 'static {
+            tokio::task::yield_now().await;
+            iter([format!("{}:tick", m.market)])
+        }
+
+        #[entity(Item)]
+        fn sync_item(
+            id: String,
+            #[extract] m: UnifiedMarket,
+            #[extract] s: Specialized,
+            #[extract] s_opt: Option<Specialized>,
+        ) -> Value {
+            Value::object([
+                ("id", Value::from(id)),
+                (
+                    "info",
+                    Value::from(format!("{}:{}:{}", m.market, s.0, s_opt.unwrap().0)),
+                ),
+            ])
+        }
+
+        #[entity(AsyncItem)]
+        async fn async_item(
+            id: String,
+            #[extract] m: UnifiedMarket,
+            #[extract] auth: Option<UnifiedAuth>,
+            #[extract] b: BridgedApp,
+        ) -> Value {
+            tokio::task::yield_now().await;
+            let who = auth.map_or_else(|| "anon".to_owned(), |a| a.name);
+            Value::object([
+                ("id", Value::from(id)),
+                ("info", Value::from(format!("{}:{}:{who}", b.0, m.market))),
+            ])
+        }
+
+        #[entity(SyncBatch, batch)]
+        fn sync_batch(
+            #[field("id")] ids: Vec<String>,
+            #[extract] m: UnifiedMarket,
+            #[extract] s: Specialized,
+        ) -> Vec<Value> {
+            ids.into_iter()
+                .map(|id| {
+                    Value::object([
+                        ("id", Value::from(id)),
+                        ("info", Value::from(format!("{}:{}", m.market, s.0))),
+                    ])
+                })
+                .collect()
+        }
+
+        #[entity(AsyncBatch, batch)]
+        async fn async_batch(
+            #[field("id")] ids: Vec<String>,
+            #[extract] auth: Option<UnifiedAuth>,
+            #[extract] s_opt: Option<Specialized>,
+        ) -> Vec<Value> {
+            tokio::task::yield_now().await;
+            let who = auth.map_or_else(|| "anon".to_owned(), |a| a.name);
+            let spec = s_opt.unwrap().0;
+            ids.into_iter()
+                .map(|id| {
+                    Value::object([
+                        ("id", Value::from(id)),
+                        ("info", Value::from(format!("{who}:{spec}"))),
+                    ])
+                })
+                .collect()
+        }
+    }
+
+    const UNIFIED_SDL: &str = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+        type Query {
+            book: Book!
+            syncMarket: String!
+            asyncMarket: String!
+            bridgedDirect: String!
+            queryAuth: String
+            queryAuthOpt: String
+            marketStream: [String!]!
+        }
+        type Mutation {
+            mutateMarket: String!
+        }
+        type Subscription {
+            marketTicks: String!
+        }
+        type Book {
+            id: ID!
+            syncLabel: String!
+            asyncLabel: String!
+        }
+        type Item @key(fields: "id") { id: ID! info: String! }
+        type AsyncItem @key(fields: "id") { id: ID! info: String! }
+        type SyncBatch @key(fields: "id") { id: ID! info: String! }
+        type AsyncBatch @key(fields: "id") { id: ID! info: String! }
+    "#;
+
+    let server = Server::builder()
+        .sdl(UNIFIED_SDL)
+        .app_data(AppTag("prod"))
+        .map_error(|e: &InvalidTokenError| {
+            FieldError::new(e.to_string())
+                .with_extension("code", Value::from(codes::UNAUTHENTICATED))
+        })
+        .register(UnifiedApi)
+        .build()
+        .expect("server builds");
+
+    // 1. Happy path across query, resolver, stream, entities (sync & async, batch & single)
+    let ok = block_on(
+        server.execute(
+            Request::new(
+                r#"{
+                    syncMarket
+                    asyncMarket
+                    bridgedDirect
+                    queryAuth
+                    queryAuthOpt
+                    marketStream
+                    book { syncLabel asyncLabel }
+                    _entities(representations: [
+                        { __typename: "Item", id: "1" },
+                        { __typename: "AsyncItem", id: "2" },
+                        { __typename: "SyncBatch", id: "3" },
+                        { __typename: "AsyncBatch", id: "4" }
+                    ]) {
+                        ... on Item { id info }
+                        ... on AsyncItem { id info }
+                        ... on SyncBatch { id info }
+                        ... on AsyncBatch { id info }
+                    }
+                }"#,
+            )
+            .data(RequestHeaders {
+                market: Some("EU".into()),
+                token: Some("valid:ada".into()),
+            }),
+        ),
+    );
+    assert!(ok.errors.is_empty(), "{:?}", ok.errors);
+    assert_eq!(
+        ok.data.unwrap().to_json_string(),
+        r#"{"syncMarket":"prod:EU","asyncMarket":"prod:EU:ctx-override:ctx-override","bridgedDirect":"prod","queryAuth":"ada","queryAuthOpt":"ada","marketStream":["EU-a","EU-b"],"book":{"syncLabel":"b1:EU:ctx-override","asyncLabel":"b1:ada:ctx-override"},"_entities":[{"id":"1","info":"EU:request-ctx:request-ctx"},{"id":"2","info":"prod:EU:ada"},{"id":"3","info":"EU:request-ctx"},{"id":"4","info":"ada:request-ctx"}]}"#
+    );
+
+    // 2. Mutation
+    let mut_resp =
+        block_on(server.execute(
+            Request::new("mutation { mutateMarket }").data(RequestHeaders {
+                market: Some("JP".into()),
+                token: None,
+            }),
+        ));
+    assert!(mut_resp.errors.is_empty(), "{:?}", mut_resp.errors);
+    assert_eq!(
+        mut_resp.data.unwrap().to_json_string(),
+        r#"{"mutateMarket":"JP"}"#
+    );
+
+    // 3. Subscription
+    let sub_events: Vec<String> = block_on(async {
+        let mut stream = server
+            .subscribe(
+                Request::new("subscription { marketTicks }").data(RequestHeaders {
+                    market: Some("CA".into()),
+                    token: None,
+                }),
+            )
+            .await
+            .expect("subscribed");
+        let mut out = Vec::new();
+        while let Some(resp) = stream.next().await {
+            assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+            out.push(resp.data.unwrap().to_json_string());
+        }
+        out
+    });
+    assert_eq!(sub_events, [r#"{"marketTicks":"CA:tick"}"#]);
+
+    // 4. Absent token: Option<UnifiedAuth> yields null/anon across query/resolver/entity,
+    //    required UnifiedAuth fails.
+    let absent = block_on(
+        server.execute(
+            Request::new(
+                r#"{
+                    queryAuth
+                    queryAuthOpt
+                    book { asyncLabel }
+                    _entities(representations: [
+                        { __typename: "AsyncItem", id: "2" },
+                        { __typename: "AsyncBatch", id: "4" }
+                    ]) {
+                        ... on AsyncItem { id info }
+                        ... on AsyncBatch { id info }
+                    }
+                }"#,
+            )
+            .data(RequestHeaders {
+                market: Some("US".into()),
+                token: None,
+            }),
+        ),
+    );
+    assert_eq!(absent.errors.len(), 1, "{:?}", absent.errors);
+    assert_eq!(absent.errors[0].message, "unified auth required");
+    assert_eq!(
+        absent.data.unwrap().to_json_string(),
+        r#"{"queryAuth":null,"queryAuthOpt":null,"book":{"asyncLabel":"b1:anon:ctx-override"},"_entities":[{"id":"2","info":"prod:US:anon"},{"id":"4","info":"anon:request-ctx"}]}"#
+    );
+
+    // 5. Malformed token: custom from_request_ctx_opt propagates mapped error
+    //    across query, resolver, single entity, AND batch entity (never swallowed).
+    let malformed = block_on(
+        server.execute(
+            Request::new(
+                r#"{
+                    queryAuth
+                    queryAuthOpt
+                    book { asyncLabel }
+                    _entities(representations: [
+                        { __typename: "AsyncItem", id: "2" },
+                        { __typename: "AsyncBatch", id: "4" }
+                    ]) {
+                        ... on AsyncItem { id info }
+                        ... on AsyncBatch { id info }
+                    }
+                }"#,
+            )
+            .data(RequestHeaders {
+                market: Some("US".into()),
+                token: Some("bad".into()),
+            }),
+        ),
+    );
+    assert_eq!(malformed.errors.len(), 5, "{:?}", malformed.errors);
+    for err in &malformed.errors {
+        assert_eq!(err.message, "invalid bearer token");
+        assert_eq!(
+            err.extensions.get("code"),
+            Some(&Value::from(codes::UNAUTHENTICATED))
+        );
+    }
+}
+
+#[test]
+fn extract_dispatch_handles_generics_aliases_and_entity_precedence() {
+    use artemis_server::{FromRequestCtx, RequestCtx};
+
+    /// Generic extractor with no bridge macro.
+    struct Injected<T>(T);
+
+    impl<T: Clone + Send + Sync + 'static> FromRequestCtx for Injected<T> {
+        fn from_request_ctx(ctx: &impl RequestCtx) -> Result<Self, Error> {
+            Ok(Self(ctx.data::<T>()?.clone()))
+        }
+    }
+
+    /// Overrides only `FromEntityCtx`; resolvers fall back to `FromRequestCtx`.
+    struct EntitySpecialized(&'static str);
+
+    impl FromRequestCtx for EntitySpecialized {
+        fn from_request_ctx(_ctx: &impl RequestCtx) -> Result<Self, Error> {
+            Ok(Self("request-ctx"))
+        }
+    }
+
+    impl FromEntityCtx for EntitySpecialized {
+        fn from_entity_ctx(_ctx: &EntityCtx<'_>) -> Result<Self, Error> {
+            Ok(Self("entity-override"))
+        }
+    }
+
+    type Maybe<T> = Option<T>;
+
+    struct Api;
+
+    #[resolvers]
+    impl Api {
+        #[query]
+        async fn info(
+            #[extract] present: Injected<u32>,
+            #[extract] absent: Maybe<Injected<u64>>,
+            #[extract] s: EntitySpecialized,
+        ) -> String {
+            tokio::task::yield_now().await;
+            format!("{}:{}:{}", present.0, absent.is_some(), s.0)
+        }
+
+        #[entity(Item)]
+        fn item(
+            id: String,
+            #[extract] n: Injected<u32>,
+            #[extract] s: EntitySpecialized,
+            #[extract] s_opt: Maybe<EntitySpecialized>,
+        ) -> Value {
+            let s_opt = s_opt.map_or("none", |s| s.0);
+            Value::object([("id", Value::from(format!("{id}:{}:{}:{s_opt}", n.0, s.0)))])
+        }
+    }
+
+    let server = Server::builder()
+        .sdl(
+            r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+            type Query { info: String! }
+            type Item @key(fields: "id") { id: ID! }
+            "#,
+        )
+        .register(Api)
+        .build()
+        .expect("server builds");
+    let resp = block_on(
+        server.execute(
+            Request::new(
+                r#"{ info _entities(representations: [{ __typename: "Item", id: "1" }]) { ... on Item { id } } }"#,
+            )
+            .data(7_u32),
+        ),
+    );
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"info":"7:false:request-ctx","_entities":[{"id":"1:7:entity-override:entity-override"}]}"#
+    );
+}
