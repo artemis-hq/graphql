@@ -37,6 +37,13 @@ the workspace shares one version. The format follows
   (`ServerBuilder::transform_field_error`, `FieldErrorTransformer`,
   `ErrorOrigin`) covering field, scalar, entity, subscription, and incremental
   errors.
+- `artemis-server`, `artemis-schema-first`, `artemis-code-first`: typed
+  `@key` representation extraction (`FromRepresentation`,
+  `RepresentationExt`, `#[derive(Representation)]`, `#[rep]` parameters, and
+  the `entity_typed*` / `entity_batch_typed*` / `entity_loader*_typed`
+  registration methods). (#279)
+- `artemis-core`, `artemis-server`: custom scalar input errors keep their
+  `extensions` through input coercion and validation. (#283)
 
 ### Changed
 
@@ -94,6 +101,9 @@ the workspace shares one version. The format follows
   `artemis-codegenerator` `Planner` / `OutputTarget` (`spec/Options.tla`), and
   proc-macro derive / `#[object]` attribute slots (`spec/Expansion.tla`,
   `spec/ObjectAttrs.tla`).
+- `artemis-axum`, `artemis-parser`: hardened the WebSocket init-hook and
+  operation state machines and made enum matching exhaustive. (#278)
+- `artemis-federation`: aligned query root binding with `artemis-core`. (#274)
 
 ## [0.2.0] - 2026-12-29
 
