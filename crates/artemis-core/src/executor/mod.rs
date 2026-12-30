@@ -42,6 +42,7 @@ pub(crate) use self::timed::{
 };
 pub(crate) use self::wrapped::WrappedFieldBase;
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -211,7 +212,7 @@ pub async fn execute(schema: &Schema, mut request: ExecutionRequest) -> Executio
         return request_timeout_response();
     }
     let states_ref = states.as_ref().unwrap_or(&EMPTY_REQUEST_STATES);
-    let (parsed, _document_cache) = parse_request(schema, &request, states_ref, masks);
+    let (parsed, _document_cache) = parse_request(schema, &request, states_ref, masks, None);
     let (doc, validated_by) = match tracker.on_parse_result(parsed, &mut None) {
         Ok(ok) => ok,
         Err(response) => return response,
@@ -389,10 +390,8 @@ async fn execute_instrumented(
     if tracker.abort_if_cancelled(&mut request_hooks) {
         return request_timeout_response();
     }
-    let (parsed, document_cache) = parse_request(schema, &request, &states, masks);
-    if let Some(hooks) = request_hooks.as_mut() {
-        hooks.set_document_cache(document_cache);
-    }
+    let (parsed, document_cache) =
+        parse_request(schema, &request, &states, masks, request_hooks.as_ref());
     let (doc, validated_by) = match tracker.on_parse_result(parsed, &mut request_hooks) {
         Ok(ok) => ok,
         Err(response) => return response,
@@ -455,6 +454,7 @@ pub(crate) fn parse_request(
     request: &ExecutionRequest,
     states: &RequestStates,
     masks: PhaseMasks,
+    request_hooks: Option<&RequestHooks<'_>>,
 ) -> (
     Result<(ParsedDoc, Option<usize>), ExecutionResponse>,
     DocumentCacheStatus,
@@ -465,8 +465,10 @@ pub(crate) fn parse_request(
         return (res, DocumentCacheStatus::NotRun);
     }
 
-    let (parsed, validated_by, document_cache) =
-        run_parse_chain(schema, request, states, masks.parse);
+    let unhooked = Cell::new(DocumentCacheStatus::NotRun);
+    let document_cache = request_hooks.map_or(&unhooked, RequestHooks::document_cache_slot);
+    let (parsed, validated_by) =
+        run_parse_chain(schema, request, states, masks.parse, document_cache);
     debug_assert_eq!(validated_by.is_some(), parsed.is_validated());
     let res = match parsed {
         crate::ParseResult::Parsed(doc) | crate::ParseResult::Validated(doc) => {
@@ -480,7 +482,7 @@ pub(crate) fn parse_request(
             Err(ExecutionResponse::from_errors(errors))
         }
     };
-    (res, document_cache)
+    (res, document_cache.get())
 }
 
 enum StartExecuteDocument<'a> {

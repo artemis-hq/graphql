@@ -332,7 +332,9 @@ pub(crate) struct RequestHooks<'a> {
     states: &'a RequestStates,
     request_mask: u64,
     started: usize,
-    document_cache: DocumentCacheStatus,
+    /// Written directly by the parse chain, so a panic after the lookup still
+    /// reports it to `on_request_cancelled`.
+    document_cache: Cell<DocumentCacheStatus>,
 }
 
 impl<'a> RequestHooks<'a> {
@@ -353,13 +355,14 @@ impl<'a> RequestHooks<'a> {
             states,
             request_mask,
             started,
-            document_cache: DocumentCacheStatus::NotRun,
+            document_cache: Cell::new(DocumentCacheStatus::NotRun),
         }
     }
 
+    /// The slot [`run_parse_chain`] records the document cache lookup in.
     #[inline]
-    pub(crate) fn set_document_cache(&mut self, status: DocumentCacheStatus) {
-        self.document_cache = status;
+    pub(crate) fn document_cache_slot(&self) -> &Cell<DocumentCacheStatus> {
+        &self.document_cache
     }
 
     pub(crate) fn finish(
@@ -390,7 +393,7 @@ impl<'a> RequestHooks<'a> {
                     InstrumentationPhases::REQUEST,
                 )
             },
-            self.document_cache,
+            self.document_cache.get(),
             close,
         );
     }
@@ -860,17 +863,17 @@ pub(crate) fn start_request_ref<'a>(
 }
 
 /// Run the parse hook chain (`on_parse_start` / `wrap_parse` / `on_parse_end`),
-/// returning the parse result, the index of the layer that vouched for the
-/// final document as validated (`Some(idx)` iff `result.is_validated()`), and
-/// the recorded [`DocumentCacheStatus`].
+/// returning the parse result together with the index of the layer that vouched
+/// for the final document as validated (`Some(idx)` iff `result.is_validated()`).
+/// Document cache lookups are recorded in `document_cache` as they happen.
 pub(crate) fn run_parse_chain<'a>(
     schema: &'a Schema,
     request: &'a ExecutionRequest,
     states: &'a RequestStates,
     parse_mask: u64,
-) -> (ParseResult, Option<usize>, DocumentCacheStatus) {
+    document_cache: &Cell<DocumentCacheStatus>,
+) -> (ParseResult, Option<usize>) {
     let validation = Cell::new(ParseValidationState::Unvalidated);
-    let document_cache = Cell::new(DocumentCacheStatus::NotRun);
     let ctx = ParseContext {
         schema,
         source: &request.query,
@@ -887,12 +890,12 @@ pub(crate) fn run_parse_chain<'a>(
         parse_mask,
         parse_options: &request.parse_options,
         validation: &validation,
-        document_cache: &document_cache,
+        document_cache,
     }
     .run(ctx);
     let validated_by = validation.into_inner().validated_by();
     debug_assert_eq!(validated_by.is_some(), res.is_validated());
-    (res, validated_by, document_cache.into_inner())
+    (res, validated_by)
 }
 
 /// Run the validation hook chain (`on_validate_start` / `wrap_validate` /

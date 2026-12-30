@@ -152,6 +152,10 @@ impl<'a> ExecutionInfo<'a> {
     /// pre-parsed AST, or when an outer hook such as
     /// [`PersistedOperations`](crate::PersistedOperations) supplied the document
     /// before the cache ran).
+    ///
+    /// This is the outcome of the cache lookup: it stays `Some(true)` when a
+    /// [`wrap_parse`](Instrumentation::wrap_parse) hook outside the cache then
+    /// replaces the cached document.
     #[inline]
     pub const fn document_cache_hit(&self) -> Option<bool> {
         self.document_cache_status.into_option()
@@ -1058,7 +1062,7 @@ impl<'a> RequestEndContext<'a> {
     ///
     /// Returns `Some(true)` on a cache hit, `Some(false)` on a cache miss,
     /// and `None` when no document cache ran for this request (or the request
-    /// terminated before lookup).
+    /// terminated before lookup). See [`ExecutionInfo::document_cache_hit`].
     #[inline]
     pub const fn document_cache_hit(&self) -> Option<bool> {
         self.document_cache.into_option()
@@ -1625,7 +1629,8 @@ impl<'a> ExecuteContext<'a> {
     /// Whether the parsed/validated document was served from a [`DocumentCache`](crate::DocumentCache).
     ///
     /// Returns `Some(true)` on a cache hit, `Some(false)` on a cache miss,
-    /// and `None` when no document cache ran for this request.
+    /// and `None` when no document cache ran for this request. See
+    /// [`ExecutionInfo::document_cache_hit`].
     #[inline]
     pub const fn document_cache_hit(&self) -> Option<bool> {
         self.info.document_cache_hit()

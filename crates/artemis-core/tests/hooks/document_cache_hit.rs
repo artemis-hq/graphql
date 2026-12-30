@@ -4,6 +4,7 @@
 //! cases (including cancellations, early short-circuits, APQ hits, stacked
 //! caches, and empty source text).
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
@@ -56,6 +57,14 @@ impl CacheHitRecorder {
 
     fn take_execs(&self) -> Vec<RecordedExec> {
         std::mem::take(&mut *self.execs.lock().unwrap())
+    }
+
+    /// Exactly `units` executions ran (start, wrap, end), all reporting `expected`.
+    #[track_caller]
+    fn assert_execs(&self, units: usize, expected: Option<bool>) {
+        let execs = self.take_execs();
+        assert_eq!(execs.len(), units * 3, "{execs:?}");
+        assert!(execs.iter().all(|e| e.cache_hit == expected), "{execs:?}");
     }
 }
 
@@ -251,9 +260,7 @@ async fn no_document_cache_reports_none_across_all_entry_points() {
     .await;
     assert!(resp.is_ok());
     assert_eq!(rec.take_ends()[0].cache_hit, None);
-    for e in rec.take_execs() {
-        assert_eq!(e.cache_hit, None);
-    }
+    rec.assert_execs(1, None);
 
     // 2. execute_document
     let rec = CacheHitRecorder::new();
@@ -265,9 +272,7 @@ async fn no_document_cache_reports_none_across_all_entry_points() {
     .await;
     assert!(resp.is_ok());
     assert_eq!(rec.take_ends()[0].cache_hit, None);
-    for e in rec.take_execs() {
-        assert_eq!(e.cache_hit, None);
-    }
+    rec.assert_execs(1, None);
 
     // 3. execute_incremental (initial + deferred follow-up)
     let rec = CacheHitRecorder::new();
@@ -306,9 +311,7 @@ async fn no_document_cache_reports_none_across_all_entry_points() {
     .unwrap();
     while stream.next().await.is_some() {}
     assert_eq!(rec.take_ends()[0].cache_hit, None);
-    for e in rec.take_execs() {
-        assert_eq!(e.cache_hit, None);
-    }
+    rec.assert_execs(2, None);
 }
 
 #[tokio::test]
@@ -448,7 +451,7 @@ async fn subscribe_compiled_and_dynamic_report_miss_then_hit() {
     .unwrap();
     while d1.next().await.is_some() {}
     assert_eq!(rec.take_ends()[0].cache_hit, Some(false));
-    assert!(rec.take_execs().iter().all(|e| e.cache_hit == Some(false)));
+    rec.assert_execs(1, Some(false));
 
     let mut d2 = subscribe(
         &schema,
@@ -460,7 +463,7 @@ async fn subscribe_compiled_and_dynamic_report_miss_then_hit() {
     .unwrap();
     while d2.next().await.is_some() {}
     assert_eq!(rec.take_ends()[0].cache_hit, Some(true));
-    assert!(rec.take_execs().iter().all(|e| e.cache_hit == Some(true)));
+    rec.assert_execs(1, Some(true));
 }
 
 #[tokio::test]
@@ -480,7 +483,7 @@ async fn execute_document_with_document_cache_attached_reports_none() {
     .await;
     assert!(resp.is_ok());
     assert_eq!(rec.take_ends()[0].cache_hit, None);
-    assert!(rec.take_execs().iter().all(|e| e.cache_hit.is_none()));
+    rec.assert_execs(1, None);
 }
 
 #[tokio::test]
@@ -641,7 +644,7 @@ async fn hostile_and_edge_sequences_report_exact_document_cache_status() {
     .await;
     assert!(hit.is_ok());
     assert_eq!(rec.take_ends()[0].cache_hit, None);
-    assert!(rec.take_execs().iter().all(|e| e.cache_hit.is_none()));
+    rec.assert_execs(1, None);
 
     // 5. Custom wrap_parse returning ParseResult::Validated without DocumentCache -> None.
     let rec = CacheHitRecorder::new();
@@ -655,7 +658,7 @@ async fn hostile_and_edge_sequences_report_exact_document_cache_status() {
     .await;
     assert!(resp.is_ok());
     assert_eq!(rec.take_ends()[0].cache_hit, None);
-    assert!(rec.take_execs().iter().all(|e| e.cache_hit.is_none()));
+    rec.assert_execs(1, None);
 
     // 6. Stacked DocumentCaches: outer misses, inner hits -> Some(true).
     let outer_cache = Arc::new(DocumentCache::new());
@@ -681,7 +684,7 @@ async fn hostile_and_edge_sequences_report_exact_document_cache_status() {
     .await;
     assert!(resp.is_ok());
     assert_eq!(rec.take_ends()[0].cache_hit, Some(true));
-    assert!(rec.take_execs().iter().all(|e| e.cache_hit == Some(true)));
+    rec.assert_execs(1, Some(true));
 
     // 7. Empty query string with DocumentCache -> no lookup -> None.
     let rec = CacheHitRecorder::new();
@@ -782,4 +785,51 @@ async fn cancellation_preserves_document_cache_hit_status() {
     .unwrap();
     drop(s2);
     assert_eq!(rec.take(), vec![(true, Some(true))]);
+}
+
+#[test]
+fn parse_hook_panic_after_lookup_preserves_document_cache_hit_status() {
+    /// Panics once the parse layers inside it have returned.
+    struct PanicOnParseEnd;
+    impl Instrumentation for PanicOnParseEnd {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::PARSE
+        }
+        fn on_parse_end(&self, _errors: &[GraphQLError]) {
+            panic!("parse end");
+        }
+    }
+
+    let schema = test_schema();
+    let cache = Arc::new(DocumentCache::new());
+    let query = "{ user }";
+    let mut cx = Context::from_waker(Waker::noop());
+
+    for expected in [Some(false), Some(true)] {
+        let request = |rec: &Arc<RequestOnlyRecorder>| {
+            ExecutionRequest::new(query)
+                .instrumentation(rec.clone())
+                .instrumentation(Arc::new(PanicOnParseEnd))
+                .instrumentation(cache.clone())
+        };
+
+        let rec = RequestOnlyRecorder::new();
+        let mut fut = Box::pin(execute(&schema, request(&rec)));
+        let unwound = catch_unwind(AssertUnwindSafe(|| fut.as_mut().poll(&mut cx).is_ready()));
+        assert!(unwound.is_err());
+        assert_eq!(rec.take(), vec![(true, expected)], "execute");
+
+        let rec = RequestOnlyRecorder::new();
+        let mut fut = Box::pin(execute_incremental(&schema, request(&rec)));
+        let unwound = catch_unwind(AssertUnwindSafe(|| fut.as_mut().poll(&mut cx).is_ready()));
+        assert!(unwound.is_err());
+        assert_eq!(rec.take(), vec![(true, expected)], "execute_incremental");
+
+        // Prime the cache for the hit pass.
+        let mut fut = pin!(execute(
+            &schema,
+            ExecutionRequest::new(query).instrumentation(cache.clone()),
+        ));
+        assert!(fut.as_mut().poll(&mut cx).is_ready());
+    }
 }

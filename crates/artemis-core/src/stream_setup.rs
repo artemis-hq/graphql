@@ -145,7 +145,6 @@ pub(crate) struct RequestHandoffParts {
 /// zero user-controlled `Drop` impls run before `OwnedRequestHooks` is live on
 /// the stack and `request` has no remaining drop glue at the caller's scope
 /// exit.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn handoff_to_owned_hooks<S: Deref<Target = Schema>>(
     schema: S,
     request: ExecutionRequest,
@@ -233,10 +232,8 @@ pub(crate) fn parse_stream_document(
     if tracker.abort_if_cancelled(request_hooks) {
         return Err(Box::new(request_timeout_response()));
     }
-    let (parsed, document_cache) = parse_request(schema, request, states, masks);
-    if let Some(hooks) = request_hooks.as_mut() {
-        hooks.set_document_cache(document_cache);
-    }
+    let (parsed, document_cache) =
+        parse_request(schema, request, states, masks, request_hooks.as_ref());
     tracker
         .on_parse_result(parsed, request_hooks)
         .map(|(doc, validated_by)| (doc, validated_by, document_cache))

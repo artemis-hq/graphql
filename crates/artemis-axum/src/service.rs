@@ -606,9 +606,10 @@ impl GraphQL {
     ///   future has resolved) `Ok`.
     /// - If any hook returns `Err(response)`, execution short-circuits
     ///   immediately: later context hooks, GraphQL execution, and the response
-    ///   hooks ([`GraphQL::on_response`], [`GraphQL::and_on_response`]) do not
-    ///   run, and `response` is sent as is (without content for a `HEAD`
-    ///   request).
+    ///   hooks ([`GraphQL::on_response`], [`GraphQL::and_on_response`],
+    ///   [`GraphQL::on_response_serialized`],
+    ///   [`GraphQL::and_on_response_serialized`]) do not run, and `response` is
+    ///   sent as is (without content for a `HEAD` request).
     /// - The owned-`Parts` hook set with [`GraphQL::context`], if any, always
     ///   runs **last**, after every `and_context` hook, no matter whether it
     ///   was registered before or after them: it consumes `Parts` by value, so
@@ -821,8 +822,9 @@ impl GraphQL {
     /// (non-streamed) responses produced by execution — not for pre-execution
     /// rejections, context hook `Err(response)` / timeouts, or
     /// `text/event-stream` / `multipart/mixed` streams. They run before any
-    /// [`GraphQL::on_response`] / [`GraphQL::and_on_response`] hooks, with
-    /// `http_resp.status() == metrics.status` on entry.
+    /// [`GraphQL::on_response`] / [`GraphQL::and_on_response`] hooks. The first
+    /// hook sees `http_resp.status() == metrics.status`; `metrics` does not
+    /// change if a hook then changes the status or body.
     ///
     /// ```
     /// # use artemis_axum::GraphQL;
