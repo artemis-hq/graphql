@@ -52,13 +52,13 @@ error: `ContextData` is always available and cheap to clone; take `ContextData` 
 67 | fn data_attr_context_data_arc(#[data] d: Arc<ContextData>) -> i32 {
    |                                          ^^^^^^^^^^^^^^^^
 
-error: `#[extract]` is not available here: an #[entity_key] function only takes key fields (or `&Representation`)
+error: `#[extract]` is not available here: an #[entity_key] function only takes key fields, `#[rep] key: T`, or `&Representation`
   --> tests/ui/extractors.rs:72:24
    |
 72 | fn loader_extract_attr(#[extract] m: Market, id: String) -> String {
    |                        ^^^^^^^^^^
 
-error: an #[entity_key] function only takes key fields (or `&Representation`): move this parameter to a resolver
+error: an #[entity_key] function only takes key fields, `#[rep] key: T`, or `&Representation`: move this parameter to a resolver
   --> tests/ui/extractors.rs:77:27
    |
 77 | fn loader_context_data(d: ContextData, id: String) -> String {

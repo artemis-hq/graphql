@@ -25,11 +25,13 @@ use artemis_federation::{EntityResolver, Representation};
 use crate::builder::{EntityMake, FieldKind, Make, PlainEntity, SubscribeResolverMake};
 use crate::context::{Ctx, EntityCtx};
 use crate::entity::{
-    AsyncEntityFnAdapter, AsyncEntityResolver, BorrowingEntityAsyncFn, EntityAsyncFn, EntityFn,
-    EntityTryAsyncFn,
+    AsyncEntityFnAdapter, AsyncEntityResolver, BorrowingEntityAsyncFn, BorrowingTypedEntityAsyncFn,
+    EntityAsyncFn, EntityFn, EntityTryAsyncFn, TypedEntityAsyncFn, TypedEntityFn,
+    TypedEntityTryAsyncFn,
 };
 use crate::error::Error;
 use crate::local::IntoResolvedValue;
+use crate::representation::FromRepresentation;
 use crate::resolver::{
     AsyncFieldResolver, AsyncFn, AsyncFnAdapter, BorrowingAsyncFn, DetachedAsyncFn,
     DetachedFieldResolver, SyncFn, TryAsyncFn,
@@ -153,6 +155,40 @@ pub trait AsyncEntityBatchCtxFn<'a>:
 impl<'a, F, Fut> AsyncEntityBatchCtxFn<'a> for F
 where
     F: Fn(&'a EntityCtx<'a>, Vec<Representation>) -> Fut + Send + Sync + 'static,
+    Fut: Future + 'a,
+{
+    type Fut = Fut;
+}
+
+/// A named `async fn(&EntityCtx<'_>, K) -> Result<T, Error>` accepted by
+/// [`crate::ServerBuilder::entity_typed_async_fn`].
+pub trait AsyncTypedEntityCtxFn<'a, K>:
+    Fn(&'a EntityCtx<'a>, K) -> Self::Fut + Send + Sync + 'static
+{
+    /// The future returned when invoked with an entity context borrowed for `'a`.
+    type Fut: Future + 'a;
+}
+
+impl<'a, K, F, Fut> AsyncTypedEntityCtxFn<'a, K> for F
+where
+    F: Fn(&'a EntityCtx<'a>, K) -> Fut + Send + Sync + 'static,
+    Fut: Future + 'a,
+{
+    type Fut = Fut;
+}
+
+/// A named `async fn(&EntityCtx<'_>, Vec<K>) -> Result<Vec<Result<T, Error>>, Error>`
+/// accepted by [`crate::ServerBuilder::entity_batch_typed_async_fn`].
+pub trait AsyncTypedEntityBatchCtxFn<'a, K>:
+    Fn(&'a EntityCtx<'a>, Vec<K>) -> Self::Fut + Send + Sync + 'static
+{
+    /// The future returned when invoked with an entity context borrowed for `'a`.
+    type Fut: Future + 'a;
+}
+
+impl<'a, K, F, Fut> AsyncTypedEntityBatchCtxFn<'a, K> for F
+where
+    F: Fn(&'a EntityCtx<'a>, Vec<K>) -> Fut + Send + Sync + 'static,
     Fut: Future + 'a,
 {
     type Fut = Fut;
@@ -688,6 +724,105 @@ where
                 shared: Arc::clone(shared),
             })
         })),
+    }
+}
+
+/// Return type accepted by [`crate::ServerBuilder::entity_typed`]:
+/// `Result<T, Error>`, an `async` future resolving to `Result<T, Error>`, or
+/// `Result<Fut, Error>` with fallible synchronous setup, where `T` implements
+/// [`IntoResolvedValue`].
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a valid typed entity resolver return type",
+    label = "expected `Result<T, Error>`, an `async` future resolving to `Result<T, Error>`, or `Result<Fut, Error>`"
+)]
+pub trait TypedEntityOutput<K: FromRepresentation + 'static, M: marker::Sealed>: Sized {
+    #[doc(hidden)]
+    fn into_built<F>(f: F, _: marker::Token) -> marker::BuiltEntity
+    where
+        F: Fn(EntityCtx<'_>, K) -> Self + Send + Sync + 'static;
+}
+
+impl<K, T> TypedEntityOutput<K, marker::Sync> for Result<T, Error>
+where
+    K: FromRepresentation + 'static,
+    T: IntoResolvedValue + 'static,
+{
+    fn into_built<F>(f: F, _: marker::Token) -> marker::BuiltEntity
+    where
+        F: Fn(EntityCtx<'_>, K) -> Self + Send + Sync + 'static,
+    {
+        marker::BuiltEntity {
+            make: EntityMake::Factory(Box::new(PlainEntity(move |shared: &Arc<_>| {
+                Arc::new(TypedEntityFn {
+                    f,
+                    shared: Arc::clone(shared),
+                    _key: PhantomData::<fn() -> K>,
+                }) as Arc<dyn EntityResolver>
+            }))),
+        }
+    }
+}
+
+impl<K, Fut, T> TypedEntityOutput<K, marker::Async> for Fut
+where
+    K: FromRepresentation + 'static,
+    Fut: Future<Output = Result<T, Error>> + Send + 'static,
+    T: IntoResolvedValue + Send + 'static,
+{
+    fn into_built<F>(f: F, _: marker::Token) -> marker::BuiltEntity
+    where
+        F: Fn(EntityCtx<'_>, K) -> Self + Send + Sync + 'static,
+    {
+        marker::BuiltEntity {
+            make: EntityMake::Factory(Box::new(PlainEntity(move |shared: &Arc<_>| {
+                Arc::new(TypedEntityAsyncFn {
+                    f,
+                    shared: Arc::clone(shared),
+                    _key: PhantomData::<fn() -> K>,
+                }) as Arc<dyn EntityResolver>
+            }))),
+        }
+    }
+}
+
+impl<K, Fut, T> TypedEntityOutput<K, marker::TryAsync> for Result<Fut, Error>
+where
+    K: FromRepresentation + 'static,
+    Fut: Future<Output = Result<T, Error>> + Send + 'static,
+    T: IntoResolvedValue + Send + 'static,
+{
+    fn into_built<F>(f: F, _: marker::Token) -> marker::BuiltEntity
+    where
+        F: Fn(EntityCtx<'_>, K) -> Self + Send + Sync + 'static,
+    {
+        marker::BuiltEntity {
+            make: EntityMake::Factory(Box::new(PlainEntity(move |shared: &Arc<_>| {
+                Arc::new(TypedEntityTryAsyncFn {
+                    f,
+                    shared: Arc::clone(shared),
+                    _key: PhantomData::<fn() -> K>,
+                }) as Arc<dyn EntityResolver>
+            }))),
+        }
+    }
+}
+
+/// Build a borrowing per-representation typed entity resolver from a named `async fn`.
+pub(crate) fn build_entity_typed_async_fn<K, F, T>(f: F) -> marker::BuiltEntity
+where
+    K: FromRepresentation + Send + 'static,
+    F: for<'a> AsyncTypedEntityCtxFn<'a, K>,
+    for<'a> <F as AsyncTypedEntityCtxFn<'a, K>>::Fut: Future<Output = Result<T, Error>> + Send,
+    T: IntoResolvedValue + Send + 'static,
+{
+    marker::BuiltEntity {
+        make: EntityMake::Factory(Box::new(PlainEntity(move |shared: &Arc<_>| {
+            Arc::new(BorrowingTypedEntityAsyncFn {
+                f,
+                shared: Arc::clone(shared),
+                _types: PhantomData::<fn() -> (K, T)>,
+            }) as Arc<dyn EntityResolver>
+        }))),
     }
 }
 

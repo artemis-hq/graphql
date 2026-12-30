@@ -1,0 +1,113 @@
+error: `Representation` can only be derived for structs with named fields
+ --> tests/ui/representation.rs:8:1
+  |
+8 | enum NotAStruct {
+  | ^^^^
+
+error: `Representation` needs named fields: each one is read from the representation (camelCased)
+  --> tests/ui/representation.rs:13:16
+   |
+13 | struct TupleRep(String);
+   |                ^^^^^^^^
+
+error: `Representation` does not support generic types
+  --> tests/ui/representation.rs:16:18
+   |
+16 | struct GenericRep<T> {
+   |                  ^^^
+
+error: `deny_unknown_fields` takes no value
+  --> tests/ui/representation.rs:21:11
+   |
+21 | #[graphql(deny_unknown_fields = true, unknown_opt)]
+   |           ^^^^^^^^^^^^^^^^^^^
+
+error: unknown argument `unknown_opt` for #[graphql] on a representation; expected one of: `name`, `rename_all`, `crate`, `deny_unknown_fields`
+  --> tests/ui/representation.rs:21:39
+   |
+21 | #[graphql(deny_unknown_fields = true, unknown_opt)]
+   |                                       ^^^^^^^^^^^
+
+error: `same` is already the GraphQL name of field `first`
+  --> tests/ui/representation.rs:25:22
+   |
+25 |     #[graphql(name = "same")]
+   |                      ^^^^^^
+
+error: `typename` always binds "__typename"; remove `name`
+  --> tests/ui/representation.rs:27:25
+   |
+27 |     #[graphql(typename, name = "t", default)]
+   |                         ^^^^
+
+error: `typename` is always present on a representation; remove `default`
+  --> tests/ui/representation.rs:27:37
+   |
+27 |     #[graphql(typename, name = "t", default)]
+   |                                     ^^^^^^^
+
+error: `skip` fields are not read from the representation; remove `name`
+  --> tests/ui/representation.rs:29:21
+   |
+29 |     #[graphql(skip, name = "s", default = 1)]
+   |                     ^^^^
+
+error: `skip` fields always use `Default::default()`; remove `default`
+  --> tests/ui/representation.rs:29:33
+   |
+29 |     #[graphql(skip, name = "s", default = 1)]
+   |                                 ^^^^^^^
+
+error: `typename` and `skip` cannot be combined
+  --> tests/ui/representation.rs:31:25
+   |
+31 |     #[graphql(typename, skip)]
+   |                         ^^^^
+
+error: `#[rep]` is only available in #[entity] and #[entity_key] functions
+  --> tests/ui/representation.rs:41:17
+   |
+41 | fn rep_on_query(#[rep] key: ValidKey) -> i32 {
+   |                 ^^^^^^
+
+error: `#[rep]` is only available in #[entity] and #[entity_key] functions
+  --> tests/ui/representation.rs:46:20
+   |
+46 | fn rep_on_resolver(#[rep] key: ValidKey) -> i32 {
+   |                    ^^^^^^
+
+error: `#[rep]` is only available in #[entity] and #[entity_key] functions
+  --> tests/ui/representation.rs:51:24
+   |
+51 | fn rep_on_subscription(#[rep] key: ValidKey) -> impl artemis_server::stream::Stream<Item = i32> {
+   |                        ^^^^^^
+
+error: `#[rep]` deserializes an owned value via `FromRepresentation`; take `ValidKey` by value
+  --> tests/ui/representation.rs:56:27
+   |
+56 | fn rep_by_ref(#[rep] key: &ValidKey) -> Value {
+   |                           ^^^^^^^^^
+
+error: a batch #[entity] function takes typed representations as `#[rep] keys: Vec<T>` where `T: FromRepresentation`
+  --> tests/ui/representation.rs:61:34
+   |
+61 | fn batch_rep_non_vec(#[rep] key: ValidKey) -> Vec<Value> {
+   |                                  ^^^^^^^^
+
+error: a batch #[entity] function takes exactly one keys parameter (`Vec<K>`, `#[rep] Vec<K>`, or `Vec<Representation>`)
+  --> tests/ui/representation.rs:61:4
+   |
+61 | fn batch_rep_non_vec(#[rep] key: ValidKey) -> Vec<Value> {
+   |    ^^^^^^^^^^^^^^^^^
+
+error: `#[rep]` deserializes owned values via `FromRepresentation`; take `Vec<ValidKey>`
+  --> tests/ui/representation.rs:66:35
+   |
+66 | fn batch_rep_vec_ref(#[rep] keys: Vec<&ValidKey>) -> Vec<Value> {
+   |                                   ^^^^^^^^^^^^^^
+
+error: a batch #[entity] function takes exactly one keys parameter (`Vec<K>`, `#[rep] Vec<K>`, or `Vec<Representation>`)
+  --> tests/ui/representation.rs:66:4
+   |
+66 | fn batch_rep_vec_ref(#[rep] keys: Vec<&ValidKey>) -> Vec<Value> {
+   |    ^^^^^^^^^^^^^^^^^

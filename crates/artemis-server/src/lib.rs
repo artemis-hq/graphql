@@ -138,6 +138,7 @@ mod loaders;
 mod local;
 mod pipeline;
 mod registration;
+mod representation;
 mod resolver;
 pub mod scalar;
 pub mod schema;
@@ -197,13 +198,18 @@ pub use error::{
     INTERNAL_ERROR_MESSAGE, InternalErrorHook, Result, ToFieldError, UnmappedErrorContext, codes,
 };
 pub use handler::{
-    AsyncCtxFn, AsyncEntityBatchCtxFn, AsyncEntityCtxFn, EntityOutput, EventOutput, FieldItem,
-    FieldOutput, IntoEntityResolver, IntoFieldResolver, IntoListStreamResolver,
-    IntoSubscriptionResolver, SubscriptionOutput, marker,
+    AsyncCtxFn, AsyncEntityBatchCtxFn, AsyncEntityCtxFn, AsyncTypedEntityBatchCtxFn,
+    AsyncTypedEntityCtxFn, EntityOutput, EventOutput, FieldItem, FieldOutput, IntoEntityResolver,
+    IntoFieldResolver, IntoListStreamResolver, IntoSubscriptionResolver, SubscriptionOutput,
+    TypedEntityOutput, marker,
 };
 pub use id::Id;
 pub use local::{IntoResolvedValue, WithLocal};
 pub use registration::Registration;
+pub use representation::{
+    FromRepresentation, RepresentationExt, representation_deny_unknown_fields,
+    representation_field, representation_field_or_else, representation_field_ref,
+};
 pub use resolver::{
     AsyncFieldResolver, DetachedFieldResolver, MapResult, PropertyResolver, map_future_err,
     map_future_ok,

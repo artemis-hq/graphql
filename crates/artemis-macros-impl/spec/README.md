@@ -57,11 +57,13 @@ lookups.
   (`LocalContextHelperMatchesBare`), `ContextData` / `&ContextData` behave
   identically with or without `#[data]` (`ContextDataHelperMatchesBare`),
   wrapped `ContextData` forms under `#[data]` are rejected
-  (`ContextDataNotWrappedUnderData`), and `#[extract]` parameters are always
+  (`ContextDataNotWrappedUnderData`), `#[extract]` parameters are always
   owned (`ExtractIsOwned`: extraction runs before the call or the `async`
-  future, so `Role::Extract` never borrows). Pinned by
-  `func::tests::classification_agrees_with_the_model` (6 x 2 x 8 x 18),
-  `func::tests::pairs_agree_with_the_model` (all 248,832 rows through the
+  future, so `Role::Extract` never borrows), and `#[rep]` is only accepted in
+  entity sites and always produces owned values (`TypedRepOnlyInEntity`,
+  `TypedRepIsOwned`). Pinned by
+  `func::tests::classification_agrees_with_the_model` (6 x 2 x 9 x 18),
+  `func::tests::pairs_agree_with_the_model` (every pairwise row through the
   real `parse`), and `func::tests::receiver_decision_table_agrees_with_the_model`
   (all 72 receiver rows through both `decide_receiver` and `func::parse`).
 - [`ObjectAttrs.tla`](ObjectAttrs.tla): `#[object]` container & method

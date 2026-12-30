@@ -32,15 +32,20 @@ use artemis_parser::OperationType;
 
 use crate::context::{Ctx, EntityCtx, Shared};
 use crate::diagnostics::{Diagnostic, DiagnosticCode, hint};
-use crate::entity::{BorrowingEntityBatchAsyncFn, EntityBatchFn, FieldKey};
+use crate::entity::{
+    BorrowingEntityBatchAsyncFn, BorrowingEntityBatchTypedAsyncFn, EntityBatchFn,
+    EntityBatchTypedFn, FieldKey, TryKeyFn, TypedKey,
+};
 use crate::error::Error;
 use crate::handler::{
-    AsyncCtxFn, AsyncEntityBatchCtxFn, AsyncEntityCtxFn, EntityOutput, EventOutput, FieldItem,
-    FieldOutput, IntoEntityResolver, IntoFieldResolver, IntoListStreamResolver,
-    IntoSubscriptionResolver, SubscriptionOutput, build_entity_async_fn,
+    AsyncCtxFn, AsyncEntityBatchCtxFn, AsyncEntityCtxFn, AsyncTypedEntityBatchCtxFn,
+    AsyncTypedEntityCtxFn, EntityOutput, EventOutput, FieldItem, FieldOutput, IntoEntityResolver,
+    IntoFieldResolver, IntoListStreamResolver, IntoSubscriptionResolver, SubscriptionOutput,
+    TypedEntityOutput, build_entity_async_fn, build_entity_typed_async_fn,
     build_subscription_async_fn, build_subscription_event_async_fn, marker,
 };
 use crate::local::IntoResolvedValue;
+use crate::representation::FromRepresentation;
 use crate::sdl::FnvBuildHasher;
 use crate::server::BuiltSchema;
 use crate::subscription::IntoEvent;
@@ -872,6 +877,35 @@ impl<'a> SchemaWiringContext<'a> {
         self.push_built_entity(type_name, build_entity_async_fn(f))
     }
 
+    /// Register a typed per-representation entity resolver for entity type
+    /// `type_name` (mirrors [`crate::ServerBuilder::entity_typed`]).
+    pub fn entity_typed<K, F, Out, M>(&mut self, type_name: impl Into<String>, f: F) -> &mut Self
+    where
+        K: FromRepresentation + 'static,
+        F: Fn(EntityCtx<'_>, K) -> Out + Send + Sync + 'static,
+        M: marker::Sealed,
+        Out: TypedEntityOutput<K, M>,
+    {
+        self.push_built_entity(type_name, Out::into_built(f, marker::Token(())))
+    }
+
+    /// Register a named `async fn(&EntityCtx<'_>, K) -> Result<T, Error>` as a
+    /// typed per-representation entity resolver (mirrors
+    /// [`crate::ServerBuilder::entity_typed_async_fn`]).
+    pub fn entity_typed_async_fn<K, F, T>(
+        &mut self,
+        type_name: impl Into<String>,
+        f: F,
+    ) -> &mut Self
+    where
+        K: FromRepresentation + Send + 'static,
+        F: for<'c> AsyncTypedEntityCtxFn<'c, K>,
+        for<'c> <F as AsyncTypedEntityCtxFn<'c, K>>::Fut: Future<Output = Result<T, Error>> + Send,
+        T: IntoResolvedValue + Send + 'static,
+    {
+        self.push_built_entity(type_name, build_entity_typed_async_fn(f))
+    }
+
     /// Register a trait-based entity resolver for entity type `type_name`: any
     /// `artemis-federation` [`EntityResolver`] or
     /// [`crate::AsyncEntityResolver`] (mirrors
@@ -952,6 +986,53 @@ impl<'a> SchemaWiringContext<'a> {
                 f,
                 shared: Arc::clone(shared),
                 _out: PhantomData::<fn() -> T>,
+            })
+        })
+    }
+
+    /// Register a typed async batch entity resolver for entity type `type_name`
+    /// (mirrors [`crate::ServerBuilder::entity_batch_typed`]).
+    pub fn entity_batch_typed<K, F, Fut, T>(
+        &mut self,
+        type_name: impl Into<String>,
+        f: F,
+    ) -> &mut Self
+    where
+        K: FromRepresentation + 'static,
+        F: Fn(EntityCtx<'_>, Vec<K>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Vec<Result<T, Error>>, Error>> + Send + 'static,
+        T: IntoResolvedValue + 'static,
+    {
+        self.push_plain_entity(type_name, move |shared| {
+            Arc::new(EntityBatchTypedFn {
+                f,
+                shared: Arc::clone(shared),
+                _key: PhantomData::<fn() -> K>,
+            })
+        })
+    }
+
+    /// Register a named
+    /// `async fn(&EntityCtx<'_>, Vec<K>) -> Result<Vec<Result<T, Error>>, Error>`
+    /// as a typed async batch entity resolver (mirrors
+    /// [`crate::ServerBuilder::entity_batch_typed_async_fn`]).
+    pub fn entity_batch_typed_async_fn<K, F, T>(
+        &mut self,
+        type_name: impl Into<String>,
+        f: F,
+    ) -> &mut Self
+    where
+        K: FromRepresentation + Send + 'static,
+        F: for<'c> AsyncTypedEntityBatchCtxFn<'c, K>,
+        for<'c> <F as AsyncTypedEntityBatchCtxFn<'c, K>>::Fut:
+            Future<Output = Result<Vec<Result<T, Error>>, Error>> + Send,
+        T: IntoResolvedValue + 'static,
+    {
+        self.push_plain_entity(type_name, move |shared| {
+            Arc::new(BorrowingEntityBatchTypedAsyncFn {
+                f,
+                shared: Arc::clone(shared),
+                _types: PhantomData::<fn() -> (K, T)>,
             })
         })
     }
@@ -1049,6 +1130,98 @@ impl<'a> SchemaWiringContext<'a> {
             type_name,
             Box::new(LoaderEntityFactory::<L, _> {
                 key,
+                name: Some(loader_name.into()),
+                _types: PhantomData,
+            }),
+        )
+    }
+
+    /// Back entity type `type_name` with this request's `DataLoader<L>`,
+    /// deserializing each representation via [`FromRepresentation`] (mirrors
+    /// [`crate::ServerBuilder::entity_loader_typed`]).
+    pub fn entity_loader_typed<L>(&mut self, type_name: impl Into<String>) -> &mut Self
+    where
+        L: BatchLoader + 'static,
+        L::Key: FromRepresentation,
+        L::Value: IntoResolvedValue,
+        L::Error: Into<Error>,
+    {
+        self.push_entity(
+            type_name,
+            Box::new(LoaderEntityFactory::<L, TypedKey> {
+                key: TypedKey,
+                name: None,
+                _types: PhantomData,
+            }),
+        )
+    }
+
+    /// Like [`Self::entity_loader_typed`], with the loader registered under
+    /// `loader_name` (mirrors
+    /// [`crate::ServerBuilder::entity_loader_named_typed`]).
+    pub fn entity_loader_named_typed<L>(
+        &mut self,
+        type_name: impl Into<String>,
+        loader_name: impl Into<String>,
+    ) -> &mut Self
+    where
+        L: BatchLoader + 'static,
+        L::Key: FromRepresentation,
+        L::Value: IntoResolvedValue,
+        L::Error: Into<Error>,
+    {
+        self.push_entity(
+            type_name,
+            Box::new(LoaderEntityFactory::<L, TypedKey> {
+                key: TypedKey,
+                name: Some(loader_name.into()),
+                _types: PhantomData,
+            }),
+        )
+    }
+
+    /// Back entity type `type_name` with this request's `DataLoader<L>`,
+    /// projecting each representation with a fallible closure returning
+    /// `Result<L::Key, Error>` (mirrors
+    /// [`crate::ServerBuilder::entity_loader_try_with_key`]).
+    pub fn entity_loader_try_with_key<L>(
+        &mut self,
+        type_name: impl Into<String>,
+        key: impl Fn(&Representation) -> Result<L::Key, Error> + Send + Sync + 'static,
+    ) -> &mut Self
+    where
+        L: BatchLoader + 'static,
+        L::Value: IntoResolvedValue,
+        L::Error: Into<Error>,
+    {
+        self.push_entity(
+            type_name,
+            Box::new(LoaderEntityFactory::<L, _> {
+                key: TryKeyFn(key),
+                name: None,
+                _types: PhantomData,
+            }),
+        )
+    }
+
+    /// Like [`Self::entity_loader_try_with_key`], with the loader registered
+    /// under `loader_name` (mirrors
+    /// [`crate::ServerBuilder::entity_loader_named_try_with_key`]).
+    pub fn entity_loader_named_try_with_key<L>(
+        &mut self,
+        type_name: impl Into<String>,
+        loader_name: impl Into<String>,
+        key: impl Fn(&Representation) -> Result<L::Key, Error> + Send + Sync + 'static,
+    ) -> &mut Self
+    where
+        L: BatchLoader + 'static,
+        L::Value: IntoResolvedValue,
+        L::Error: Into<Error>,
+    {
+        self.push_entity(
+            type_name,
+            Box::new(LoaderEntityFactory::<L, _> {
+                key: TryKeyFn(key),
                 name: Some(loader_name.into()),
                 _types: PhantomData,
             }),

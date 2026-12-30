@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use artemis_core::{ObjectField, OrderedMap, TypedObject, Value};
 
-use crate::error::{Error, codes};
+use crate::error::{Error, InputFault, codes};
 
 /// Read a Rust value from a coerced GraphQL input value.
 ///
@@ -449,13 +449,21 @@ fn mismatch_named(kind: &str, name: &str, value: &Value) -> Error {
 #[cold]
 #[inline(never)]
 fn field_error(type_name: &str, field: &str, e: &Error) -> Error {
-    Error::new(format!("{type_name}.{field}: {e}")).with_code(codes::BAD_USER_INPUT)
+    Error::input(
+        format!("{type_name}.{field}: {e}"),
+        InputFault::at_field(field, e),
+    )
 }
 
 #[cold]
 #[inline(never)]
 fn missing_field(type_name: &str, field: &str) -> Error {
-    Error::new(format!("{type_name}.{field} is missing")).with_code(codes::BAD_USER_INPUT)
+    Error::input(
+        format!("{type_name}.{field} is missing"),
+        InputFault::Missing {
+            path: field.to_owned(),
+        },
+    )
 }
 
 /// The fields of an input object value of type `type_name` (also used for

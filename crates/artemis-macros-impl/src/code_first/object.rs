@@ -594,17 +594,11 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
                 match &ent_mode {
                     EntityMode::Single => {}
                     EntityMode::Batch => {
-                        let inputs = parsed
-                            .params
-                            .iter()
-                            .filter(|p| {
-                                matches!(p.role, Role::Input { .. } | Role::Representations)
-                            })
-                            .count();
+                        let inputs = parsed.batch_keys_count();
                         if inputs != 1 {
                             errors.at(
                                 method.sig.ident.span(),
-                                "a batch #[entity] function takes exactly one keys parameter (`Vec<K>` or `Vec<Representation>`)",
+                                "a batch #[entity] function takes exactly one keys parameter (`Vec<K>`, `#[rep] Vec<K>`, or `Vec<Representation>`)",
                             );
                         } else if func::batch_output(&parsed).is_none() {
                             errors.at(
@@ -1838,7 +1832,15 @@ fn emit_entity_registration_chain(
                 outer_result: false,
                 item_result: false,
             });
-            emit::ident(out, "entity_batch", cs);
+            emit::ident(
+                out,
+                if f.typed_reps_elem().is_some() {
+                    "entity_batch_typed"
+                } else {
+                    "entity_batch"
+                },
+                cs,
+            );
             emit::group(out, Delimiter::Parenthesis, cs, |args| {
                 emit::str_lit(args, type_name, cs);
                 emit::punct(args, ',', Spacing::Alone, cs);
@@ -1852,15 +1854,14 @@ fn emit_entity_registration_chain(
                 .output
                 .value_type()
                 .is_some_and(|t| unwrap_named(t, "Option").is_some());
-            emit::ident(
-                out,
-                if name.is_some() {
-                    "entity_loader_named_with_key"
-                } else {
-                    "entity_loader_with_key"
-                },
-                cs,
-            );
+            let has_typed_rep = f.has_typed_rep();
+            let method = match (name.is_some(), has_typed_rep) {
+                (false, false) => "entity_loader_with_key",
+                (true, false) => "entity_loader_named_with_key",
+                (false, true) => "entity_loader_try_with_key",
+                (true, true) => "entity_loader_named_try_with_key",
+            };
+            emit::ident(out, method, cs);
             emit::colon2(out, cs);
             emit::punct(out, '<', Spacing::Alone, cs);
             loader.to_tokens(out);
@@ -1873,7 +1874,11 @@ fn emit_entity_registration_chain(
                     emit::punct(args, ',', Spacing::Alone, cs);
                 }
                 emit_closure_arg(f.is_self_arc(), args, |a| {
-                    func::emit_entity_key_closure(g, f, returns_option, a);
+                    if has_typed_rep {
+                        func::emit_entity_key_try_closure(g, f, returns_option, a);
+                    } else {
+                        func::emit_entity_key_closure(g, f, returns_option, a);
+                    }
                 });
             });
         }

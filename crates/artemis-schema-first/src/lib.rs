@@ -201,11 +201,15 @@
 //! | `ctx: &Ctx<'_>` / `Ctx<'_>` | the context itself (sync resolvers) |
 //!
 //! In `#[entity]` and `#[entity_key]` functions, plain parameters are fields
-//! of the representation (`#[field("field")]` renames them), and
-//! `EntityCtx<'_>`, `Representation` (single) or `Vec<Representation>` (batch)
-//! give raw access. A batch function takes its keys as `Vec<K>`:
-//! `#[field("sku")] skus: Vec<String>` (or `#[field] sku: Vec<String>`) reads one
-//! field of each representation, while an unannotated `keys: Vec<K>` converts
+//! of the representation (`#[field("field")]` renames them),
+//! `#[rep] key: T` (or `#[rep] keys: Vec<T>` in `#[entity(batch)]`)
+//! deserializes the whole representation via `FromRepresentation` (e.g.
+//! `#[derive(Representation)]`), and `EntityCtx<'_>`, `Representation` (single)
+//! or `Vec<Representation>` (batch) give raw access. A batch function takes its
+//! keys as `Vec<K>`: `#[field("sku")] skus: Vec<String>` (or `#[field] sku: Vec<String>`) reads one
+//! field of each representation, `#[rep] keys: Vec<K>` deserializes each
+//! representation via `K: FromRepresentation` (with per-slot `BAD_USER_INPUT`
+//! isolation for invalid items), while an unannotated `keys: Vec<K>` converts
 //! each whole representation with `K: FromValue` (e.g. a
 //! `#[derive(InputObject)]` struct for compound keys). When a dataloader's key
 //! comes straight from `@key` field(s), put
@@ -213,8 +217,8 @@
 //! tuple key) directly on the `#[resolvers]` impl block (or a unit struct) —
 //! no function needed. When a key needs conversion, filtering (`Option<K>`),
 //! or a custom struct, put `#[entity_key(Type, loader = L)]` on a sync
-//! function taking only key fields (and/or `&Representation`) and returning
-//! `K` or `Option<K>`.
+//! function taking key fields, `#[rep] key: T`, and/or `&Representation`, and
+//! returning `K` or `Option<K>`.
 //! The context and the representation can be taken by reference any
 //! number of times, or by value once.
 //!
@@ -316,15 +320,16 @@
 //!
 //! # Derives
 //!
-//! All six derives here (`SimpleObject`, `InputObject`, `Enum`, `Scalar`,
-//! `Union`, `Interface`) are the single unified derives shared across all
-//! Artemis tiers — `artemis-code-first` re-exports these exact macros. Each
-//! derive emits both the `artemis-server` value conversions and
-//! `artemis_server::schema` metadata (`GraphQLType`, `OutputType`,
-//! `InputType`), so a type derived once works in runtime closures,
-//! `#[resolvers]`, `artemis-codegenerator` (`Config::map_type`), and
-//! `artemis_code_first::Schema` without needing a dependency on
-//! `artemis-code-first`.
+//! All six schema-metadata derives here (`SimpleObject`, `InputObject`, `Enum`,
+//! `Scalar`, `Union`, `Interface`) are the single unified derives shared across
+//! all Artemis tiers — `artemis-code-first` re-exports these exact macros
+//! alongside [`Representation`] (`FromRepresentation` for Apollo Federation
+//! `_entities` representations). Each schema-metadata derive emits both the
+//! `artemis-server` value conversions and `artemis_server::schema` metadata
+//! (`GraphQLType`, `OutputType`, `InputType`), so a type derived once works in
+//! runtime closures, `#[resolvers]`, `artemis-codegenerator`
+//! (`Config::map_type`), and `artemis_code_first::Schema` without needing a
+//! dependency on `artemis-code-first`.
 //!
 //! - [`SimpleObject`] (structs with named fields): `TypedObject`, `IntoValue`,
 //!   `AsFieldValue`, `GraphQLType`, and `OutputType` so the struct can be
@@ -354,6 +359,13 @@
 //!   always uses `Default::default()` (omitted from GraphQL input and schema
 //!   metadata; takes neither `default`, `default_sdl`, `name`, `unchecked`,
 //!   nor directives).
+//! - [`Representation`] (structs with named fields): `FromRepresentation` for
+//!   typed Apollo Federation `_entities` extraction, ignoring `"__typename"`
+//!   and unknown `@requires` / extra `@key` fields by default (opt in to
+//!   strictness with `#[graphql(deny_unknown_fields)]`). Supports `name`,
+//!   `rename_all` (default `camelCase`), `crate`, field `name`, `default`,
+//!   `default = expr`, `typename` (bind `__typename`), and `skip`
+//!   (`Default::default()`).
 //! - [`Enum`] (unit-only enums): `FromValue`, `IntoValue`, `AsFieldValue`,
 //!   `GraphQLType`, `InputType`, and `OutputType`; values are
 //!   `SCREAMING_SNAKE_CASE` (`InStock` → `IN_STOCK`), one per variant.
@@ -811,9 +823,9 @@ pub fn entity(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// `#[entity(Type, key = "field", loader = L)]` on the `#[resolvers]` impl
 /// block or a unit struct.
 ///
-/// The function must be synchronous, take only key fields (and/or
-/// `&Representation`), and return `K` or `Option<K>`. On a free function this
-/// also defines `register_<name>`.
+/// The function must be synchronous, take only key fields, `#[rep] key: T`
+/// (`T: FromRepresentation`), and/or `&Representation`, and return `K` or
+/// `Option<K>`. On a free function this also defines `register_<name>`.
 ///
 /// ```
 /// use std::collections::HashMap;
@@ -934,6 +946,60 @@ pub fn derive_simple_object(item: TokenStream) -> TokenStream {
 #[proc_macro_derive(InputObject, attributes(graphql))]
 pub fn derive_input_object(item: TokenStream) -> TokenStream {
     artemis_macros_impl::derive_input_object(item.into()).into()
+}
+
+/// Derive `FromRepresentation` for a struct with named fields deserialized
+/// from an Apollo Federation `_entities` `Representation`.
+///
+/// Unlike `InputObject`, `"__typename"` and extra fields (such as `@requires`
+/// fields or fields from wider `@key` directives) are ignored by default; add
+/// `#[graphql(deny_unknown_fields)]` to reject unknown fields. Missing or
+/// malformed fields return structured `BAD_USER_INPUT` errors naming the
+/// GraphQL type and dotted field path.
+///
+/// Supported attributes:
+/// - Container: `name = "..."`, `rename_all = "..."` (default `camelCase`),
+///   `crate = ...`, `deny_unknown_fields`.
+/// - Field: `name = "..."`, `default`, `default = expr`, `typename` (bind
+///   `__typename` via `From<&str>`), `skip` (`Default::default()`).
+///
+/// ```
+/// use artemis_schema_first::{InputObject, Representation as DeriveRep};
+/// use artemis_server::{FromRepresentation, Representation, Value};
+///
+/// #[derive(InputObject, Debug, PartialEq)]
+/// struct MarketContext {
+///     country: String,
+/// }
+///
+/// #[derive(DeriveRep, Debug, PartialEq)]
+/// struct VariantKey {
+///     #[graphql(typename)]
+///     typename: String,
+///     internal_sku: String,
+///     #[graphql(name = "sku")]
+///     external_sku: Option<String>,
+///     market_context: Option<MarketContext>,
+///     #[graphql(default)]
+///     tags: Vec<String>,
+/// }
+///
+/// let rep = Representation::new(Value::object([
+///     ("__typename", Value::from("ProductVariant")),
+///     ("internalSku", Value::from("INT-1")),
+///     ("marketContext", Value::object([("country", Value::from("US"))])),
+///     ("extraRequires", Value::Int(7)),
+/// ])).unwrap();
+/// let key = VariantKey::from_representation(&rep).unwrap();
+/// assert_eq!(key.typename, "ProductVariant");
+/// assert_eq!(key.internal_sku, "INT-1");
+/// assert_eq!(key.external_sku, None);
+/// assert_eq!(key.market_context.unwrap().country, "US");
+/// assert!(key.tags.is_empty());
+/// ```
+#[proc_macro_derive(Representation, attributes(graphql))]
+pub fn derive_representation(item: TokenStream) -> TokenStream {
+    artemis_macros_impl::derive_representation(item.into()).into()
 }
 
 /// Derive `FromValue`, `IntoValue`, `AsFieldValue`, `GraphQLType`, `InputType`,

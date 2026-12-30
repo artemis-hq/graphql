@@ -15,9 +15,12 @@ use futures_util::{FutureExt, Stream};
 
 use crate::context::{EntityCtx, Shared};
 use crate::error::{Error, ErrorOrigin, ErrorPolicy, codes};
-use crate::handler::{AsyncEntityBatchCtxFn, AsyncEntityCtxFn};
+use crate::handler::{
+    AsyncEntityBatchCtxFn, AsyncEntityCtxFn, AsyncTypedEntityBatchCtxFn, AsyncTypedEntityCtxFn,
+};
 use crate::join::{JoinAction, JoinEvent, JoinPhase, join_transition};
 use crate::local::IntoResolvedValue;
+use crate::representation::FromRepresentation;
 use crate::value::FromValue;
 
 #[cold]
@@ -538,15 +541,479 @@ where
     }
 }
 
+/// A batch of federation representations parsed into typed keys, without
+/// allocating per-slot bookkeeping while every representation is valid.
+enum ParsedBatch<K> {
+    /// Every representation parsed so far is valid (also the initial state).
+    AllValid(Vec<K>),
+    /// At least one representation was parsed and none is valid.
+    AllInvalid(Vec<FieldError>),
+    /// Both kinds occurred: `slots` has one entry per representation, `None`
+    /// standing for the next key of `valid`.
+    Partial {
+        valid: Vec<K>,
+        slots: Vec<Option<FieldError>>,
+    },
+}
+
+impl<K> ParsedBatch<K> {
+    /// Record the outcome of parsing the next of `len` representations.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn push(&mut self, len: usize, parsed: Result<K, FieldError>) {
+        match self {
+            Self::AllValid(valid) => match parsed {
+                Ok(key) => valid.push(key),
+                Err(err) if valid.is_empty() => {
+                    let mut errors = Vec::with_capacity(len);
+                    errors.push(err);
+                    *self = Self::AllInvalid(errors);
+                }
+                Err(err) => {
+                    let mut slots = Vec::with_capacity(len);
+                    slots.resize_with(valid.len(), || None);
+                    slots.push(Some(err));
+                    *self = Self::Partial {
+                        valid: std::mem::take(valid),
+                        slots,
+                    };
+                }
+            },
+            Self::AllInvalid(errors) => match parsed {
+                Ok(key) => {
+                    let mut slots = Vec::with_capacity(len);
+                    slots.extend(errors.drain(..).map(Some));
+                    slots.push(None);
+                    *self = Self::Partial {
+                        valid: vec![key],
+                        slots,
+                    };
+                }
+                Err(err) => errors.push(err),
+            },
+            Self::Partial { valid, slots } => match parsed {
+                Ok(key) => {
+                    valid.push(key);
+                    slots.push(None);
+                }
+                Err(err) => slots.push(Some(err)),
+            },
+        }
+    }
+}
+
+fn parse_batch<K>(
+    representations: Vec<Representation>,
+    mut parse: impl FnMut(Representation) -> Result<K, FieldError>,
+) -> ParsedBatch<K> {
+    let len = representations.len();
+    let mut batch = ParsedBatch::AllValid(Vec::with_capacity(len));
+    for rep in representations {
+        batch.push(len, parse(rep));
+    }
+    batch
+}
+
+fn parse_typed_batch<K: FromRepresentation>(
+    representations: Vec<Representation>,
+    policy: &ErrorPolicy,
+) -> ParsedBatch<K> {
+    parse_batch(representations, |r| {
+        K::from_representation_owned(r).map_err(|e| policy.map(e))
+    })
+}
+
+/// The result of a batch in which no representation parsed.
+#[cold]
+fn all_invalid(errors: Vec<FieldError>) -> BoxFuture<'static, EntityBatchResult> {
+    Box::pin(std::future::ready(Ok(errors
+        .into_iter()
+        .map(Err)
+        .collect())))
+}
+
+/// Fail the valid slots of a partially parsed batch with `err`, keeping the
+/// parse error of every other slot.
+#[cold]
+fn fail_valid_slots(
+    slots: Vec<Option<FieldError>>,
+    err: &FieldError,
+) -> Vec<Result<ResolvedValue, FieldError>> {
+    slots
+        .into_iter()
+        .map(|slot| Err(slot.unwrap_or_else(|| err.clone())))
+        .collect()
+}
+
+fn merge_typed_batch_result<T: IntoResolvedValue>(
+    type_name: &str,
+    slots: Vec<Option<FieldError>>,
+    valid_count: usize,
+    res: Result<Vec<Result<T, Error>>, Error>,
+    policy: &ErrorPolicy,
+) -> Vec<Result<ResolvedValue, FieldError>> {
+    let items = match res {
+        Ok(items) => items,
+        Err(e) => return fail_valid_slots(slots, &policy.map(e)),
+    };
+    if items.len() != valid_count {
+        // `artemis-federation` only sees the merged batch, so report a wrong
+        // count here (in its wording) instead of misaligning slots.
+        let err = FieldError::new(format!(
+            "Entity resolver for \"{type_name}\" returned {} results for {valid_count} representations",
+            items.len()
+        ));
+        return fail_valid_slots(slots, &err);
+    }
+    let mut items = items.into_iter();
+    slots
+        .into_iter()
+        .filter_map(|slot| match slot {
+            Some(err) => Some(Err(err)),
+            None => items.next().map(|item| match item {
+                Ok(v) => Ok(v.into_resolved_value()),
+                Err(e) => Err(policy.map(e)),
+            }),
+        })
+        .collect()
+}
+
+/// One typed representation at a time, synchronously.
+pub(crate) struct TypedEntityFn<F, K> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) _key: PhantomData<fn() -> K>,
+}
+
+impl<F, K, T> TypedEntityFn<F, K>
+where
+    F: Fn(EntityCtx<'_>, K) -> Result<T, Error> + Send + Sync,
+    K: FromRepresentation,
+    T: IntoResolvedValue,
+{
+    fn resolve_batch_sync(
+        &self,
+        ctx: EntityContext<'_>,
+        representations: Vec<Representation>,
+    ) -> EntityBatchResult {
+        let ctx = EntityCtx::new(ctx, &self.shared);
+        let cancellation = ctx.cancellation();
+        let mut out = Vec::with_capacity(representations.len());
+        for r in representations {
+            if cancellation.is_some_and(artemis_core::Cancellation::is_cancelled) {
+                return Err(entity_timeout_error());
+            }
+            let res = K::from_representation_owned(r).and_then(|k| (self.f)(ctx, k));
+            out.push(match res {
+                Ok(v) => Ok(v.into_resolved_value()),
+                Err(e) => Err(self.shared.policy.map(e)),
+            });
+        }
+        Ok(out)
+    }
+}
+
+impl<F, K, T> EntityResolver for TypedEntityFn<F, K>
+where
+    F: Fn(EntityCtx<'_>, K) -> Result<T, Error> + Send + Sync,
+    K: FromRepresentation,
+    T: IntoResolvedValue,
+{
+    fn resolve_entities<'a>(
+        &'a self,
+        ctx: EntityContext<'a>,
+        representations: Vec<Representation>,
+    ) -> BoxFuture<'a, EntityBatchResult> {
+        Box::pin(std::future::ready(
+            self.resolve_batch_sync(ctx, representations),
+        ))
+    }
+
+    #[inline]
+    fn resolve_entities_sync(
+        &self,
+        ctx: EntityContext<'_>,
+        representations: Vec<Representation>,
+    ) -> Result<EntityBatchResult, Vec<Representation>> {
+        Ok(self.resolve_batch_sync(ctx, representations))
+    }
+}
+
+/// One typed representation at a time, asynchronously: the futures of a batch
+/// run concurrently (so their dataloader loads share one dispatch).
+pub(crate) struct TypedEntityAsyncFn<F, K> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) _key: PhantomData<fn() -> K>,
+}
+
+impl<F, K, Fut, T> EntityResolver for TypedEntityAsyncFn<F, K>
+where
+    F: Fn(EntityCtx<'_>, K) -> Fut + Send + Sync,
+    K: FromRepresentation,
+    Fut: Future<Output = Result<T, Error>> + Send + 'static,
+    T: IntoResolvedValue + Send + 'static,
+{
+    fn resolve_entities<'a>(
+        &'a self,
+        ctx: EntityContext<'a>,
+        mut representations: Vec<Representation>,
+    ) -> BoxFuture<'a, EntityBatchResult> {
+        if representations.is_empty() {
+            return Box::pin(std::future::ready(Ok(Vec::new())));
+        }
+        let ctx = EntityCtx::new(ctx, &self.shared);
+        let policy = &self.shared.policy;
+        if representations.len() == 1 {
+            return match K::from_representation_owned(representations.pop().expect("len == 1")) {
+                Ok(k) => {
+                    let fut = (self.f)(ctx, k);
+                    Box::pin(fut.map(move |res| {
+                        let item = match res {
+                            Ok(v) => Ok(v.into_resolved_value()),
+                            Err(e) => Err(policy.map(e)),
+                        };
+                        Ok(vec![item])
+                    }))
+                }
+                Err(e) => Box::pin(std::future::ready(Ok(vec![Err(policy.map(e))]))),
+            };
+        }
+        let futures: Vec<Slot<Fut>> = representations
+            .into_iter()
+            .map(|r| match K::from_representation_owned(r) {
+                Ok(k) => Slot::Pending(Box::pin((self.f)(ctx, k))),
+                Err(e) => Slot::Ready(Err(policy.map(e))),
+            })
+            .collect();
+        Box::pin(JoinAll::new(futures, policy))
+    }
+}
+
+/// One typed representation at a time, asynchronously, with fallible
+/// synchronous setup (`Fn(EntityCtx, K) -> Result<Fut, Error>`).
+pub(crate) struct TypedEntityTryAsyncFn<F, K> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) _key: PhantomData<fn() -> K>,
+}
+
+impl<F, K, Fut, T> EntityResolver for TypedEntityTryAsyncFn<F, K>
+where
+    F: Fn(EntityCtx<'_>, K) -> Result<Fut, Error> + Send + Sync,
+    K: FromRepresentation,
+    Fut: Future<Output = Result<T, Error>> + Send + 'static,
+    T: IntoResolvedValue + Send + 'static,
+{
+    fn resolve_entities<'a>(
+        &'a self,
+        ctx: EntityContext<'a>,
+        mut representations: Vec<Representation>,
+    ) -> BoxFuture<'a, EntityBatchResult> {
+        if representations.is_empty() {
+            return Box::pin(std::future::ready(Ok(Vec::new())));
+        }
+        let ctx = EntityCtx::new(ctx, &self.shared);
+        let policy = &self.shared.policy;
+        if representations.len() == 1 {
+            let res = K::from_representation_owned(representations.pop().expect("len == 1"))
+                .and_then(|k| (self.f)(ctx, k));
+            return match res {
+                Ok(fut) => Box::pin(fut.map(move |res| {
+                    let item = match res {
+                        Ok(v) => Ok(v.into_resolved_value()),
+                        Err(e) => Err(policy.map(e)),
+                    };
+                    Ok(vec![item])
+                })),
+                Err(e) => Box::pin(std::future::ready(Ok(vec![Err(policy.map(e))]))),
+            };
+        }
+        let futures: Vec<Slot<Fut>> = representations
+            .into_iter()
+            .map(
+                |r| match K::from_representation_owned(r).and_then(|k| (self.f)(ctx, k)) {
+                    Ok(fut) => Slot::Pending(Box::pin(fut)),
+                    Err(e) => Slot::Ready(Err(policy.map(e))),
+                },
+            )
+            .collect();
+        Box::pin(JoinAll::new(futures, policy))
+    }
+}
+
+/// One typed representation at a time, asynchronously, with a named `async fn`
+/// whose future may borrow `&EntityCtx<'_>` across `.await`.
+pub(crate) struct BorrowingTypedEntityAsyncFn<F, K, T> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) _types: PhantomData<fn() -> (K, T)>,
+}
+
+impl<F, K, T> EntityResolver for BorrowingTypedEntityAsyncFn<F, K, T>
+where
+    F: for<'a> AsyncTypedEntityCtxFn<'a, K>,
+    for<'a> <F as AsyncTypedEntityCtxFn<'a, K>>::Fut: Future<Output = Result<T, Error>> + Send,
+    K: FromRepresentation + Send + 'static,
+    T: IntoResolvedValue + Send + 'static,
+{
+    fn resolve_entities<'a>(
+        &'a self,
+        ctx: EntityContext<'a>,
+        mut representations: Vec<Representation>,
+    ) -> BoxFuture<'a, EntityBatchResult> {
+        if representations.is_empty() {
+            return Box::pin(std::future::ready(Ok(Vec::new())));
+        }
+        if representations.len() == 1 {
+            let rep = representations.pop().expect("len == 1");
+            return match K::from_representation_owned(rep) {
+                Ok(k) => Box::pin(async move {
+                    let ctx = EntityCtx::new(ctx, &self.shared);
+                    let item = match (self.f)(&ctx, k).await {
+                        Ok(v) => Ok(v.into_resolved_value()),
+                        Err(e) => Err(self.shared.policy.map(e)),
+                    };
+                    Ok(vec![item])
+                }),
+                Err(e) => Box::pin(std::future::ready(Ok(vec![Err(self.shared.policy.map(e))]))),
+            };
+        }
+        Box::pin(async move {
+            let ctx = EntityCtx::new(ctx, &self.shared);
+            let slots: Vec<Slot<_>> = representations
+                .into_iter()
+                .map(|r| match K::from_representation_owned(r) {
+                    Ok(k) => Slot::Pending(Box::pin((self.f)(&ctx, k))),
+                    Err(e) => Slot::Ready(Err(self.shared.policy.map(e))),
+                })
+                .collect();
+            JoinAll::new(slots, &self.shared.policy).await
+        })
+    }
+}
+
+/// A whole batch of typed representations at once, asynchronously.
+pub(crate) struct EntityBatchTypedFn<F, K> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) _key: PhantomData<fn() -> K>,
+}
+
+impl<F, K, Fut, T> EntityResolver for EntityBatchTypedFn<F, K>
+where
+    F: Fn(EntityCtx<'_>, Vec<K>) -> Fut + Send + Sync,
+    K: FromRepresentation,
+    Fut: Future<Output = Result<Vec<Result<T, Error>>, Error>> + Send + 'static,
+    T: IntoResolvedValue,
+{
+    fn resolve_entities<'a>(
+        &'a self,
+        ctx: EntityContext<'a>,
+        representations: Vec<Representation>,
+    ) -> BoxFuture<'a, EntityBatchResult> {
+        let policy = &self.shared.policy;
+        match parse_typed_batch::<K>(representations, policy) {
+            ParsedBatch::AllInvalid(errors) => all_invalid(errors),
+            ParsedBatch::AllValid(keys) => {
+                let fut = (self.f)(EntityCtx::new(ctx, &self.shared), keys);
+                Box::pin(fut.map(move |res| {
+                    let items = res.map_err(|e| policy.map(e))?;
+                    Ok(items
+                        .into_iter()
+                        .map(|r| match r {
+                            Ok(v) => Ok(v.into_resolved_value()),
+                            Err(e) => Err(policy.map(e)),
+                        })
+                        .collect())
+                }))
+            }
+            ParsedBatch::Partial { valid, slots } => {
+                let type_name = ctx.type_name;
+                let valid_count = valid.len();
+                let fut = (self.f)(EntityCtx::new(ctx, &self.shared), valid);
+                Box::pin(fut.map(move |res| {
+                    Ok(merge_typed_batch_result(
+                        type_name,
+                        slots,
+                        valid_count,
+                        res,
+                        policy,
+                    ))
+                }))
+            }
+        }
+    }
+}
+
+/// A whole batch of typed representations at once, asynchronously, with a
+/// named `async fn` whose future may borrow `&EntityCtx<'_>` across `.await`.
+pub(crate) struct BorrowingEntityBatchTypedAsyncFn<F, K, T> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) _types: PhantomData<fn() -> (K, T)>,
+}
+
+impl<F, K, T> EntityResolver for BorrowingEntityBatchTypedAsyncFn<F, K, T>
+where
+    F: for<'a> AsyncTypedEntityBatchCtxFn<'a, K>,
+    for<'a> <F as AsyncTypedEntityBatchCtxFn<'a, K>>::Fut:
+        Future<Output = Result<Vec<Result<T, Error>>, Error>> + Send,
+    K: FromRepresentation + Send + 'static,
+    T: IntoResolvedValue + 'static,
+{
+    fn resolve_entities<'a>(
+        &'a self,
+        ctx: EntityContext<'a>,
+        representations: Vec<Representation>,
+    ) -> BoxFuture<'a, EntityBatchResult> {
+        let parsed = parse_typed_batch::<K>(representations, &self.shared.policy);
+        match parsed {
+            ParsedBatch::AllInvalid(errors) => all_invalid(errors),
+            ParsedBatch::AllValid(keys) => Box::pin(async move {
+                let ctx = EntityCtx::new(ctx, &self.shared);
+                let items = (self.f)(&ctx, keys)
+                    .await
+                    .map_err(|e| self.shared.policy.map(e))?;
+                Ok(items
+                    .into_iter()
+                    .map(|r| match r {
+                        Ok(v) => Ok(v.into_resolved_value()),
+                        Err(e) => Err(self.shared.policy.map(e)),
+                    })
+                    .collect())
+            }),
+            ParsedBatch::Partial { valid, slots } => Box::pin(async move {
+                let valid_count = valid.len();
+                let ctx = EntityCtx::new(ctx, &self.shared);
+                let res = (self.f)(&ctx, valid).await;
+                Ok(merge_typed_batch_result(
+                    ctx.type_name(),
+                    slots,
+                    valid_count,
+                    res,
+                    &self.shared.policy,
+                ))
+            }),
+        }
+    }
+}
+
+/// Outcome of extracting a dataloader key from a federation representation.
+pub(crate) enum KeyExtraction<K> {
+    Key(K),
+    Missing,
+    Error(Error),
+}
+
 /// How [`LoaderEntity`] extracts a loader key from a federation representation.
 pub(crate) trait EntityKey<K>: Send + Sync {
-    fn extract(&self, rep: &Representation) -> Option<K>;
+    fn extract(&self, rep: &Representation) -> KeyExtraction<K>;
 
     /// Extract a loader key from an owned [`Representation`], moving owned
     /// values (such as `String` / `Id` keys) out instead of cloning them when
     /// possible.
     #[inline]
-    fn extract_owned(&self, rep: Representation) -> Option<K> {
+    fn extract_owned(&self, rep: Representation) -> KeyExtraction<K> {
         self.extract(&rep)
     }
 
@@ -563,24 +1030,70 @@ pub(crate) struct FieldKey {
 
 impl<K: FromValue> EntityKey<K> for FieldKey {
     #[inline]
-    fn extract(&self, rep: &Representation) -> Option<K> {
-        rep.get(&self.field).and_then(|v| K::from_value(v).ok())
+    fn extract(&self, rep: &Representation) -> KeyExtraction<K> {
+        match rep.get(&self.field).and_then(|v| K::from_value(v).ok()) {
+            Some(k) => KeyExtraction::Key(k),
+            None => KeyExtraction::Missing,
+        }
     }
 
     #[inline]
-    fn extract_owned(&self, rep: Representation) -> Option<K> {
+    fn extract_owned(&self, rep: Representation) -> KeyExtraction<K> {
         // `_Any` coercion shares representations copy-on-write: `get_mut` would
         // deep-copy every entry of a shared map only to move one of them out.
         if rep.fields().is_shared_or_projected() {
             return self.extract(&rep);
         }
         let mut fields = rep.into_fields();
-        let val = std::mem::replace(fields.get_mut(&self.field)?, Value::Null);
-        K::from_object_field(ObjectField::Owned(val)).ok()
+        let Some(slot) = fields.get_mut(&self.field) else {
+            return KeyExtraction::Missing;
+        };
+        let val = std::mem::replace(slot, Value::Null);
+        match K::from_object_field(ObjectField::Owned(val)) {
+            Ok(k) => KeyExtraction::Key(k),
+            Err(_) => KeyExtraction::Missing,
+        }
     }
 
     fn key_field(&self) -> Option<&str> {
         Some(&self.field)
+    }
+}
+
+/// Extracts a loader key via [`FromRepresentation`].
+pub(crate) struct TypedKey;
+
+impl<K: FromRepresentation> EntityKey<K> for TypedKey {
+    #[inline]
+    fn extract(&self, rep: &Representation) -> KeyExtraction<K> {
+        match K::from_representation(rep) {
+            Ok(k) => KeyExtraction::Key(k),
+            Err(e) => KeyExtraction::Error(e),
+        }
+    }
+
+    #[inline]
+    fn extract_owned(&self, rep: Representation) -> KeyExtraction<K> {
+        match K::from_representation_owned(rep) {
+            Ok(k) => KeyExtraction::Key(k),
+            Err(e) => KeyExtraction::Error(e),
+        }
+    }
+}
+
+/// Extracts a loader key via a fallible projection closure returning `Result<K, Error>`.
+pub(crate) struct TryKeyFn<F>(pub(crate) F);
+
+impl<K, F> EntityKey<K> for TryKeyFn<F>
+where
+    F: Fn(&Representation) -> Result<K, Error> + Send + Sync,
+{
+    #[inline]
+    fn extract(&self, rep: &Representation) -> KeyExtraction<K> {
+        match (self.0)(rep) {
+            Ok(k) => KeyExtraction::Key(k),
+            Err(e) => KeyExtraction::Error(e),
+        }
     }
 }
 
@@ -589,8 +1102,11 @@ where
     F: Fn(&Representation) -> Option<K> + Send + Sync,
 {
     #[inline]
-    fn extract(&self, rep: &Representation) -> Option<K> {
-        self(rep)
+    fn extract(&self, rep: &Representation) -> KeyExtraction<K> {
+        match self(rep) {
+            Some(k) => KeyExtraction::Key(k),
+            None => KeyExtraction::Missing,
+        }
     }
 }
 
@@ -654,64 +1170,57 @@ where
             Ok(loader) => loader,
             Err(e) => return Box::pin(std::future::ready(Err(self.shared.policy.map(e)))),
         };
-        let type_name = ctx.type_name();
         let policy = &self.shared.policy;
+        let type_name = ctx.type_name();
         if L::PER_KEY_ERRORS {
             // `load` enqueues right away, so all keys share one batch.
             let slots = representations
                 .into_iter()
                 .map(|r| match self.key.extract_owned(r) {
-                    Some(k) => {
+                    KeyExtraction::Key(k) => {
                         Slot::Pending(Box::pin(loader.load(k).map(|res| res.map(entity_or_null))))
                     }
-                    None => Slot::Ready(Err(missing_key_error(policy, type_name))),
+                    KeyExtraction::Missing => {
+                        Slot::Ready(Err(missing_key_error(policy, type_name)))
+                    }
+                    KeyExtraction::Error(e) => Slot::Ready(Err(policy.map(e))),
                 })
                 .collect();
             return Box::pin(JoinAll::new(slots, policy));
         }
-        let len = representations.len();
-        let mut keys = Vec::with_capacity(len);
-        // Only allocate a presence mask when some representation is missing
-        // its key fields (the error path); valid batches allocate nothing extra.
-        let mut has_key: Option<Vec<bool>> = None;
-        for (i, r) in representations.into_iter().enumerate() {
-            if let Some(k) = self.key.extract_owned(r) {
-                keys.push(k);
-                if let Some(mask) = &mut has_key {
-                    mask.push(true);
-                }
-            } else {
-                let mask = has_key.get_or_insert_with(|| {
-                    let mut v = Vec::with_capacity(len);
-                    v.resize(i, true);
-                    v
-                });
-                mask.push(false);
+        match parse_batch(representations, |r| match self.key.extract_owned(r) {
+            KeyExtraction::Key(k) => Ok(k),
+            KeyExtraction::Missing => Err(missing_key_error(policy, type_name)),
+            KeyExtraction::Error(e) => Err(policy.map(e)),
+        }) {
+            ParsedBatch::AllInvalid(errors) => all_invalid(errors),
+            ParsedBatch::AllValid(keys) => {
+                let fut = loader.load_many_ordered(keys);
+                Box::pin(fut.map(move |res| {
+                    let values = res.map_err(|e| policy.map(e.into()))?;
+                    Ok(values
+                        .into_iter()
+                        .map(|opt| Ok(entity_or_null(opt)))
+                        .collect())
+                }))
+            }
+            ParsedBatch::Partial { valid, slots } => {
+                let fut = loader.load_many_ordered(valid);
+                Box::pin(fut.map(move |res| match res {
+                    Ok(values) => {
+                        let mut values = values.into_iter();
+                        Ok(slots
+                            .into_iter()
+                            .map(|err| match err {
+                                Some(e) => Err(e),
+                                None => Ok(entity_or_null(values.next().flatten())),
+                            })
+                            .collect())
+                    }
+                    Err(e) => Ok(fail_valid_slots(slots, &policy.map(e.into()))),
+                }))
             }
         }
-        let fut = loader.load_many_ordered(keys);
-        Box::pin(fut.map(move |res| {
-            let values = res.map_err(|e| policy.map(e.into()))?;
-            match has_key {
-                None => Ok(values
-                    .into_iter()
-                    .map(|opt| Ok(entity_or_null(opt)))
-                    .collect()),
-                Some(mask) => {
-                    let mut values = values.into_iter();
-                    Ok(mask
-                        .into_iter()
-                        .map(|has| {
-                            if has {
-                                Ok(entity_or_null(values.next().flatten()))
-                            } else {
-                                Err(missing_key_error(policy, type_name))
-                            }
-                        })
-                        .collect())
-                }
-            }
-        }))
     }
 }
 
@@ -1172,10 +1681,10 @@ mod join_all_tests {
             ("id", Value::from("u-42")),
         ]))
         .expect("valid representation");
-        assert_eq!(
-            <FieldKey as EntityKey<String>>::extract_owned(&key, rep).as_deref(),
-            Some("u-42")
-        );
+        assert!(matches!(
+            <FieldKey as EntityKey<String>>::extract_owned(&key, rep),
+            KeyExtraction::Key(ref s) if s == "u-42"
+        ));
 
         // A copy-on-write representation (what `_Any` coercion produces) is
         // read in place and leaves the other handle untouched.
@@ -1188,10 +1697,10 @@ mod join_all_tests {
         let shared = Value::Object(map.into_shared());
         let rep = Representation::new(shared.clone()).expect("valid representation");
         assert!(rep.fields().is_shared_or_projected());
-        assert_eq!(
-            <FieldKey as EntityKey<String>>::extract_owned(&key, rep).as_deref(),
-            Some("u-43")
-        );
+        assert!(matches!(
+            <FieldKey as EntityKey<String>>::extract_owned(&key, rep),
+            KeyExtraction::Key(ref s) if s == "u-43"
+        ));
         assert_eq!(
             shared.as_object().and_then(|m| m.get("id")),
             Some(&Value::from("u-43"))
@@ -1199,9 +1708,99 @@ mod join_all_tests {
 
         let missing = Representation::new(Value::object([("__typename", Value::from("User"))]))
             .expect("valid representation");
-        assert_eq!(
+        assert!(matches!(
             <FieldKey as EntityKey<String>>::extract_owned(&key, missing),
-            None
+            KeyExtraction::Missing
+        ));
+    }
+}
+
+#[cfg(test)]
+mod parsed_batch_tests {
+    use super::*;
+
+    fn message(slot: &Result<ResolvedValue, FieldError>) -> &str {
+        slot.as_ref().map_or_else(|e| e.message.as_str(), |_| "ok")
+    }
+
+    fn parse(pattern: &[bool]) -> ParsedBatch<usize> {
+        let mut batch = ParsedBatch::AllValid(Vec::new());
+        for (i, valid) in pattern.iter().enumerate() {
+            let parsed = if *valid {
+                Ok(i)
+            } else {
+                Err(FieldError::new(format!("bad {i}")))
+            };
+            batch.push(pattern.len(), parsed);
+        }
+        batch
+    }
+
+    /// Assert that valid slots hold `expected(i)` and the others their own
+    /// parse error.
+    fn assert_merged(
+        pattern: &[bool],
+        slots: &[Option<FieldError>],
+        res: Result<Vec<Result<Value, Error>>, Error>,
+        expected: impl Fn(usize) -> String,
+    ) {
+        let valid_count = pattern.iter().filter(|v| **v).count();
+        let out = merge_typed_batch_result(
+            "T",
+            slots.to_vec(),
+            valid_count,
+            res,
+            &ErrorPolicy::default(),
         );
+        assert_eq!(out.len(), pattern.len());
+        for (i, slot) in out.iter().enumerate() {
+            let want = if pattern[i] {
+                expected(i)
+            } else {
+                format!("bad {i}")
+            };
+            assert_eq!(message(slot), want, "{pattern:?}[{i}]");
+        }
+    }
+
+    /// Every valid/invalid sequence up to length 4, against every resolver
+    /// outcome: each slot keeps its own result whatever the order.
+    #[test]
+    fn every_parse_sequence_keeps_slots_aligned() {
+        for len in 0..=4usize {
+            for mask in 0..1u32 << len {
+                let pattern: Vec<bool> = (0..len).map(|i| mask & (1 << i) != 0).collect();
+                let keys: Vec<usize> = (0..len).filter(|i| pattern[*i]).collect();
+                match parse(&pattern) {
+                    ParsedBatch::AllValid(valid) => {
+                        assert_eq!(valid.len(), len);
+                        assert_eq!(valid, keys);
+                    }
+                    ParsedBatch::AllInvalid(errors) => {
+                        assert_eq!(keys, [] as [usize; 0]);
+                        assert_eq!(errors.len(), len);
+                        assert_ne!(len, 0);
+                    }
+                    ParsedBatch::Partial { valid, slots } => {
+                        assert!(!keys.is_empty() && keys.len() < len);
+                        assert_eq!(valid, keys);
+                        let items = keys
+                            .iter()
+                            .map(|k| Err(Error::new(format!("key {k}"))))
+                            .collect();
+                        assert_merged(&pattern, &slots, Ok(items), |i| format!("key {i}"));
+                        assert_merged(&pattern, &slots, Err(Error::new("down")), |_| {
+                            "down".to_owned()
+                        });
+                        assert_merged(&pattern, &slots, Ok(Vec::new()), |_| {
+                            format!(
+                                "Entity resolver for \"T\" returned 0 results for {} representations",
+                                keys.len()
+                            )
+                        });
+                    }
+                }
+            }
+        }
     }
 }

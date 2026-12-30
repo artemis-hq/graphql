@@ -1,7 +1,7 @@
 use proc_macro2::{Span, TokenStream, TokenTree};
 use quote::quote;
 
-use super::{enumeration, input_object, interface, scalar, simple_object, union};
+use super::{enumeration, input_object, interface, representation, scalar, simple_object, union};
 
 /// Extract all `compile_error! { "..." }` messages (and their macro-bang spans)
 /// emitted in an expanded token stream.
@@ -1193,5 +1193,195 @@ fn interface_invalid_arg_is_not_also_reported_as_missing() {
             .iter()
             .any(|(m, _)| m.contains("missing from `field(...)`")),
         "an absent required argument must still be reported, got: {missing:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// `#[derive(Representation)]`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn representation_field_mode_transition_table_is_exhaustive_and_symmetric() {
+    use super::representation::{
+        RepFieldMode, RepFieldModeEvent, RepFieldModeOutcome, transition_field_mode,
+    };
+    const MODES: [RepFieldMode; 4] = [
+        RepFieldMode::Regular,
+        RepFieldMode::Typename,
+        RepFieldMode::Skip,
+        RepFieldMode::Conflict,
+    ];
+    const EVENTS: [RepFieldModeEvent; 2] = [RepFieldModeEvent::Typename, RepFieldModeEvent::Skip];
+
+    let mut rows = 0usize;
+    for mode in MODES {
+        for event in EVENTS {
+            let (next, outcome) = transition_field_mode(mode, event);
+            match (mode, event) {
+                (RepFieldMode::Regular, RepFieldModeEvent::Typename) => {
+                    assert_eq!(next, RepFieldMode::Typename);
+                    assert_eq!(outcome, RepFieldModeOutcome::Accepted);
+                }
+                (RepFieldMode::Regular, RepFieldModeEvent::Skip) => {
+                    assert_eq!(next, RepFieldMode::Skip);
+                    assert_eq!(outcome, RepFieldModeOutcome::Accepted);
+                }
+                (RepFieldMode::Typename, RepFieldModeEvent::Typename) => {
+                    assert_eq!(next, RepFieldMode::Typename);
+                    assert_eq!(outcome, RepFieldModeOutcome::DuplicateTypename);
+                }
+                (RepFieldMode::Typename, RepFieldModeEvent::Skip)
+                | (RepFieldMode::Skip, RepFieldModeEvent::Typename) => {
+                    assert_eq!(next, RepFieldMode::Conflict);
+                    assert_eq!(outcome, RepFieldModeOutcome::Conflict);
+                }
+                (RepFieldMode::Skip, RepFieldModeEvent::Skip) => {
+                    assert_eq!(next, RepFieldMode::Skip);
+                    assert_eq!(outcome, RepFieldModeOutcome::DuplicateSkip);
+                }
+                (RepFieldMode::Conflict, _) => {
+                    assert_eq!(next, RepFieldMode::Conflict);
+                    assert_eq!(outcome, RepFieldModeOutcome::AlreadyConflict);
+                }
+            }
+            rows += 1;
+        }
+    }
+    assert_eq!(rows, 8);
+}
+
+#[test]
+fn representation_derive_expands_attributes_and_reports_diagnostics() {
+    let ok = representation(quote! {
+        #[graphql(name = "ProductVariant", rename_all = "snake_case", crate = ::my_server, deny_unknown_fields)]
+        struct VariantKey {
+            #[graphql(typename)]
+            kind: String,
+            internal_sku: String,
+            #[graphql(name = "sku")]
+            external_sku: Option<String>,
+            #[graphql(default)]
+            tags: Vec<String>,
+            #[graphql(default = 3)]
+            retries: i64,
+            #[graphql(skip)]
+            cached: bool,
+        }
+    });
+    assert!(collect_compile_errors(ok.clone()).is_empty());
+    let src = ok.to_string();
+    assert!(src.contains("impl :: my_server :: FromRepresentation for VariantKey"));
+    assert!(src.contains("representation_deny_unknown_fields"));
+    assert!(src.contains("\"internal_sku\""));
+    assert!(src.contains("\"sku\""));
+    assert!(src.contains("type_name ()"));
+    assert!(src.contains("Default :: default"));
+    assert!(!src.contains("GraphQLType"));
+
+    // Invalid inputs still emit fallback `FromRepresentation` impl alongside errors.
+    for input in [
+        quote! { enum NotStruct { A } },
+        quote! { struct Tuple(String); },
+        quote! { struct Generic<T> { id: T } },
+    ] {
+        let out = representation(input);
+        let errs = collect_compile_errors(out.clone());
+        assert!(!errs.is_empty());
+        assert!(out.to_string().contains("FromRepresentation for"));
+    }
+
+    let dup_and_conflicts = collect_compile_errors(representation(quote! {
+        #[graphql(deny_unknown_fields = true, bogus)]
+        struct BadRep {
+            #[graphql(name = "same")]
+            first: String,
+            #[graphql(name = "same")]
+            second: String,
+            #[graphql(typename, name = "t", default)]
+            ty: String,
+            #[graphql(skip, name = "s", default = 1)]
+            skipped: i64,
+            #[graphql(typename, skip)]
+            both: String,
+        }
+    }));
+    let has = |needle: &str| dup_and_conflicts.iter().any(|(m, _)| m.contains(needle));
+    assert!(
+        has("`deny_unknown_fields` takes no value"),
+        "{dup_and_conflicts:?}"
+    );
+    assert!(has("unknown argument `bogus`"), "{dup_and_conflicts:?}");
+    assert!(has("already the GraphQL name"), "{dup_and_conflicts:?}");
+    assert!(has("`typename` always binds"), "{dup_and_conflicts:?}");
+    assert!(has("`typename` is always present"), "{dup_and_conflicts:?}");
+    assert!(has("`skip` fields are not read"), "{dup_and_conflicts:?}");
+    assert!(has("`skip` fields always use"), "{dup_and_conflicts:?}");
+    assert!(
+        has("`typename` and `skip` cannot be combined"),
+        "{dup_and_conflicts:?}"
+    );
+}
+
+#[test]
+fn rep_param_expands_for_single_batch_and_entity_key_sites() {
+    let single = crate::entity(
+        quote!(ProductVariant),
+        quote! {
+            fn resolve(#[rep] key: VariantKey, raw: Representation) -> Value {
+                let _ = (key, raw);
+                Value::Null
+            }
+        },
+    );
+    let single_src = single.to_string();
+    assert!(!single_src.contains("compile_error"), "{single_src}");
+    assert!(
+        single_src.contains("FromRepresentation > :: from_representation"),
+        "{single_src}"
+    );
+
+    let batch = crate::entity(
+        quote!(ProductVariant, batch),
+        quote! {
+            async fn resolve_batch(#[rep] keys: Vec<VariantKey>) -> Vec<Value> {
+                let _ = keys;
+                Vec::new()
+            }
+        },
+    );
+    let batch_src = batch.to_string();
+    assert!(!batch_src.contains("compile_error"), "{batch_src}");
+    assert!(
+        batch_src.contains(". entity_batch_typed (\"ProductVariant\""),
+        "{batch_src}"
+    );
+
+    let key_fn = crate::entity_key(
+        quote!(ProductVariant, loader = VariantLoader),
+        quote! {
+            fn to_key(#[rep] key: VariantKey) -> Option<String> {
+                Some(key.sku)
+            }
+        },
+    );
+    let key_src = key_fn.to_string();
+    assert!(!key_src.contains("compile_error"), "{key_src}");
+    assert!(key_src.contains("entity_loader_try_with_key"), "{key_src}");
+    assert!(
+        key_src.contains("FromRepresentation > :: from_representation"),
+        "{key_src}"
+    );
+    assert!(key_src.contains("ok_or_else"), "{key_src}");
+
+    // Misuse diagnostics.
+    let bad_query = collect_compile_errors(crate::query(
+        quote!(),
+        quote! { fn q(#[rep] key: VariantKey) -> i32 { 0 } },
+    ));
+    assert!(
+        bad_query
+            .iter()
+            .any(|(m, _)| m.contains("only available in #[entity]")),
+        "{bad_query:?}"
     );
 }
