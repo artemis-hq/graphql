@@ -28,4 +28,8 @@ telemetry dependencies.
 - Error status and event recording, and guaranteed span closure on request,
   subscription, or field cancellation.
 
+Part of [Artemis](https://github.com/artemis-hq/graphql), a Rust GraphQL
+stack for federation subgraphs. See the
+[OpenTelemetry tracing guide](https://github.com/artemis-hq/graphql/blob/main/docs/opentelemetry.md).
+
 Artemis is at `0.2.0` (`0.x`): breaking API changes may still occur in minor releases.

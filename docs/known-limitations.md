@@ -71,12 +71,16 @@ repository rather than run as published. Read them with this page in mind.
   (object field arguments), and `OBJECT` locations only (#18). On root
   subscription fields they wrap the per-event resolver, not the subscribe
   (source-stream) resolver.
-- `artemis-schema-first` checks names, `@key` fields, argument types, and
-  `SimpleObject` / `InputObject` / `Enum` definitions syntactically against
-  the SDL at compile time (nested `@key` fields are checked only at the top
-  level, and nullability is checked leniently); full semantic verification
-  runs at startup in `ServerBuilder::build`. With no schema configured,
-  nothing is checked at compile time (#24).
+- `artemis-schema-first` checks names, `@key` fields, argument and return
+  types, all six derives (`SimpleObject`, `InputObject`, `Enum`, `Scalar`,
+  `Union`, `Interface`), and — via zero-cost `const` assertions — user-defined
+  Rust types, custom scalars, and input/output direction against the SDL at
+  compile time (unless opted out with `#[graphql(unchecked)]` or wildcard
+  `Value`). Nested `@key` fields are checked only at the top level,
+  nullability is checked leniently in some positions, and missing-resolver /
+  full semantic verification runs at startup in `ServerBuilder::build`. With
+  no schema configured, nothing is checked against an SDL at compile time
+  (#24).
 - `artemis-codegenerator` does not reflect directives other than
   federation's, `@deprecated` and `@oneOf` in generated code. It does not
   check types replaced with `map_type`, and its output is rustfmt-like, not
@@ -190,7 +194,7 @@ repository rather than run as published. Read them with this page in mind.
   only a targeted test), or invalid and cyclic generated documents (#43,
   #44).
 - **CI uses the latest stable Rust.** The trybuild `.stderr` snapshots were
-  recorded with 1.100.0, so a newer compiler can change them (#24, #26).
+  recorded with 1.101.0, so a newer compiler can change them (#24, #26, #223).
   The minimum supported Rust version is checked separately (see the
   [README](../README.md#minimum-supported-rust-version)).
 - **The benchmarks only compile in CI. They are never run there.** Every

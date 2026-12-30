@@ -47,7 +47,7 @@ lock it already holds (`NoSelfDeadlock`), that no waker is dropped inside the
 critical section (`NoWakerDropUnderLock`), and that every call returns
 (`CallsReturn`). `WakerDropPlantDropLocked.cfg` drops the waker before
 unlocking and must violate `NoSelfDeadlock`; run it with
-`npx --yes tla@0.0.11 -deadlock -config WakerDropPlantDropLocked.cfg WakerDrop.tla`.
+`npx --yes tla@0.0.37 -deadlock -config WakerDropPlantDropLocked.cfg WakerDrop.tla`.
 
 `ChunkedDispatch.tla` covers `dispatch_chunked()`, `MultiGroupState::poll_with()`,
 `run_chunk_group()`, and `poll_group_slots()` across two chunk groups (5 chunks:
@@ -77,7 +77,7 @@ checked (`UserCodeRunsAfterMoveOut`), as is `Multi` draining some siblings and
 putting the rest back. `LoadManyFuturePlantDrainInPlace.cfg` drains before
 moving out and must violate `UserPanicMarksCompleted`, `PendingHasEntries` and
 `UserCodeRunsAfterMoveOut`; run it from `spec/` with
-`npx --yes tla@0.0.15 -continue -config LoadManyFuturePlantDrainInPlace.cfg LoadManyFuture.tla`.
+`npx --yes tla@0.0.37 -continue -config LoadManyFuturePlantDrainInPlace.cfg LoadManyFuture.tla`.
 Regression tests for the historical batch,
 waiter, chunked-dispatch, and load-many violations are in
 `tests/suite/implicit_states.rs`.
@@ -139,7 +139,7 @@ Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched by `npx`
 
 ```bash
 for spec in KeyCache BatchWaiters WakerDrop ChunkedDispatch BatchTable LoadManyFuture WaveDispatch PendingQueue RunDriver; do
-  npx --yes tla@0.0.15 -continue crates/artemis-dataloader/spec/$spec.tla \
+  npx --yes tla@0.0.37 -continue crates/artemis-dataloader/spec/$spec.tla \
     | grep -E "(is|was) violated" | sort | uniq -c
 done
 ```

@@ -39,7 +39,7 @@ TLA+ specifications for the state machines in `artemis-parser`.
   parsing finishes.
 
 Historical pre-refactor models are preserved in git history. Regression tests
-live in `tests/parser/implicit_states.rs` and `tests/parser/error_budget.rs`
+live in `tests/parser/implicit_states.rs` and `tests/error_budget.rs`
 (allocation counts, so deterministic).
 
 ## Run them
@@ -48,9 +48,9 @@ Needs Node only. The checker (`tla`, a TLC reimplementation) is fetched by `npx`
 
 ```bash
 cd crates/artemis-parser/spec
-npx --yes tla@0.0.11 -continue TokenStream.tla -config TokenStream.cfg \
+npx --yes tla@0.0.37 -continue TokenStream.tla -config TokenStream.cfg \
   | grep "is violated" | sort | uniq -c
-npx --yes tla@0.0.11 -continue TokenStream.tla -config TokenStreamCallSites.cfg \
+npx --yes tla@0.0.37 -continue TokenStream.tla -config TokenStreamCallSites.cfg \
   | grep "is violated" | sort | uniq -c
 ```
 
@@ -61,7 +61,7 @@ one shortest trace per violation and fails on any unreachable probe; plain
 ```bash
 cd crates/artemis-parser/spec
 for spec in Diagnostics StringScan Nesting; do
-  npx --yes tla@0.0.11 -continue $spec.tla | grep "is violated" | sort | uniq -c
+  npx --yes tla@0.0.37 -continue $spec.tla | grep "is violated" | sort | uniq -c
 done
 ```
 
@@ -91,8 +91,8 @@ must appear.
 `Diagnostics.tla`, `StringScan.tla`, `Nesting.tla`:
 
 - anything new pushes to the error list without going through `Diagnostics`
-  (in the parser: `Parser::raise`, which also re-syncs the lexer's `report`
-  flag), or a lexer error path builds a `ParseError` without `Lexer::error`;
+  (in the parser: `Parser::raise` / `Parser::record_error`), or a lexer error
+  path builds a `ParseError` without `Lexer::error_if`;
 - `diagnostics::on_raise`, `string_scan_transition`, `StringScan::builds`, or
   `Parser::enter_nested` / `leave_nested` change, or a new escape / error
   kind is added to a string literal;
@@ -112,10 +112,9 @@ must appear.
 - Grammar-level recovery (`recover_until`, `recover_top_level`). These rely on
   `token_index()` moving only on `advance()`, which the model checks, but the
   recovery loops themselves are not modeled.
-- Errors whose message is formatted before `Diagnostics::raise` (most
-  `push_error` callers format eagerly). They allocate a message even when the
-  list is full, but never compute a `Location`, so the cost is linear.
-  `error_unexpected`, the most common one, returns early when the list is full.
+- `Parser::push_error_with` and `error_unexpected` check `Diagnostics::wants()`
+  before formatting their message, so saturated errors allocate nothing and
+  never compute a `SourceLocation`.
 - `parse_string_value`'s decode error is built before the cap check; it cannot
   happen for a token the lexer accepted.
 - The block string scanner accepts every `SourceCharacter` and can only fail

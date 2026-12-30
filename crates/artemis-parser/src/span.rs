@@ -204,6 +204,36 @@ impl fmt::Display for SourceLocation {
     }
 }
 
+/// Incremental line-boundary cursor shared by the lexer and parser so repeated
+/// [`SourceLocation`] lookups in source order resume from the previous line
+/// instead of rescanning from byte 0.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LineCursor {
+    line: usize,
+    line_start: usize,
+}
+
+impl LineCursor {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            line: 1,
+            line_start: 0,
+        }
+    }
+
+    /// Compute the 1-based [`SourceLocation`] of `byte_offset` within `source`,
+    /// updating the cursor to that line's start boundary.
+    #[inline]
+    pub(crate) fn location(&mut self, source: &str, byte_offset: usize) -> SourceLocation {
+        let (loc, line_start) =
+            SourceLocation::from_offset_since(source, byte_offset, self.line, self.line_start);
+        self.line = loc.line;
+        self.line_start = line_start;
+        loc
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::SourceLocation;
