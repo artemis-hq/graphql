@@ -16,10 +16,9 @@ use crate::check;
 use crate::diag::Errors;
 use crate::emit::{self, Callee, CratePath, lazy};
 use crate::forms::{
-    EntityAttrSite, EntityFlags, EntityFnError, EntityFnKind, EntityItemError, EntityItemKind,
-    EntityKeyError, EntitySym, EntityType, MarkerSym, NameRule, Naming, NamingError, Pos1,
-    StreamError, decide_entity_fn, decide_entity_item, decide_entity_key, decide_naming,
-    decide_stream,
+    EntityAttrSite, EntityFnError, EntityFnKind, EntityItemError, EntityItemKind, EntityKeyError,
+    EntityOpts, EntitySym, EntityType, MarkerSym, NameRule, Naming, NamingError, Pos1, StreamError,
+    decide_entity_fn, decide_entity_item, decide_entity_key, decide_naming, decide_stream,
 };
 use crate::func::{self, Func, ReceiverMode, Role, Site, StrippedHelper};
 use crate::names::to_camel_case_owned;
@@ -395,21 +394,18 @@ fn entity_fn_target(
         &["loader", "loader_name", "key"]
     };
     args.check(Marker::Entity.attr(), allowed, 2)?;
-    let loader = args.get("loader").is_some();
-    let loader_name = args.get("loader_name").is_some();
-    let key = args.get("key").is_some();
+    let loader = args.get("loader").map(|_| ());
+    let loader_name = args.get("loader_name").map(|_| ());
+    let key = args.get("key").map(|_| ());
     let key_span = |k: &str| args.get(k).map_or_else(Span::call_site, |n| n.key.span());
     let (sym_buf, sym_len) = EntitySym::collect::<2>(&args.positional);
     let syms = &sym_buf[..sym_len];
-    let decided = decide_entity_fn(
-        syms,
-        EntityFlags {
-            loader,
-            loader_name,
-            key,
-            default_type: cx.default_type.is_some(),
-        },
-    );
+    let opts = EntityOpts {
+        loader,
+        loader_name,
+        key,
+    };
+    let decided = decide_entity_fn(syms, &opts, cx.default_type.is_some());
     let (ty_from, kind) = match decided {
         Ok(d) => d,
         Err(err) => {
@@ -418,7 +414,7 @@ fn entity_fn_target(
                     .flag("from_representation")
                     .unwrap_or_else(Span::call_site),
                 EntityFnError::LoaderOnFn => {
-                    if loader {
+                    if loader.is_some() {
                         key_span("loader")
                     } else {
                         key_span("loader_name")
@@ -478,8 +474,8 @@ fn entity_key_target(
     let first = args.positional.first();
     let (sym_buf, sym_len) = EntitySym::collect::<1>(&args.positional);
     let syms = &sym_buf[..sym_len];
-    let ty_from = match decide_entity_key(syms, loader.is_some(), cx.default_type.is_some()) {
-        Ok(t) => t,
+    let (ty_from, loader) = match decide_entity_key(syms, loader, cx.default_type.is_some()) {
+        Ok(d) => d,
         Err(err) => {
             let span = match err {
                 EntityKeyError::Form => first.map_or_else(Span::call_site, Positional::span),
@@ -502,7 +498,7 @@ fn entity_key_target(
         ty_span: ty.span(),
         ty: ty.to_string(),
         mode: EntityMode::LoaderKey {
-            loader: loader.expect("decided from `loader`"),
+            loader,
             name: loader_name,
         },
     })
@@ -543,12 +539,12 @@ fn item_entity_target(
     let syms = &sym_buf[..sym_len];
     let (ty_from, kind) = match decide_entity_item(
         syms,
-        EntityFlags {
-            loader: loader.is_some(),
-            loader_name: loader_name.is_some(),
-            key: keys.is_some(),
-            default_type: cx.default_type.is_some(),
+        EntityOpts {
+            loader,
+            loader_name,
+            key: keys,
         },
+        cx.default_type.is_some(),
     ) {
         Ok(d) => d,
         Err(err) => {
@@ -586,11 +582,9 @@ fn item_entity_target(
         EntityType::Default => cx.default_type.as_ref().expect("decided from the default"),
     };
     let mode = match kind {
-        EntityItemKind::Loader => EntityMode::LoaderDirect {
-            loader: loader.expect("decided from `loader`"),
-            name: loader_name,
-            keys: keys.expect("decided from `key`"),
-        },
+        EntityItemKind::Loader { loader, name, keys } => {
+            EntityMode::LoaderDirect { loader, name, keys }
+        }
         EntityItemKind::FromRepresentation => EntityMode::FromRepresentation,
     };
     Ok(Target::Entity {

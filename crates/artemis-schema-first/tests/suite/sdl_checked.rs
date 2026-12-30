@@ -229,14 +229,10 @@ fn checked_declarative_and_batch_entities_compile_and_run() {
         .register(CheckedEntities)
         .build()
         .unwrap();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    let res = rt
-        .block_on(server.execute(Request::new(
-            r#"{ _entities(representations: [{ __typename: "Book", id: "b1" }, { __typename: "Author", id: "a1" }]) { ... on Book { title } ... on Author { name } } }"#,
-        )))
-        .to_json_string();
+    let res = crate::block_on(server.execute(Request::new(
+        r#"{ _entities(representations: [{ __typename: "Book", id: "b1" }, { __typename: "Author", id: "a1" }]) { ... on Book { title } ... on Author { name } } }"#,
+    )))
+    .to_json_string();
     assert_eq!(
         res,
         r#"{"data":{"_entities":[{"title":"Loaded"},{"name":"Octavia"}]}}"#
@@ -260,11 +256,10 @@ fn checked_declarative_and_batch_entities_compile_and_run() {
         .register(CheckedKeyProjection)
         .build()
         .unwrap();
-    let res2 = rt
-        .block_on(server2.execute(Request::new(
-            r#"{ _entities(representations: [{ __typename: "Book", id: "b2" }, { __typename: "Author", id: "a2" }]) { ... on Book { title } ... on Author { id } } }"#,
-        )))
-        .to_json_string();
+    let res2 = crate::block_on(server2.execute(Request::new(
+        r#"{ _entities(representations: [{ __typename: "Book", id: "b2" }, { __typename: "Author", id: "a2" }]) { ... on Book { title } ... on Author { id } } }"#,
+    )))
+    .to_json_string();
     assert_eq!(
         res2,
         r#"{"data":{"_entities":[{"title":"Loaded"},{"id":"a2"}]}}"#
@@ -284,13 +279,7 @@ fn checked_code_serves_the_schema() {
         .register((Library, register_author_ref))
         .build()
         .unwrap();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    let run = |q: &str| {
-        rt.block_on(server.execute(Request::new(q)))
-            .to_json_string()
-    };
+    let run = |q: &str| crate::block_on(server.execute(Request::new(q))).to_json_string();
     assert_eq!(
         run(
             r#"{ book(id: "b1") { title author { name } } books(genre: POETRY) { id } count titles rating(id: "b1") }"#
@@ -432,13 +421,7 @@ fn id_and_u32_work_across_all_checked_macro_positions() {
         .register(IdAndIntResolvers)
         .build()
         .unwrap();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    let run = |q: &str| {
-        rt.block_on(server.execute(Request::new(q)))
-            .to_json_string()
-    };
+    let run = |q: &str| crate::block_on(server.execute(Request::new(q))).to_json_string();
     assert_eq!(
         run(r#"{ book(id: "b1") { id author { id name } } count rating(id: "b1") }"#),
         r#"{"data":{"book":{"id":"b1","author":{"id":"b1","name":"FromId"}},"count":42,"rating":4.5}}"#
@@ -759,13 +742,7 @@ mod typed_union_interface {
             .build()
             .expect("valid schema-first server with Union and Interface");
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let run = |q: &str| {
-            rt.block_on(server.execute(Request::new(q)))
-                .to_json_string()
-        };
+        let run = |q: &str| crate::block_on(server.execute(Request::new(q))).to_json_string();
 
         // Union query with `__typename`, inline fragments, custom scalars, and nested resolver.
         assert_eq!(
@@ -857,14 +834,10 @@ mod self_references {
             })
             .build()
             .unwrap();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let res = rt
-            .block_on(server.execute(Request::new(
-                "{ root { name parent { name } children { name } } }",
-            )))
-            .to_json_string();
+        let res = crate::block_on(server.execute(Request::new(
+            "{ root { name parent { name } children { name } } }",
+        )))
+        .to_json_string();
         assert_eq!(
             res,
             r#"{"data":{"root":{"name":"root","parent":null,"children":[{"name":"leaf"}]}}}"#
@@ -951,9 +924,6 @@ mod typed_rep_sdl_checked {
 
     #[test]
     fn rep_param_works_with_compile_time_sdl_checks() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
         let build_with =
             |reg: fn(artemis_server::ServerBuilder) -> artemis_server::ServerBuilder| {
                 let mut b = Server::builder()
@@ -976,22 +946,20 @@ mod typed_rep_sdl_checked {
             };
 
         let s1 = build_with(|b| b.register(RepEntities));
-        let r1 = rt
-            .block_on(s1.execute(Request::new(
-                r#"{ _entities(representations: [{ __typename: "Book", id: "b1" }, { __typename: "Author", id: "a1" }]) { ... on Book { title } ... on Author { name } } }"#,
-            )))
-            .to_json_string();
+        let r1 = crate::block_on(s1.execute(Request::new(
+            r#"{ _entities(representations: [{ __typename: "Book", id: "b1" }, { __typename: "Author", id: "a1" }]) { ... on Book { title } ... on Author { name } } }"#,
+        )))
+        .to_json_string();
         assert_eq!(
             r1,
             r#"{"data":{"_entities":[{"title":"TypedBook"},{"name":"Author a1"}]}}"#
         );
 
         let s2 = build_with(|b| b.register(RepBatchEntities));
-        let r2 = rt
-            .block_on(s2.execute(Request::new(
-                r#"{ _entities(representations: [{ __typename: "Book", id: "b2" }, { __typename: "Author", id: "a2" }]) { ... on Book { title } ... on Author { name } } }"#,
-            )))
-            .to_json_string();
+        let r2 = crate::block_on(s2.execute(Request::new(
+            r#"{ _entities(representations: [{ __typename: "Book", id: "b2" }, { __typename: "Author", id: "a2" }]) { ... on Book { title } ... on Author { name } } }"#,
+        )))
+        .to_json_string();
         assert_eq!(
             r2,
             r#"{"data":{"_entities":[{"title":"BatchTypedBook"},{"name":"SingleTypedAuthor"}]}}"#

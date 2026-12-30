@@ -122,20 +122,17 @@ fn server() -> Server {
 
 /// Every response of a subscription, as JSON; a request error as `Err`.
 fn events(server: &Server, request: Request) -> Result<Vec<String>, String> {
-    tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let mut stream = server
-                .subscribe(request)
-                .await
-                .map_err(|e| e.to_json_string())?;
-            let mut out = Vec::new();
-            while let Some(response) = stream.next().await {
-                out.push(response.to_json_string());
-            }
-            Ok(out)
-        })
+    crate::block_on(async {
+        let mut stream = server
+            .subscribe(request)
+            .await
+            .map_err(|e| e.to_json_string())?;
+        let mut out = Vec::new();
+        while let Some(response) = stream.next().await {
+            out.push(response.to_json_string());
+        }
+        Ok(out)
+    })
 }
 
 fn subscribe(server: &Server, query: &str) -> Result<Vec<String>, String> {

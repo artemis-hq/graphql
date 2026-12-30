@@ -8,9 +8,7 @@ mod types;
 use crate::arena::Sym;
 use crate::config::Layout;
 use crate::paths::{Paths, Rt};
-use crate::plan::{
-    DefaultExpr, FieldItem, FieldValueKind, KeyShape, Plan, SdlEmbed, StructKind, TraitKind,
-};
+use crate::plan::{FieldItem, KeyShape, Plan, SdlEmbed, TraitKind};
 use crate::writer::Code;
 
 /// Lints the generated module allows: each fires (or not) depending on
@@ -110,256 +108,21 @@ fn estimate_capacity(plan: &Plan<'_>) -> usize {
     est.max(16 * 1024)
 }
 
-/// Pre-mark every [`Rt`] item that [`Emitter::body`] will emit so the header
-/// (`use` lines) and body can be written directly into a single `Code` buffer
-/// in one pass without a second allocation or multi-megabyte `insert_str` shift.
-fn premark_paths(plan: &Plan<'_>) {
-    let p = &plan.paths;
-    // Always emitted by `resolvers`: `umbrella`, `register_schema`, `register`.
-    p.mark(Rt::Send);
-    p.mark(Rt::Sync);
-    p.mark(Rt::ServerBuilder);
-    p.mark(Rt::Registration);
-
-    premark_type_paths(plan);
-    premark_key_and_arg_paths(plan);
-    premark_trait_paths(plan);
-}
-
-fn premark_type_paths(plan: &Plan<'_>) {
-    let p = &plan.paths;
-    if !plan.enums.is_empty() {
-        for rt in [
-            Rt::Value,
-            Rt::Error,
-            Rt::FromValue,
-            Rt::Result,
-            Rt::EnumValue,
-            Rt::UnknownEnumValue,
-            Rt::IntoValue,
-            Rt::AsFieldValue,
-            Rt::ObjectField,
-            Rt::TakeFieldValue,
-        ] {
-            p.mark(rt);
-        }
-    }
-    premark_input_paths(plan);
-    premark_object_and_abstract_paths(plan);
-}
-
-fn premark_input_paths(plan: &Plan<'_>) {
-    let p = &plan.paths;
-    let (mut any_value_default, mut any_one_of) = (false, false);
-    for s in &plan.inputs {
-        for rt in [
-            Rt::Value,
-            Rt::IntoValue,
-            Rt::FromValue,
-            Rt::Result,
-            Rt::Error,
-            Rt::InputObject,
-        ] {
-            p.mark(rt);
-        }
-        let fields = plan.fields(s.fields);
-        match s.kind {
-            StructKind::OneOfInput => {
-                any_one_of = true;
-                if !fields.is_empty() {
-                    p.mark(Rt::InputField);
-                }
-            }
-            StructKind::Input => {
-                for f in fields {
-                    match f.default {
-                        Some(DefaultExpr::Typed(_)) => p.mark(Rt::InputFieldOrElse),
-                        Some(DefaultExpr::Value(_)) => any_value_default = true,
-                        None => p.mark(Rt::InputField),
-                    }
-                }
-            }
-            StructKind::Object { .. } => unreachable!("plan.inputs holds only input structs"),
-        }
-        if s.boxed {
-            p.mark(Rt::Box);
-        }
-    }
-    if any_value_default {
-        for rt in [
-            Rt::OrderedMap,
-            Rt::String,
-            Rt::Value,
-            Rt::Error,
-            Rt::FromValue,
-            Rt::Result,
-            Rt::Codes,
-        ] {
-            p.mark(rt);
-        }
-    }
-    if any_one_of {
-        p.mark(Rt::Error);
-        p.mark(Rt::Codes);
-    }
-}
-
-fn premark_object_and_abstract_paths(plan: &Plan<'_>) {
-    let p = &plan.paths;
-    let has_clone = plan.derives.iter().any(|d| d == "Clone");
-    for s in &plan.objects {
-        for rt in [
-            Rt::Value,
-            Rt::IntoValue,
-            Rt::FromValue,
-            Rt::Result,
-            Rt::Error,
-            Rt::TypedObject,
-            Rt::ObjectField,
-            Rt::AsFieldValue,
-            Rt::OrderedMap,
-            Rt::String,
-            Rt::Option,
-            Rt::Arc,
-            Rt::Any,
-            Rt::InputObject,
-        ] {
-            p.mark(rt);
-        }
-        let fields = plan.fields(s.fields);
-        if !fields.is_empty() {
-            p.mark(if has_clone {
-                Rt::InputField
-            } else {
-                Rt::ObjectFieldHelper
-            });
-        }
-        for f in fields {
-            if !f.extra_doc
-                && matches!(
-                    f.value_kind,
-                    FieldValueKind::AsAndTake | FieldValueKind::CloneAsTake
-                )
-            {
-                p.mark(Rt::TakeFieldValue);
-            }
-        }
-        if s.boxed {
-            p.mark(Rt::Box);
-        }
-    }
-
-    if !plan.abstracts.is_empty() {
-        for rt in [
-            Rt::Value,
-            Rt::IntoValue,
-            Rt::FromValue,
-            Rt::Result,
-            Rt::Error,
-            Rt::InputObject,
-            Rt::Option,
-            Rt::AsFieldValue,
-            Rt::ObjectField,
-        ] {
-            p.mark(rt);
-        }
-        if plan.abstracts.iter().any(|a| a.boxed) {
-            p.mark(Rt::Box);
-        }
-    }
-}
-
-fn premark_key_and_arg_paths(plan: &Plan<'_>) {
-    let p = &plan.paths;
-    if !plan.keys.is_empty() {
-        for rt in [
-            Rt::OrderedMap,
-            Rt::String,
-            Rt::Value,
-            Rt::Error,
-            Rt::FromValue,
-            Rt::Result,
-            Rt::Codes,
-        ] {
-            p.mark(rt);
-        }
-        for k in &plan.keys {
-            if k.top_level {
-                p.mark(Rt::Representation);
-            } else if matches!(k.shape, KeyShape::Struct(_)) {
-                p.mark(Rt::InputObject);
-            }
-        }
-    }
-
-    if !plan.args.is_empty() {
-        p.mark(Rt::Ctx);
-        p.mark(Rt::Result);
-        p.mark(Rt::Error);
-    }
-}
-
-fn premark_trait_paths(plan: &Plan<'_>) {
-    let p = &plan.paths;
-    if plan.traits.is_empty() {
-        return;
-    }
-    p.mark(Rt::Arc);
-    for t in &plan.traits {
-        match &t.kind {
-            TraitKind::Fields { methods, .. } => {
-                for m in plan.methods(*methods) {
-                    p.mark(Rt::Ctx);
-                    p.mark(Rt::Result);
-                    p.mark(Rt::Error);
-                    if m.kind.is_stream() {
-                        p.mark(Rt::Stream);
-                        p.mark(Rt::StreamItem);
-                    }
-                    if m.is_async {
-                        p.mark(Rt::Future);
-                        if m.kind.is_stream() {
-                            p.mark(Rt::AsyncStreamResolver);
-                            p.mark(Rt::IntoEvent);
-                        } else {
-                            p.mark(Rt::AsyncFieldResolver);
-                        }
-                    }
-                    if let Some(e) = m.kind.event() {
-                        p.mark(Rt::FromValue);
-                        if e.is_async {
-                            p.mark(Rt::Future);
-                            p.mark(Rt::AsyncFieldResolver);
-                        }
-                    }
-                }
-            }
-            TraitKind::Entity {
-                is_async,
-                representation,
-                ..
-            } => {
-                p.mark(Rt::EntityCtx);
-                p.mark(Rt::Result);
-                p.mark(Rt::Error);
-                if *representation || *is_async {
-                    p.mark(Rt::Representation);
-                }
-                if *is_async {
-                    p.mark(Rt::Future);
-                    p.mark(Rt::AsyncEntityResolver);
-                }
-            }
-        }
-    }
-}
-
 pub(crate) fn emit(plan: &Plan<'_>, frame: &Frame<'_>) -> String {
-    premark_paths(plan);
-    #[cfg(debug_assertions)]
-    let marked_before = plan.paths.used_bits();
+    // Emit the body first into its own buffer so every `Paths::get(Rt::*)` call
+    // records itself on the fly, then write the header and `use` lines before it.
+    let mut body = Code::with_capacity(estimate_capacity(plan));
+    if frame.module.is_some() {
+        body.indent();
+    }
+    let mut e = Emitter::new(plan);
+    e.body(&mut body);
+    if frame.module.is_some() {
+        body.dedent();
+    }
+    let body_text = body.finish();
 
-    let mut out = Code::with_capacity(estimate_capacity(plan));
+    let mut out = Code::with_capacity(body_text.len() + 2048);
     out.line_fmt(format_args!(
         "// @generated by artemis-codegenerator {}. Do not edit: change the schema or the",
         env!("CARGO_PKG_VERSION")
@@ -414,19 +177,10 @@ pub(crate) fn emit(plan: &Plan<'_>, frame: &Frame<'_>) -> String {
         use_line(&mut out, &u);
     }
     out.line("");
-
-    let mut e = Emitter::new(plan);
-    e.body(&mut out);
-
+    out.push(&body_text);
     if frame.module.is_some() {
         out.close("}");
     }
-    #[cfg(debug_assertions)]
-    debug_assert_eq!(
-        marked_before,
-        plan.paths.used_bits(),
-        "premark_paths diverged from Emitter::body"
-    );
     out.finish()
 }
 

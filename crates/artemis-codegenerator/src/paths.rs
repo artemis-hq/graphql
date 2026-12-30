@@ -194,14 +194,10 @@ impl Paths {
     }
 
     /// Record that `rt` will be used by the emitter.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn mark(&self, rt: Rt) {
         self.used.set(self.used.get() | (1u64 << (rt as usize)));
-    }
-
-    #[cfg(debug_assertions)]
-    pub(crate) fn used_bits(&self) -> u64 {
-        self.used.get()
     }
 
     /// The `use` lines for the short names used.

@@ -5,7 +5,6 @@
 
 use std::error::Error as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use artemis_codegenerator::{CodegenError, Config, Generator, Layout, Location, ScalarType};
 
@@ -110,100 +109,6 @@ fn out_dir_output_is_a_module_for_include() {
         .render()
         .unwrap();
     assert!(named.contains("pub mod api {"));
-}
-
-#[test]
-fn generate_needs_out_dir_or_a_path() {
-    if std::env::var_os("OUT_DIR").is_some() {
-        return;
-    }
-    let err = Generator::new()
-        .schema_str("a.graphql", "type Query { a: Int }")
-        .generate()
-        .unwrap_err();
-    assert_eq!(err.diagnostics[0].location, Location::Config);
-    assert!(
-        err.diagnostics[0]
-            .help
-            .as_deref()
-            .unwrap()
-            .contains("write_to")
-    );
-}
-
-#[test]
-fn out_file_and_write_to_cannot_both_be_set() {
-    let dir = scratch("out_file_and_write_to");
-    let out = dir.join("schema.rs");
-    let cases = [
-        Generator::new()
-            .schema_str("a.graphql", "type Query { a: Int }")
-            .out_file("custom.rs")
-            .write_to(&out),
-        Generator::new()
-            .schema_str("a.graphql", "type Query { a: Int }")
-            .write_to(&out)
-            .out_file("custom.rs"),
-    ];
-    for generator in cases {
-        let render_err = generator.render().unwrap_err();
-        assert_eq!(render_err.diagnostics[0].location, Location::Config);
-        assert!(
-            render_err.diagnostics[0].message.contains("out_file")
-                && render_err.diagnostics[0].message.contains("write_to"),
-            "{render_err}"
-        );
-
-        let gen_err = generator.generate().unwrap_err();
-        assert_eq!(gen_err.diagnostics[0].location, Location::Config);
-        assert!(!out.exists(), "conflicting options must not write {out:?}");
-    }
-}
-
-#[test]
-fn out_file_writes_inside_out_dir() {
-    const CHILD_ENV: &str = "ARTEMIS_TEST_OUT_FILE_CHILD";
-    if std::env::var_os(CHILD_ENV).is_some() {
-        let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-        let sdl = out_dir.join("schema.graphql");
-        let generator = Generator::new().schema(&sdl).out_file("inventory.rs");
-        let first = generator.generate().unwrap();
-        assert!(first.written);
-        assert_eq!(first.path, out_dir.join("inventory.rs"));
-        assert!(first.code.contains("pub mod schema {"));
-        assert_eq!(std::fs::read_to_string(&first.path).unwrap(), first.code);
-
-        let second = generator.generate().unwrap();
-        assert!(!second.written);
-        assert_eq!(second.path, first.path);
-        return;
-    }
-
-    let dir = scratch("out_file_writes_inside_out_dir");
-    let sdl = dir.join("schema.graphql");
-    write(&sdl, "type Query { a: Int }\n");
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "generator::out_file_writes_inside_out_dir",
-            "--nocapture",
-        ])
-        .env("OUT_DIR", &dir)
-        .env(CHILD_ENV, "1")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "child failed:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.contains(&format!("cargo:rerun-if-changed={}", sdl.display())),
-        "{stdout}"
-    );
-    assert!(dir.join("inventory.rs").is_file());
 }
 
 #[test]

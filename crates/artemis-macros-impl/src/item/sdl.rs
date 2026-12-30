@@ -522,14 +522,19 @@ fn check_entity_type<'a>(
         );
         return None;
     }
-    if !info.has_key {
-        errors.at(
-            ty_span,
-            format!("`{ty}` is not an entity: it has no `@key` directive in the schema"),
-        );
-        return None;
+    if info.has_key {
+        return Some(info);
     }
-    Some(info)
+    let message = if index.has_unresolvable_key(ty) {
+        format!(
+            "`{ty}` needs no reference resolver: all its `@key` directives are \
+             `resolvable: false`, so the router never resolves it in this subgraph"
+        )
+    } else {
+        format!("`{ty}` is not an entity: it has no `@key` directive in the schema")
+    };
+    errors.at(ty_span, message);
+    None
 }
 
 fn check_entity(ty: &str, ty_span: Span, mode: &EntityMode, f: &Func<'_>, ctx: &mut SdlCheck<'_>) {
@@ -1081,6 +1086,31 @@ mod tests {
             root_target(Root::Mutation, "m").coordinate(Some(&missing)),
             "Gone.m"
         );
+    }
+
+    /// A type whose keys are all `resolvable: false` does have a `@key`, so it
+    /// must not be reported as having none.
+    #[test]
+    fn check_entity_type_tells_unresolvable_keys_from_missing_keys() {
+        let schema = schema_from(
+            r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+               type Query { a: Int }
+               type Plain { id: ID! }
+               type Stub @key(fields: "id", resolvable: false) { id: ID! }
+               type Real @key(fields: "id") { id: ID! }"#,
+        );
+        for (ty, expected) in [
+            ("Plain", "it has no `@key` directive"),
+            ("Stub", "all its `@key` directives are `resolvable: false`"),
+            ("Real", ""),
+        ] {
+            let mut errors = Errors::default();
+            let info = check_entity_type(ty, Span::call_site(), &schema, &mut errors);
+            assert_eq!(info.is_some(), expected.is_empty(), "{ty}");
+            let msg = errors_text(&errors);
+            assert_eq!(msg.is_empty(), expected.is_empty(), "{ty}: {msg}");
+            assert!(msg.contains(expected), "{ty}: {msg}");
+        }
     }
 
     /// `check_sdl` leaves a returned stream to `misplaced_stream`, which must

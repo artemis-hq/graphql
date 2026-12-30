@@ -1,11 +1,13 @@
 ---------------------------- MODULE Options ------------------------------
 \* What the generator does with each `Config` option, per kind of type it
-\* names (src/plan.rs `validate_config`, `check_attribute_targets`,
+\* names (src/plan/ `validate_config`, `check_attribute_targets`,
 \* `check_field_type_targets`, `build`; src/config.rs), plus the explicit
 \* `Generator` output-target state machine (src/generator.rs `OutputTarget`,
-\* `OutputTargetEvent`, `OutputTarget::transition`). Pinned by
-\* `tests/suite/implicit_states.rs` (`options_agree_with_the_model`) and
-\* `generator::tests::output_target_transition_agrees_with_the_model`.
+\* `OutputTargetEvent`, `OutputTarget::transition`). Covered by
+\* `tests/suite/implicit_states.rs` (`config_options_reject_invalid_targets`,
+\* `config_options_later_replaces_earlier`,
+\* `output_target_conflict_is_order_independent_and_absorbing`) and
+\* `generator::tests::repeated_out_file_replaces_earlier_target`.
 \*
 \* Field modes (`resolver`, `resolver_async`, `property`) per field are the
 \* Classification model; here `resolver` stands for "an option on a field

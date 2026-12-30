@@ -34,11 +34,11 @@ lookups.
   markers that take `stream` stream (`StreamOnlyWhereItStreams`), no
   `name = "..."` key on naming attributes (`NoNameKey`), no key is given twice,
   no two variants share a name.
-- [`Params.tla`](Params.tla): parameter classification (`role` in
-  `src/func.rs`), site admission (`Site::admits`, including `&Representation`
+- [`Params.tla`](Params.tla): parameter classification (`classify_role` in
+  `src/func/`), site admission (`Site::admits`, including `&Representation`
   on `Site::EntityKey`), move/borrow tracking (`Uses::take`), registration
   constraints (`plan_registration` in `src/item/`), and receiver
-  classification (`decide_receiver` in `src/func.rs`, replacing dual
+  classification (`decide_receiver` in `src/func/`, replacing dual
   `receiver` + `parent_receiver` booleans with the 3-way `Receiver` enum:
   `None | SelfArc | Parent`), one row per site (resolver, subscribe resolver,
   list-stream resolver, single, batch and dataloader-backed entity) x
@@ -62,17 +62,17 @@ lookups.
   future, so `Role::Extract` never borrows), and `#[rep]` is only accepted in
   entity sites and always produces owned values (`TypedRepOnlyInEntity`,
   `TypedRepIsOwned`). Pinned by
-  `func::tests::classification_agrees_with_the_model` (6 x 2 x 9 x 18),
-  `func::tests::pairs_agree_with_the_model` (every pairwise row through the
-  real `parse`), and `func::tests::receiver_decision_table_agrees_with_the_model`
-  (all 72 receiver rows through both `decide_receiver` and `func::parse`).
+  the hostile cases in `func::tests` (`uses_rejects_move_conflicts_and_allows_repeated_borrows`,
+  `receiver_hostile_cases`, `local_context_wrapped_under_local_attr_is_rejected`,
+  `local_and_local_context_diagnostics`) and by the `artemis-schema-first` and
+  `artemis-code-first` suites and trybuild tests. No test enumerates every row.
 - [`ObjectAttrs.tla`](ObjectAttrs.tla): `#[object]` container & method
-  attribute classification (`ContainerMode`, `ModeFlag`, `decide_container`,
-  `decide_method`, `prepare_method`, and `ParamMetaTable` indexed by
-  `Param::input_idx` in `src/code_first/object.rs`), 3-way `Receiver`
+  attribute classification (`ContainerMode`, `ModeFlag`, `validate_container`,
+  `classify_method`, `prepare_method`, and `ParamMetaTable` indexed by
+  `Param::input_idx` in `src/code_first/object/`), 3-way `Receiver`
   consistency (`needs_arc_this` vs `emit_closure_arg`), mutually exclusive
   `ArgDefault` (`default` vs `default_sdl` in `src/meta.rs`,
-  `src/code_first/object.rs`, `src/derive/interface.rs`), `InputObject`
+  `src/code_first/object/`, `src/derive/interface.rs`), `InputObject`
   `FieldDefault` (`default` / `default = <expr>` / `default_sdl` + `skip`
   key-span tracking in `src/derive/input_object.rs`), and internal
   deprecation tracking in `Directives::add_rust_deprecated` + site-specific
@@ -100,15 +100,14 @@ lookups.
   reports on the `default` key span (`InputSkipRejectsDefaultOnKeySpan`),
   and at most one `@deprecated` directive is added (`AtMostOneDeprecation`).
   Pinned by `derive::tests::input_object_field_default_table_agrees_with_model`
-  (32 rows), `code_first::object::tests::container_mode_table_agrees_with_model`
-  (80 rows + flag commutativity), and
-  `func::tests::receiver_decision_table_agrees_with_the_model` (72 rows),
+  (32 rows), `code_first::object::tests::conflicting_object_modes_are_order_independent`,
+  and `func::tests::receiver_hostile_cases`,
   alongside `code_first::object::tests`, `meta::tests`, and
   `crates/artemis-code-first/tests/ui/implicit_states.rs`.
 - [`SchemaIndex.tla`](SchemaIndex.tla): root-operation resolution during
   `SchemaIndex` construction (`RootState`, `RootEvent`, `ExtRoot`,
   `ExplicitRoot`, `PrimaryRootSlot`, `RootSlot`, `PrimaryRoot`, `ResolvedRoot`,
-  `SchemaIndexBuilder` in `src/sdl.rs`, and `resolve_sdl_field` in
+  `SchemaIndexBuilder` in `src/sdl/`, and `resolve_sdl_field` in
   `src/item/sdl.rs`). Models the explicit 2-state machine
   (`Implicit { declared: [ExtRoot; 3] }` / `Explicit { declared: [ExplicitRoot; 3] }`;
   the model's `Resolved` is the slots returned by `RootState::finish`, which
@@ -141,15 +140,14 @@ lookups.
   `DuplicateExtMutClassified`); and, like `artemis-core`, roots of every
   `schema { ... }` after the first never bind (`RepeatedSchemaIgnored`).
   Pinned by
-  `sdl::tests::root_state_transition_table_agrees_with_model`,
-  `sdl::tests::schema_index_duplicate_roots_keep_first_wins_and_record_duplicate`,
-  `sdl::tests::schema_index_order_independence_agrees_with_model`,
-  `sdl::tests::schema_index_definition_wins_over_earlier_mismatched_extension`,
-  `sdl::tests::schema_index_ignores_roots_of_a_repeated_schema_definition`,
+  `sdl::index::tests::schema_index_duplicate_roots_keep_first_wins_and_record_duplicate`,
+  `sdl::index::tests::schema_index_order_independence`,
+  `sdl::index::tests::schema_index_definition_wins_over_earlier_mismatched_extension`,
+  `sdl::index::tests::schema_index_ignores_roots_of_a_repeated_schema_definition`,
   `item::sdl::tests::resolve_sdl_field_*`, and
   `item::sdl::tests::unresolved_root_diagnostics_say_why`.
 - [`SchemaSource.tla`](SchemaSource.tla): where a macro gets its schema
-  and how long it believes it. `decide_source` (`src/sdl.rs`) over the
+  and how long it believes it. `decide_source` (`src/sdl/`) over the
   origin (`schema = ..` or `[package.metadata.artemis]`),
   `CARGO_MANIFEST_DIR` and what Cargo.toml says; the per-process caches
   of the Cargo.toml config and of parsed SDL (both stamped with mtime and
@@ -163,7 +161,7 @@ lookups.
   IDE's expansion (`IdeUpToDate`).
 - [`MacroSdlCache.tla`](MacroSdlCache.tla): concurrency and filesystem
   staleness lifecycle of the two process-global proc-macro caches in
-  `src/sdl.rs` (`CONFIG` / `crate_schema_with` and `CACHE` /
+  `src/sdl/` (`CONFIG` / `crate_schema_with` and `CACHE` /
   `load_cached_with`), driven by three pure `const fn` tables
   (`check_cached_hit`, `verify_read_stamp`, `transition_slot`), an explicit
   `SlotState<S, V>` (`Empty | Ready { stamp, value }`) paired with monotonic
@@ -181,7 +179,7 @@ lookups.
   `NoFalseHitOnMissingOrUnreadable` (missing/unreadable files never get a
   hit), and `NoStaleEntryRetainedOnError` (errors evict the observed stale
   `Ready` slot without clobbering newer concurrent commits). Covered by the
-  concurrency/TOCTOU/sentinel/error/poison/eviction tests in `sdl::tests`.
+  concurrency/TOCTOU/sentinel/error/poison/eviction tests in `sdl::cache::tests`.
 - [`Expansion.tla`](Expansion.tla): what one invocation reports and emits
   when something is wrong, per kind (free function, `#[resolvers]` method,
   the six unified derives in `src/derive/*.rs`, and code-first `#[object]`
@@ -210,7 +208,7 @@ lookups.
   `HintOneValueOnlyForSingles`, `HintSpecificWhenKnown`) and adds no second
   error (`HintOneErrorOnSubscriptionRoot`). A third table, `derive_recovery`,
   covers the unified derive sub-lifecycles across `src/derive/*.rs`: `Scalar`
-  coercer pairing (`decide_scalar_coercer`) and unconditional built-in scalar
+  coercer pairing (`transition_coercer`, `finalize_coercer`) and unconditional built-in scalar
   rejection without early returns (`DeriveBuiltinScalarAlwaysRejected`,
   `DeriveScalarCoercerPairingAlwaysReported`), `SimpleObject` / `InputObject`
   non-named field recovery into `load_schema_source` / `sdl_type`
@@ -252,7 +250,7 @@ lookups.
   failing lookup and the single wave at run time.
 
 Historical pre-refactor models are preserved in git history. Regression tests
-covering the original violations live in `sdl::tests`, `derive::tests`,
+covering the original violations live in `sdl::{index,cache}::tests`, `derive::tests`,
 `crates/artemis-schema-first/tests/ui/implicit_states.rs`, and
 `crates/artemis-code-first/tests/ui/implicit_states.rs`.
 
@@ -285,14 +283,14 @@ in seconds.
   `split_stream` / `target` (`src/item/`) or `Args::check` / `Args::name`
   (`src/args.rs`) change; a marker or parameter attribute gains an argument; a
   derive gains a field or variant option.
-- `Params.tla`: `role`, `context`, `loader`, `batch_input`,
+- `Params.tla`: `classify_role`, `context`, `loader`, `batch_input`,
   `Site::admits`, `Use` / `Uses`, `Receiver` / `ReceiverMode` /
-  `decide_receiver` (`src/func.rs`) change; a site or role is added; a
+  `decide_receiver` (`src/func/`) change; a site or role is added; a
   generated closure (`body`, `entity_loader_closure`) changes which roles it
   passes or how it passes the context or representation; `Ctx` or
   `Representation` become `Copy` (or `EntityCtx` stops being).
-- `ObjectAttrs.tla`: `ContainerMode`, `decide_container`, `decide_method`,
-  `prepare_method`, `ParamMetaTable` (`src/code_first/object.rs`),
+- `ObjectAttrs.tla`: `ContainerMode`, `validate_container`, `classify_method`,
+  `prepare_method`, `ParamMetaTable` (`src/code_first/object/`),
   `ArgDefault`, `DirectiveMask`, or `Directives::add_rust_deprecated`
   (`src/meta.rs`), `FieldDefault`
   (`src/derive/input_object.rs`), or `Union` / `Interface`
@@ -300,18 +298,18 @@ in seconds.
 - `SchemaIndex.tla`: `RootState`, `RootEvent`, `RootSlot`, `ResolvedRoot`,
   `resolve_declared_slot`, `resolve_default_slot`, `SchemaIndexBuilder`
   (including `entry_if_kind` and when extensions are merged),
-  `SchemaIndex::resolve_root` / `root` / `subscription_root` (`src/sdl.rs`),
+  `SchemaIndex::resolve_root` / `root` / `subscription_root` (`src/sdl/`),
   or `resolve_root_field` / `resolve_sdl_field` (`src/item/sdl.rs`) change.
 - `SchemaSource.tla`: `decide_source`, `crate_schema`, `load_cached` or
-  `Loaded::tracking` (`src/sdl.rs`) change; a new schema origin is
+  `Loaded::tracking` (`src/sdl/`) change; a new schema origin is
   added; Cargo starts or stops fingerprinting `[package.metadata]`.
 - `MacroSdlCache.tla`: `FileStamp`, `file_stamp`, `regular_file_stamp`,
   `check_cached_hit`, `verify_read_stamp`, `transition_slot`, `CacheTable`,
-  `lock_cache`, `crate_schema_with`, or `load_cached_with` (`src/sdl.rs`)
+  `lock_cache`, `crate_schema_with`, or `load_cached_with` (`src/sdl/`)
   change.
 - `Expansion.tla`: `function` / `resolvers` / `plan_registration`
   (`src/item/`), `decide_stream_hint` / `misplaced_stream`, `AttrSlot`
-  (`src/meta.rs`), `emit_object_fallback` (`src/code_first/object.rs`), or
+  (`src/meta.rs`), `emit_object_fallback` (`src/code_first/object/`), or
   any unified derive
   (`src/derive/{simple_object,input_object,enumeration,scalar,union,interface,attrs}.rs`)
   changes how errors short-circuit, emit fallbacks, or handle `unchecked`.
