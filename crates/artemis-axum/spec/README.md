@@ -810,7 +810,13 @@ run stops at its probe. The others take seconds.
   `complete`, and a panic in a `multipart/mixed` stream or its serialization
   ends it with an error part, then the close delimiter. `FrameBuf`'s RAII
   `FrameWriteGuard` clears partial bytes on unwind so no dirty prefix leaks
-  into a subsequent frame.
+  into a subsequent frame. [`WsInitHook.tla`](WsInitHook.tla) models
+  `InitHookFuture` (`NotStarted | Polling | Done`) and `OpState`
+  (`ImmediateError | Subscribing | Streaming | Done`) in
+  `src/ws/connection.rs`, verifying terminal `Done` monotonicity, eager
+  `drop_isolated` cleanup on completion/panic/mid-`.await` drop, and
+  double-panic avoidance when a future or stream panics in both `poll` and
+  `Drop`.
 
 ## What they do not cover
 

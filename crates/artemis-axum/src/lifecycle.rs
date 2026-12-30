@@ -130,6 +130,7 @@ pub(crate) enum Failure {
 
 impl Failure {
     /// The status code (§5.4).
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub(crate) const fn status(self) -> StatusCode {
         match self {
             Self::NotAcceptable => StatusCode::NOT_ACCEPTABLE,
@@ -142,11 +143,16 @@ impl Failure {
     }
 
     /// The `Allow` header a `405` carries (§4.3 Note, RFC 9110 §15.5.6).
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub(crate) const fn allow(self) -> Option<&'static str> {
         match self {
             Self::MethodNotAllowed => Some("GET, HEAD, POST"),
             Self::MutationOverGet => Some("POST"),
-            _ => None,
+            Self::NotAcceptable
+            | Self::UnsupportedMediaType
+            | Self::PayloadTooLarge
+            | Self::RequestTimeout
+            | Self::BadRequest => None,
         }
     }
 
@@ -158,10 +164,16 @@ impl Failure {
     /// a 2xx status code" gets `application/json`). A `406` cannot be in an
     /// acceptable type; it says `application/json`, the type every client
     /// reads.
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub(crate) const fn format(self) -> ResponseFormat {
         match self {
             Self::NotAcceptable => ResponseFormat::Json,
-            _ => ResponseFormat::GraphQLResponseJson,
+            Self::MethodNotAllowed
+            | Self::MutationOverGet
+            | Self::UnsupportedMediaType
+            | Self::PayloadTooLarge
+            | Self::RequestTimeout
+            | Self::BadRequest => ResponseFormat::GraphQLResponseJson,
         }
     }
 }
@@ -250,6 +262,7 @@ impl Reply {
     /// and MUST be 4xx under every media type, `400` here, except the APQ
     /// retry signal, `200` as Apollo sends it ([`Outcome::PersistedRetry`]).
     /// `None` for [`Reply::Hook`] (the hook's own).
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub(crate) const fn status(self) -> Option<StatusCode> {
         match self {
             Self::Page
@@ -277,6 +290,7 @@ impl Reply {
     /// `application/graphql-response+json` otherwise (§5.1, see
     /// [`Failure::format`]). `None` for the page, the event stream and the
     /// hook's response.
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub(crate) const fn format(self) -> Option<ResponseFormat> {
         match self {
             Self::Executed {
@@ -294,22 +308,38 @@ impl Reply {
     }
 
     /// The `Allow` header.
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub(crate) const fn allow(self) -> Option<&'static str> {
         match self {
             Self::Rejected(failure) => failure.allow(),
-            _ => None,
+            Self::Page
+            | Self::Hook
+            | Self::ContextTimeout
+            | Self::Executed { .. }
+            | Self::EventStream
+            | Self::Multipart => None,
         }
     }
 
     /// The `Cache-Control` header: persisted-operation errors must not be
     /// cached (a later request with the same hash or id may succeed).
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub(crate) const fn cache_control(self) -> Option<&'static str> {
         match self {
             Self::Executed {
                 outcome: Outcome::PersistedRetry | Outcome::PersistedNotInList,
                 ..
             } => Some(PERSISTED_ERROR_CACHE_CONTROL),
-            _ => None,
+            Self::Executed {
+                outcome: Outcome::Data | Outcome::RequestError | Outcome::Timeout,
+                ..
+            }
+            | Self::Page
+            | Self::Rejected(_)
+            | Self::Hook
+            | Self::ContextTimeout
+            | Self::EventStream
+            | Self::Multipart => None,
         }
     }
 }

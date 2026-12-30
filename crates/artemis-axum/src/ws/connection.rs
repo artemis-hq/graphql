@@ -34,7 +34,9 @@ use tokio::time::{Instant, Interval, MissedTickBehavior, Sleep};
 
 use super::lifecycle::{Action, CloseKind, Event, OpEvent, OpStage, Phase};
 use super::message::{self, ClientMessage, Invalid, OperationFrames};
-use super::{Config, ConnectionData, ConnectionInit, ConnectionRejection, InitHook};
+use super::{
+    AsyncInitFn, BoxFuture, Config, ConnectionData, ConnectionInit, ConnectionRejection, InitHook,
+};
 use crate::frame_buf::FrameBuf;
 use crate::params::Params;
 
@@ -61,7 +63,99 @@ enum HookOutcome {
     Panicked,
 }
 
-type HookFuture = Pin<Box<dyn Future<Output = HookOutcome> + Send>>;
+/// Inner state of [`InitHookFuture`] (`spec/WsInitHook.tla`).
+enum InitHookState {
+    /// Closure not invoked yet.
+    NotStarted {
+        hook: Arc<AsyncInitFn>,
+        init: ConnectionInit,
+    },
+    /// Closure returned its future; currently polling it.
+    Polling(BoxFuture<Result<ConnectionData, ConnectionRejection>>),
+    /// Terminal state: hook completed, panicked, or was dropped.
+    Done,
+}
+
+/// Explicit state machine driving an asynchronous `on_connection_init` hook
+/// (`spec/WsInitHook.tla`).
+///
+/// Invokes the hook closure lazily on the first poll (matching
+/// `WsDriverPoll.tla`'s `HookStarts`), catches panics in both the closure and
+/// the returned future's `poll`, isolates every user drop via [`drop_isolated`]
+/// (including after a poll panic, preventing a double-panic abort and ensuring
+/// a panicking `Drop` never unwinds out of [`Connection::poll_signals`]), and
+/// advances via [`std::mem::replace`] into [`InitHookState::Done`] so polling
+/// after completion or panic is structurally impossible.
+struct InitHookFuture(InitHookState);
+
+impl InitHookFuture {
+    fn new(hook: Arc<AsyncInitFn>, init: ConnectionInit) -> Self {
+        Self(InitHookState::NotStarted { hook, init })
+    }
+
+    #[inline]
+    fn poll_inner(
+        &mut self,
+        mut fut: BoxFuture<Result<ConnectionData, ConnectionRejection>>,
+        cx: &mut Context<'_>,
+    ) -> Poll<HookOutcome> {
+        // `fut` is kept outside the closure so an unwinding poll stops at
+        // `catch_unwind` before `fut` is dropped; `drop_isolated(fut)` then
+        // runs in normal execution, preventing a double-panic abort if `Drop`
+        // also panics.
+        match std::panic::catch_unwind(AssertUnwindSafe(|| fut.as_mut().poll(cx))) {
+            Ok(Poll::Pending) => {
+                self.0 = InitHookState::Polling(fut);
+                Poll::Pending
+            }
+            Ok(Poll::Ready(result)) => {
+                drop_isolated(fut);
+                Poll::Ready(outcome_of(result))
+            }
+            Err(_) => {
+                drop_isolated(fut);
+                Poll::Ready(HookOutcome::Panicked)
+            }
+        }
+    }
+}
+
+impl Future for InitHookFuture {
+    type Output = HookOutcome;
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        match std::mem::replace(&mut this.0, InitHookState::Done) {
+            InitHookState::NotStarted { hook, init } => {
+                // Borrow `hook` inside the closure so if invoking it panics,
+                // `hook` is dropped via `drop_isolated` after unwinding stops.
+                let created = std::panic::catch_unwind(AssertUnwindSafe(|| hook(init)));
+                drop_isolated(hook);
+                match created {
+                    Ok(fut) => this.poll_inner(fut, cx),
+                    Err(_) => Poll::Ready(HookOutcome::Panicked),
+                }
+            }
+            InitHookState::Polling(fut) => this.poll_inner(fut, cx),
+            InitHookState::Done => unreachable!("InitHookFuture polled after completion"),
+        }
+    }
+}
+
+impl Drop for InitHookFuture {
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn drop(&mut self) {
+        match std::mem::replace(&mut self.0, InitHookState::Done) {
+            InitHookState::NotStarted { hook, init } => {
+                drop_isolated((hook, init));
+            }
+            InitHookState::Polling(fut) => drop_isolated(fut),
+            InitHookState::Done => {}
+        }
+    }
+}
+
 type SubscribeFuture =
     Pin<Box<dyn Future<Output = Result<ResponseStream, GraphQLResponseBody>> + Send>>;
 
@@ -293,7 +387,7 @@ impl Wake for OpWaker {
     }
 }
 
-/// Where an operation's execution sits.
+/// Where an operation's execution sits (`spec/WsInitHook.tla`).
 enum OpState {
     /// Operation hook failed or panicked synchronously; send this error frame
     /// once the socket is ready.
@@ -303,6 +397,8 @@ enum OpState {
     Subscribing(SubscribeFuture),
     /// Streaming responses directly inline.
     Streaming(ResponseStream),
+    /// Terminal state: finished (`error`, `complete`, panic, or dropped).
+    Done,
 }
 
 /// One active operation owned by the connection.
@@ -369,47 +465,63 @@ fn poll_op_parts(
     if let Ok(output) = result {
         output
     } else {
-        // Drop the panicked future/stream before building the error.
-        drop_isolated(std::mem::replace(
-            state,
-            OpState::ImmediateError(Box::new([])),
-        ));
+        // Drop the panicked future/stream after unwinding stopped, preventing
+        // a double-panic abort if its `Drop` also panics, and move to `Done`.
+        drop_isolated(std::mem::replace(state, OpState::Done));
         OpOutput::Error(frames.error(&[GraphQLError::new("Internal server error")]))
     }
 }
 
+#[deny(clippy::wildcard_enum_match_arm)]
 fn poll_op_inner(
     state: &mut OpState,
     frames: &OperationFrames,
     cx: &mut Context<'_>,
     frame_buf: &mut FrameBuf,
 ) -> OpOutput {
-    if let OpState::ImmediateError(errors) = state {
-        let errors = std::mem::replace(errors, Box::new([]));
-        return OpOutput::Error(frames.error(&errors));
-    }
-    if let OpState::Subscribing(fut) = state {
-        match fut.as_mut().poll(cx) {
-            Poll::Pending => return OpOutput::Pending,
+    match state {
+        OpState::ImmediateError(_) => {
+            let OpState::ImmediateError(errors) = std::mem::replace(state, OpState::Done) else {
+                unreachable!();
+            };
+            OpOutput::Error(frames.error(&errors))
+        }
+        OpState::Subscribing(fut) => match fut.as_mut().poll(cx) {
+            Poll::Pending => OpOutput::Pending,
             Poll::Ready(Err(response)) => {
+                drop_isolated(std::mem::replace(state, OpState::Done));
                 let errors = if response.errors.is_empty() {
                     vec![GraphQLError::new("The operation could not be executed")]
                 } else {
                     response.errors
                 };
-                return OpOutput::Error(frames.error(&errors));
+                OpOutput::Error(frames.error(&errors))
             }
             Poll::Ready(Ok(stream)) => {
-                *state = OpState::Streaming(stream);
+                drop_isolated(std::mem::replace(state, OpState::Streaming(stream)));
+                poll_op_streaming(state, frames, cx, frame_buf)
             }
-        }
+        },
+        OpState::Streaming(_) => poll_op_streaming(state, frames, cx, frame_buf),
+        OpState::Done => unreachable!("OpState polled after completion"),
     }
+}
+
+fn poll_op_streaming(
+    state: &mut OpState,
+    frames: &OperationFrames,
+    cx: &mut Context<'_>,
+    frame_buf: &mut FrameBuf,
+) -> OpOutput {
     let OpState::Streaming(stream) = state else {
-        unreachable!("state transitioned to Streaming above");
+        unreachable!("poll_op_streaming called outside OpState::Streaming");
     };
     match Pin::new(stream).poll_next(cx) {
         Poll::Ready(Some(response)) => OpOutput::Next(frames.next_into(&response, frame_buf)),
-        Poll::Ready(None) => OpOutput::Complete(frames.complete_into(frame_buf)),
+        Poll::Ready(None) => {
+            drop_isolated(std::mem::replace(state, OpState::Done));
+            OpOutput::Complete(frames.complete_into(frame_buf))
+        }
         Poll::Pending => OpOutput::Pending,
     }
 }
@@ -423,10 +535,7 @@ fn poll_op_inner(
 /// panic, closing, the connection future dropped) goes through here.
 impl Drop for OpSlot {
     fn drop(&mut self) {
-        drop_isolated(std::mem::replace(
-            &mut self.state,
-            OpState::ImmediateError(Box::new([])),
-        ));
+        drop_isolated(std::mem::replace(&mut self.state, OpState::Done));
     }
 }
 
@@ -477,14 +586,14 @@ impl MultiOps {
             self.slots.push(None);
             idx
         };
-        let id_for_index = self.id_index.is_some().then(|| Box::<str>::from(op.id()));
+        if let Some(index) = &mut self.id_index {
+            index.insert(Box::<str>::from(op.id()), slot);
+        }
         let entry = MultiOpSlot::new(op, slot, wake, &mut self.local_ready);
         self.slots[slot] = Some(entry);
         self.active += 1;
 
-        if let Some(index) = &mut self.id_index {
-            index.insert(id_for_index.expect("built when id_index is Some"), slot);
-        } else if self.active > ID_INDEX_THRESHOLD {
+        if self.id_index.is_none() && self.active > ID_INDEX_THRESHOLD {
             let mut map = HashMap::with_capacity(self.active * 2);
             for (idx, entry) in self.slots.iter().enumerate() {
                 if let Some(entry) = entry {
@@ -712,7 +821,7 @@ enum ConnState {
         parts: Option<Arc<Parts>>,
     },
     Initialising {
-        hook: HookFuture,
+        hook: Box<InitHookFuture>,
         parts: Option<Arc<Parts>>,
     },
     Ready(ReadyState),
@@ -854,6 +963,7 @@ where
         self.on_with_reason(event, None)
     }
 
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn on_with_reason(&mut self, event: Event, reason: Option<String>) -> Action {
         let (next_phase, action) = self.phase().on(event);
         match action {
@@ -920,6 +1030,7 @@ where
 
     /// Release every active operation, timer, hook, framing slab, and shutdown
     /// wait owned by the state being left.
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn teardown_state(&mut self, old: ConnState) {
         self.shutdown.release_wait();
         self.frame_buf.release();
@@ -1038,6 +1149,7 @@ where
     /// `shutdown` -> `AwaitingInit` -> `Initialising` -> `Ready` -> `Closing` /
     /// `Answering`. Any phase transition caused by one signal immediately polls
     /// and registers the resulting phase's signal future in the same call.
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn poll_signals(&mut self, cx: &mut Context<'_>) -> bool {
         let mut progress = false;
 
@@ -1062,14 +1174,14 @@ where
 
         // 3. Async init hook (Initialising -> may move to Ready or Closing).
         if let ConnState::Initialising { hook, .. } = &mut self.state
-            && let Poll::Ready(outcome) = hook.as_mut().poll(cx)
+            && let Poll::Ready(outcome) = Pin::new(hook.as_mut()).poll(cx)
         {
             let ConnState::Initialising { hook, parts } =
                 std::mem::replace(&mut self.state, ConnState::Closed)
             else {
                 unreachable!();
             };
-            drop_isolated(hook);
+            drop(hook);
             self.complete_hook(parts, outcome);
             progress = true;
         }
@@ -1097,7 +1209,10 @@ where
         let close_timed_out = match &mut self.state {
             ConnState::Closing(state) => state.timer.as_mut().poll(cx).is_ready(),
             ConnState::Answering(timer) => timer.as_mut().poll(cx).is_ready(),
-            _ => false,
+            ConnState::AwaitingInit { .. }
+            | ConnState::Initialising { .. }
+            | ConnState::Ready(_)
+            | ConnState::Closed => false,
         };
         if close_timed_out {
             // The peer does not take our close frame: give up on it.
@@ -1345,6 +1460,7 @@ where
         }
     }
 
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn on_init(&mut self, payload: Option<OrderedMap<String, Value>>) {
         let (next_phase, action) = self.phase().on(Event::Init);
         match action {
@@ -1378,18 +1494,7 @@ where
                             parts: Arc::clone(parts.as_ref().expect("parts kept for init hook")),
                             payload,
                         };
-                        let hook = Arc::clone(hook);
-                        let fut: HookFuture = Box::pin(async move {
-                            // The hook itself may panic before returning its future.
-                            let Ok(future) =
-                                std::panic::catch_unwind(AssertUnwindSafe(|| hook(init)))
-                            else {
-                                return HookOutcome::Panicked;
-                            };
-                            CatchUnwind(future)
-                                .await
-                                .map_or(HookOutcome::Panicked, outcome_of)
-                        });
+                        let fut = Box::new(InitHookFuture::new(Arc::clone(hook), init));
                         self.state = ConnState::Initialising { hook: fut, parts };
                     }
                 }
@@ -1397,17 +1502,29 @@ where
             Action::None => {
                 debug_assert_eq!(next_phase, self.phase());
             }
-            _ => unreachable!("unexpected action {action:?} for Event::Init"),
+            Action::Ack
+            | Action::Pong
+            | Action::Ping
+            | Action::Start
+            | Action::Refuse
+            | Action::Cancel
+            | Action::Release
+            | Action::Answer => unreachable!("unexpected action {action:?} for Event::Init"),
         }
     }
 
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn on_subscribe(&mut self, id: &str, params: Params) {
         let event = match &self.state {
             ConnState::Ready(ready) => Event::Subscribe {
                 duplicate: ready.ops.contains_id(id),
                 at_limit: ready.ops.len() >= self.config.max_operations,
             },
-            _ => Event::Subscribe {
+            ConnState::AwaitingInit { .. }
+            | ConnState::Initialising { .. }
+            | ConnState::Closing(_)
+            | ConnState::Answering(_)
+            | ConnState::Closed => Event::Subscribe {
                 duplicate: false,
                 at_limit: false,
             },
@@ -1430,10 +1547,18 @@ where
                 self.control
                     .push_back(OperationFrames::new(id).error(&[error]));
             }
-            _ => {}
+            Action::Close(_) | Action::None => {}
+            Action::RunHook
+            | Action::Ack
+            | Action::Pong
+            | Action::Ping
+            | Action::Cancel
+            | Action::Release
+            | Action::Answer => unreachable!("unexpected action for Event::Subscribe"),
         }
     }
 
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn complete_hook(&mut self, parts: Option<Arc<Parts>>, outcome: HookOutcome) {
         match outcome {
             HookOutcome::Accepted(ConnectionData { data, ack }) => {
@@ -1540,6 +1665,7 @@ fn subscribe(config: &Config, mut request: Request) -> OpState {
 
 /// Poll ready operations until one yields a frame or none are ready.
 /// Applies `op_transition` at the moment the frame is produced.
+#[deny(clippy::wildcard_enum_match_arm)]
 fn poll_next_op(
     ops: &mut OpTable,
     wake: &ConnWake,
@@ -1656,23 +1782,6 @@ fn truncate_reason(mut reason: String) -> String {
         reason.truncate(end);
     }
     reason
-}
-
-/// Catch a panic out of `poll` (`futures`' `catch_unwind`, without the
-/// dependency).
-struct CatchUnwind<F: ?Sized>(Pin<Box<F>>);
-
-impl<F: Future + ?Sized> Future for CatchUnwind<F> {
-    type Output = Result<F::Output, ()>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let inner = self.0.as_mut();
-        match std::panic::catch_unwind(AssertUnwindSafe(|| inner.poll(cx))) {
-            Ok(Poll::Ready(output)) => Poll::Ready(Ok(output)),
-            Ok(Poll::Pending) => Poll::Pending,
-            Err(_) => Poll::Ready(Err(())),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -2354,5 +2463,486 @@ mod tests {
             assert_eq!(polls.load(Ordering::SeqCst), round);
             assert_eq!(task.0.load(Ordering::SeqCst), round);
         }
+    }
+
+    fn dummy_init() -> ConnectionInit {
+        let (parts, ()) = http::Request::get("/graphql/ws")
+            .body(())
+            .expect("valid request")
+            .into_parts();
+        ConnectionInit {
+            parts: Arc::new(parts),
+            payload: None,
+        }
+    }
+
+    #[test]
+    fn init_hook_future_closure_panic_isolated_and_rejects_repoll() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct PanicDropGuard(Arc<AtomicBool>);
+        impl Drop for PanicDropGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+                panic!("panicking closure capture drop");
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let calls_cb = Arc::clone(&calls);
+        let guard = PanicDropGuard(Arc::clone(&dropped));
+        let hook: Arc<AsyncInitFn> = Arc::new(move |_init| {
+            let _keep = &guard;
+            calls_cb.fetch_add(1, Ordering::SeqCst);
+            panic!("boom before returning future");
+        });
+
+        let mut fut = InitHookFuture::new(hook, dummy_init());
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        assert!(matches!(
+            Pin::new(&mut fut).poll(&mut cx),
+            Poll::Ready(HookOutcome::Panicked)
+        ));
+        assert!(matches!(fut.0, InitHookState::Done));
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "closure capture must drop via drop_isolated immediately on panic"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let repoll = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let _ = Pin::new(&mut fut).poll(&mut cx);
+        }));
+        assert!(repoll.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn init_hook_future_poll_panic_and_drop_panic_isolated_and_rejects_repoll() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct PollAndDropPanicFuture {
+            polls: Arc<AtomicUsize>,
+            dropped: Arc<AtomicBool>,
+        }
+        impl Future for PollAndDropPanicFuture {
+            type Output = Result<ConnectionData, ConnectionRejection>;
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                panic!("boom inside init hook poll");
+            }
+        }
+        impl Drop for PollAndDropPanicFuture {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+                panic!("boom inside init hook drop after poll panic");
+            }
+        }
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let p = Arc::clone(&polls);
+        let d = Arc::clone(&dropped);
+        let hook: Arc<AsyncInitFn> = Arc::new(move |_init| {
+            Box::pin(PollAndDropPanicFuture {
+                polls: Arc::clone(&p),
+                dropped: Arc::clone(&d),
+            })
+        });
+
+        let mut fut = InitHookFuture::new(hook, dummy_init());
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        assert!(matches!(
+            Pin::new(&mut fut).poll(&mut cx),
+            Poll::Ready(HookOutcome::Panicked)
+        ));
+        assert!(matches!(fut.0, InitHookState::Done));
+        assert!(dropped.load(Ordering::SeqCst));
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+
+        let repoll = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let _ = Pin::new(&mut fut).poll(&mut cx);
+        }));
+        assert!(repoll.is_err());
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn init_hook_future_ready_with_panicking_drop_isolated_and_rejects_repoll() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct PendingThenReadyPanicDrop {
+            polls: Arc<AtomicUsize>,
+            dropped: Arc<AtomicBool>,
+            accept: bool,
+        }
+        impl Future for PendingThenReadyPanicDrop {
+            type Output = Result<ConnectionData, ConnectionRejection>;
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+                let n = self.polls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Poll::Pending
+                } else if self.accept {
+                    Poll::Ready(Ok(ConnectionData::new()))
+                } else {
+                    Poll::Ready(Err(ConnectionRejection::new("denied")))
+                }
+            }
+        }
+        impl Drop for PendingThenReadyPanicDrop {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+                panic!("boom inside init hook drop after Ready");
+            }
+        }
+
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        for accept in [true, false] {
+            let polls = Arc::new(AtomicUsize::new(0));
+            let dropped = Arc::new(AtomicBool::new(false));
+            let p = Arc::clone(&polls);
+            let d = Arc::clone(&dropped);
+            let hook: Arc<AsyncInitFn> = Arc::new(move |_init| {
+                Box::pin(PendingThenReadyPanicDrop {
+                    polls: Arc::clone(&p),
+                    dropped: Arc::clone(&d),
+                    accept,
+                })
+            });
+
+            let mut fut = InitHookFuture::new(hook, dummy_init());
+            assert!(Pin::new(&mut fut).poll(&mut cx).is_pending());
+            assert!(matches!(fut.0, InitHookState::Polling(_)));
+            assert!(!dropped.load(Ordering::SeqCst));
+
+            let out = Pin::new(&mut fut).poll(&mut cx);
+            if accept {
+                assert!(matches!(out, Poll::Ready(HookOutcome::Accepted(_))));
+            } else {
+                assert!(matches!(out, Poll::Ready(HookOutcome::Rejected(_))));
+            }
+            assert!(matches!(fut.0, InitHookState::Done));
+            assert!(dropped.load(Ordering::SeqCst));
+            assert_eq!(polls.load(Ordering::SeqCst), 2);
+
+            let repoll = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                let _ = Pin::new(&mut fut).poll(&mut cx);
+            }));
+            assert!(repoll.is_err());
+            assert_eq!(polls.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    #[test]
+    fn init_hook_future_drop_mid_await_isolates_panicking_drop() {
+        struct PendingPanicDrop(Arc<AtomicBool>);
+        impl Future for PendingPanicDrop {
+            type Output = Result<ConnectionData, ConnectionRejection>;
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+                Poll::Pending
+            }
+        }
+        impl Drop for PendingPanicDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+                panic!("boom inside init hook drop on cancel");
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let d = Arc::clone(&dropped);
+        let hook: Arc<AsyncInitFn> =
+            Arc::new(move |_init| Box::pin(PendingPanicDrop(Arc::clone(&d))));
+        let mut fut = InitHookFuture::new(hook, dummy_init());
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        assert!(Pin::new(&mut fut).poll(&mut cx).is_pending());
+        assert!(matches!(fut.0, InitHookState::Polling(_)));
+        drop(fut);
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connection_poll_signals_survives_init_hook_poll_and_drop_panic() {
+        struct PollAndDropPanic;
+        impl Future for PollAndDropPanic {
+            type Output = Result<ConnectionData, ConnectionRejection>;
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+                panic!("hook poll boom");
+            }
+        }
+        impl Drop for PollAndDropPanic {
+            fn drop(&mut self) {
+                panic!("hook drop boom");
+            }
+        }
+
+        struct ReadyAndDropPanic;
+        impl Future for ReadyAndDropPanic {
+            type Output = Result<ConnectionData, ConnectionRejection>;
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+                Poll::Ready(Ok(ConnectionData::new()))
+            }
+        }
+        impl Drop for ReadyAndDropPanic {
+            fn drop(&mut self) {
+                panic!("ready hook drop boom");
+            }
+        }
+
+        let make_parts = || {
+            let (parts, ()) = http::Request::get("/graphql/ws")
+                .body(())
+                .expect("valid request")
+                .into_parts();
+            Some(Arc::new(parts))
+        };
+
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // Case 1: poll panic + drop panic closes cleanly with 4500.
+        let mut cfg = (*dummy_config()).clone();
+        cfg.init = Some(InitHook::Async(Arc::new(|_| Box::pin(PollAndDropPanic))));
+        let mut conn = Connection::new(
+            Arc::new(cfg),
+            make_parts(),
+            DummySocket,
+            crate::shutdown::StreamShutdown::None,
+        );
+        conn.on_init(None);
+        assert_eq!(conn.phase(), Phase::Initialising);
+        assert!(conn.poll_signals(&mut cx));
+        assert_eq!(conn.phase(), Phase::Closing(CloseKind::InternalServerError));
+
+        // Case 2: Ready(Ok) + drop panic still transitions cleanly to Ready.
+        let mut cfg2 = (*dummy_config()).clone();
+        cfg2.init = Some(InitHook::Async(Arc::new(|_| Box::pin(ReadyAndDropPanic))));
+        let mut conn2 = Connection::new(
+            Arc::new(cfg2),
+            make_parts(),
+            DummySocket,
+            crate::shutdown::StreamShutdown::None,
+        );
+        conn2.on_init(None);
+        assert_eq!(conn2.phase(), Phase::Initialising);
+        assert!(conn2.poll_signals(&mut cx));
+        assert_eq!(conn2.phase(), Phase::Ready);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn op_state_transitions_to_done_and_isolates_panicking_drops() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct PanickingSub {
+            polls: Arc<AtomicUsize>,
+            dropped: Arc<AtomicBool>,
+            mode: u8, // 0 = Err, 1 = Ok(empty stream), 2 = panic in poll
+            stream_dropped: Option<Arc<AtomicBool>>,
+        }
+        impl Future for PanickingSub {
+            type Output = Result<ResponseStream, GraphQLResponseBody>;
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                match self.mode {
+                    0 => Poll::Ready(Err(GraphQLResponseBody::from_errors(vec![
+                        GraphQLError::new("denied"),
+                    ]))),
+                    1 => {
+                        let sd = Arc::clone(self.stream_dropped.as_ref().expect("flag"));
+                        Poll::Ready(Ok(ResponseStream::new(PanickingEndStream {
+                            polls: Arc::new(AtomicUsize::new(0)),
+                            dropped: sd,
+                            panic_in_poll: false,
+                            panic_in_drop: false,
+                        })))
+                    }
+                    _ => panic!("subscribe poll boom"),
+                }
+            }
+        }
+        impl Drop for PanickingSub {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+                panic!("subscribe drop boom");
+            }
+        }
+
+        struct PanickingEndStream {
+            polls: Arc<AtomicUsize>,
+            dropped: Arc<AtomicBool>,
+            panic_in_poll: bool,
+            panic_in_drop: bool,
+        }
+        impl Stream for PanickingEndStream {
+            type Item = GraphQLResponseBody;
+            fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                assert!(!self.panic_in_poll, "stream poll boom");
+                Poll::Ready(None)
+            }
+        }
+        impl Drop for PanickingEndStream {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+                assert!(!self.panic_in_drop, "stream drop boom");
+            }
+        }
+        struct PanickingTyped;
+        impl artemis_core::TypedObject for PanickingTyped {
+            fn type_name(&self) -> &'static str {
+                "PanickingTyped"
+            }
+            fn field(&self, _name: &str) -> Option<artemis_core::ObjectField<'_>> {
+                None
+            }
+            fn to_value_object(&self) -> OrderedMap<String, Value> {
+                panic!("serialize boom");
+            }
+            fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+                self
+            }
+            fn into_any_arc(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+                self
+            }
+        }
+        struct YieldPanickingTypedAndDropPanic(Arc<AtomicBool>);
+        impl Stream for YieldPanickingTypedAndDropPanic {
+            type Item = GraphQLResponseBody;
+            fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                Poll::Ready(Some(GraphQLResponseBody::new(
+                    Some(Value::object([(
+                        "boom",
+                        Value::Typed(Arc::new(PanickingTyped) as Arc<dyn artemis_core::TypedObject>),
+                    )])),
+                    Vec::new(),
+                )))
+            }
+        }
+        impl Drop for YieldPanickingTypedAndDropPanic {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+                panic!("stream drop boom after serialize panic");
+            }
+        }
+
+        let frames = OperationFrames::new("op-1");
+        let mut frame_buf = FrameBuf::new();
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // 1. ImmediateError -> Done, repoll panics.
+        let mut state = OpState::ImmediateError(Box::new([GraphQLError::new("nope")]));
+        assert!(matches!(
+            poll_op_parts(&mut state, &frames, &mut cx, &mut frame_buf),
+            OpOutput::Error(_)
+        ));
+        assert!(matches!(state, OpState::Done));
+        assert!(
+            std::panic::catch_unwind(AssertUnwindSafe(|| {
+                let _ = poll_op_inner(&mut state, &frames, &mut cx, &mut frame_buf);
+            }))
+            .is_err()
+        );
+
+        // 2. Subscribing -> Err with panicking drop -> Done.
+        let polls = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut state = OpState::Subscribing(Box::pin(PanickingSub {
+            polls: Arc::clone(&polls),
+            dropped: Arc::clone(&dropped),
+            mode: 0,
+            stream_dropped: None,
+        }));
+        assert!(matches!(
+            poll_op_parts(&mut state, &frames, &mut cx, &mut frame_buf),
+            OpOutput::Error(_)
+        ));
+        assert!(matches!(state, OpState::Done));
+        assert!(dropped.load(Ordering::SeqCst));
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+
+        // 3. Subscribing (panicking drop) -> Ok(stream) -> Complete -> Done.
+        let sub_dropped = Arc::new(AtomicBool::new(false));
+        let stream_dropped = Arc::new(AtomicBool::new(false));
+        let mut state = OpState::Subscribing(Box::pin(PanickingSub {
+            polls: Arc::new(AtomicUsize::new(0)),
+            dropped: Arc::clone(&sub_dropped),
+            mode: 1,
+            stream_dropped: Some(Arc::clone(&stream_dropped)),
+        }));
+        assert!(matches!(
+            poll_op_parts(&mut state, &frames, &mut cx, &mut frame_buf),
+            OpOutput::Complete(_)
+        ));
+        assert!(matches!(state, OpState::Done));
+        assert!(sub_dropped.load(Ordering::SeqCst));
+        assert!(stream_dropped.load(Ordering::SeqCst));
+
+        // 4. Subscribing poll panic + drop panic -> Done (no double-panic abort).
+        let polls = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut state = OpState::Subscribing(Box::pin(PanickingSub {
+            polls: Arc::clone(&polls),
+            dropped: Arc::clone(&dropped),
+            mode: 2,
+            stream_dropped: None,
+        }));
+        let out = poll_op_parts(&mut state, &frames, &mut cx, &mut frame_buf);
+        assert!(matches!(out, OpOutput::Error(ref msg) if msg.contains("Internal server error")));
+        assert!(matches!(state, OpState::Done));
+        assert!(dropped.load(Ordering::SeqCst));
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+
+        // 5a. Streaming poll panic -> Done, Error("Internal server error").
+        let polls = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut state = OpState::Streaming(ResponseStream::new(PanickingEndStream {
+            polls: Arc::clone(&polls),
+            dropped: Arc::clone(&dropped),
+            panic_in_poll: true,
+            panic_in_drop: false,
+        }));
+        let out = poll_op_parts(&mut state, &frames, &mut cx, &mut frame_buf);
+        assert!(matches!(out, OpOutput::Error(ref msg) if msg.contains("Internal server error")));
+        assert!(matches!(state, OpState::Done));
+        assert!(dropped.load(Ordering::SeqCst));
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+
+        // 5b. Streaming serialization panic + panicking stream Drop -> Done
+        // (no double-panic abort because `OpState::Streaming` holds the stream
+        // across `catch_unwind` and drops it via `drop_isolated` afterwards).
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut state = OpState::Streaming(ResponseStream::new(YieldPanickingTypedAndDropPanic(
+            Arc::clone(&dropped),
+        )));
+        let out = poll_op_parts(&mut state, &frames, &mut cx, &mut frame_buf);
+        assert!(matches!(out, OpOutput::Error(ref msg) if msg.contains("Internal server error")));
+        assert!(matches!(state, OpState::Done));
+        assert!(dropped.load(Ordering::SeqCst));
+
+        // 6. OpSlot::drop mid-stream isolates panicking stream Drop.
+        let dropped = Arc::new(AtomicBool::new(false));
+        let slot = OpSlot {
+            frames: OperationFrames::new("op-2"),
+            stage: OpStage::Streaming,
+            state: OpState::Streaming(ResponseStream::new(PanickingEndStream {
+                polls: Arc::new(AtomicUsize::new(0)),
+                dropped: Arc::clone(&dropped),
+                panic_in_poll: false,
+                panic_in_drop: true,
+            })),
+        };
+        drop(slot);
+        assert!(dropped.load(Ordering::SeqCst));
     }
 }
