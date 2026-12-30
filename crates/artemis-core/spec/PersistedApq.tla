@@ -53,7 +53,7 @@ Init ==
 
 Pos(h) == CHOOSE i \in 1..3 : order[i] = h
 
-\* The parse chain: the outermost hook that returns ParseResult::validated
+\* The parse chain: the outermost hook that returns ParseResult::Validated
 \* wins (`validated_by`). `persisted` answers from its registry (a
 \* registration whose digest is already registered is served from it); the
 \* cache answers when the source is present (never on a hash-only request,

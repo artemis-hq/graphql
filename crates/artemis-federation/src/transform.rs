@@ -46,6 +46,199 @@ impl Hasher for FnvHasher {
     }
 }
 
+/// Explicit state machine for resolving the query root type name across
+/// `schema { ... }` and `extend schema { ... }` definitions during subgraph
+/// transformation (`spec/TransformRoots.tla`).
+///
+/// Mirrors `artemis-core`'s schema builder (and `SdlIndex` / `ModelBuild` /
+/// `SchemaIndex` in PR #270):
+/// - The first `schema { ... }` definition takes precedence over any
+///   `extend schema { ... }` binding in every document order.
+/// - Within the first `schema { ... }` block, the first `query:` entry wins.
+/// - Repeated `schema { ... }` definitions after the first are skipped for
+///   root binding (even when the first `schema` omitted `query:`).
+/// - When the first `schema` omitted `query:` (or no `schema` exists), the
+///   first `extend schema { query: ... }` binding wins across all documents.
+/// - If no `query:` binding exists from either source, [`finish`](Self::finish)
+///   defaults to `"Query"`. `artemis-core` applies that default only when no
+///   explicit `schema { ... }` exists; after one that omitted `query:` it
+///   rejects the document (`Query root type must be provided.`).
+///
+/// Schema-level duplicate diagnostics (`Must provide only one schema
+/// definition.`, `Must provide only one query type in schema.`) are left to
+/// `artemis-core` when building the executable schema.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum QueryRootState<'a> {
+    /// No `schema { ... }` and no `extend schema { query: ... }` seen yet.
+    #[default]
+    BeforeSchemaUnbound,
+    /// No `schema { ... }` seen yet; first `extend schema { query: T }` bound `T`.
+    BeforeSchemaFromExt(&'a str),
+    /// First `schema { ... }` was seen without a `query:` binding, and no
+    /// `extend schema { query: ... }` has been seen yet. Repeated `schema`
+    /// definitions are ignored; a subsequent `extend schema { query: T }`
+    /// still binds `T`.
+    AfterSchemaUnbound,
+    /// First `schema { ... }` was seen without a `query:` binding, and an
+    /// `extend schema { query: T }` (before or after it) bound `T`.
+    AfterSchemaFromExt(&'a str),
+    /// First `schema { ... }` bound `query: T`. Wins over all `extend schema`
+    /// bindings (in any document order) and all subsequent `schema` blocks.
+    AfterSchemaFromSchema(&'a str),
+}
+
+/// Events that advance [`QueryRootState`] (`spec/TransformRoots.tla`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QueryRootEvent<'a> {
+    /// A `schema { ... }` definition with no `query:` root operation.
+    SchemaDefEmpty,
+    /// A `schema { ... }` definition whose first `query:` root operation names `T`.
+    SchemaDef(&'a str),
+    /// A `query: T` root operation inside an `extend schema { ... }` block.
+    ExtSchema(&'a str),
+}
+
+impl<'a> QueryRootState<'a> {
+    /// Pure 15-row transition table (`Transition` in `spec/TransformRoots.tla`),
+    /// pinned row-for-row by
+    /// `transform::tests::query_root_transition_agrees_with_spec_on_every_pair`.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) const fn transition(self, event: QueryRootEvent<'a>) -> Self {
+        match self {
+            Self::BeforeSchemaUnbound => match event {
+                QueryRootEvent::SchemaDefEmpty => Self::AfterSchemaUnbound,
+                QueryRootEvent::SchemaDef(name) => Self::AfterSchemaFromSchema(name),
+                QueryRootEvent::ExtSchema(name) => Self::BeforeSchemaFromExt(name),
+            },
+            Self::BeforeSchemaFromExt(ext) => match event {
+                QueryRootEvent::SchemaDefEmpty => Self::AfterSchemaFromExt(ext),
+                QueryRootEvent::SchemaDef(name) => Self::AfterSchemaFromSchema(name),
+                QueryRootEvent::ExtSchema(_) => Self::BeforeSchemaFromExt(ext),
+            },
+            Self::AfterSchemaUnbound => match event {
+                QueryRootEvent::SchemaDefEmpty | QueryRootEvent::SchemaDef(_) => {
+                    Self::AfterSchemaUnbound
+                }
+                QueryRootEvent::ExtSchema(name) => Self::AfterSchemaFromExt(name),
+            },
+            Self::AfterSchemaFromExt(ext) => match event {
+                QueryRootEvent::SchemaDefEmpty
+                | QueryRootEvent::SchemaDef(_)
+                | QueryRootEvent::ExtSchema(_) => Self::AfterSchemaFromExt(ext),
+            },
+            Self::AfterSchemaFromSchema(schema) => match event {
+                QueryRootEvent::SchemaDefEmpty
+                | QueryRootEvent::SchemaDef(_)
+                | QueryRootEvent::ExtSchema(_) => Self::AfterSchemaFromSchema(schema),
+            },
+        }
+    }
+
+    /// Consume the completed state and yield the winning query root type name,
+    /// defaulting to `"Query"` when no `query:` binding was declared.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) const fn finish(self) -> &'a str {
+        match self {
+            Self::BeforeSchemaUnbound | Self::AfterSchemaUnbound => "Query",
+            Self::BeforeSchemaFromExt(name)
+            | Self::AfterSchemaFromExt(name)
+            | Self::AfterSchemaFromSchema(name) => name,
+        }
+    }
+}
+
+#[deny(clippy::wildcard_enum_match_arm)]
+fn first_query_root(roots: &[ast::RootOperationTypeDefinition]) -> Option<&str> {
+    roots.iter().find_map(|root| match root.operation_type {
+        ast::OperationType::Query => Some(root.type_name.as_str()),
+        ast::OperationType::Mutation | ast::OperationType::Subscription => None,
+    })
+}
+
+/// Summary extracted by the first borrowed scan over `definitions`.
+struct DefinitionScan<'a> {
+    query_type: &'a str,
+    defined_types: HashSet<&'a str, FnvBuildHasher>,
+    defined_directives: Vec<&'a str>,
+    has_type_extensions: bool,
+    entity_hint: usize,
+}
+
+#[deny(clippy::wildcard_enum_match_arm)]
+fn scan_definitions<'a>(definitions: &'a [ast::Definition], key_name: &str) -> DefinitionScan<'a> {
+    let mut query_root = QueryRootState::default();
+    let mut defined_types: HashSet<&'a str, FnvBuildHasher> =
+        HashSet::with_capacity_and_hasher(definitions.len(), FnvBuildHasher);
+    let mut defined_directives: Vec<&'a str> = Vec::new();
+    let mut has_type_extensions = false;
+    let mut entity_hint = 0usize;
+
+    for def in definitions {
+        match def {
+            ast::Definition::Type(td) => {
+                defined_types.insert(td.name().as_str());
+                let dirs = match td {
+                    ast::TypeDefinition::Object(o) => o.directives.as_slice(),
+                    ast::TypeDefinition::Interface(i) => i.directives.as_slice(),
+                    ast::TypeDefinition::Scalar(_)
+                    | ast::TypeDefinition::Union(_)
+                    | ast::TypeDefinition::Enum(_)
+                    | ast::TypeDefinition::InputObject(_) => &[],
+                };
+                if dirs.iter().any(|d| d.name.as_str() == key_name) {
+                    entity_hint += 1;
+                }
+            }
+            ast::Definition::TypeExtension(ext) => {
+                has_type_extensions = true;
+                let dirs = match ext {
+                    ast::TypeExtension::Object(o) => o.directives.as_slice(),
+                    ast::TypeExtension::Interface(i) => i.directives.as_slice(),
+                    ast::TypeExtension::Scalar(_)
+                    | ast::TypeExtension::Union(_)
+                    | ast::TypeExtension::Enum(_)
+                    | ast::TypeExtension::InputObject(_) => &[],
+                };
+                if dirs.iter().any(|d| d.name.as_str() == key_name) {
+                    entity_hint += 1;
+                }
+            }
+            ast::Definition::Directive(dd) => {
+                defined_directives.push(dd.name.as_str());
+            }
+            ast::Definition::Schema(sd) => {
+                let event = match first_query_root(&sd.root_operation_types) {
+                    Some(name) => QueryRootEvent::SchemaDef(name),
+                    None => QueryRootEvent::SchemaDefEmpty,
+                };
+                query_root = query_root.transition(event);
+            }
+            ast::Definition::SchemaExtension(ext) => {
+                for root in &ext.root_operation_types {
+                    match root.operation_type {
+                        ast::OperationType::Query => {
+                            query_root = query_root
+                                .transition(QueryRootEvent::ExtSchema(root.type_name.as_str()));
+                        }
+                        ast::OperationType::Mutation | ast::OperationType::Subscription => {}
+                    }
+                }
+            }
+            ast::Definition::DirectiveExtension(_)
+            | ast::Definition::Operation(_)
+            | ast::Definition::Fragment(_) => {}
+        }
+    }
+
+    DefinitionScan {
+        query_type: query_root.finish(),
+        defined_types,
+        defined_directives,
+        has_type_extensions,
+        entity_hint,
+    }
+}
+
 /// Names the transform adds; user schemas must not define them.
 pub const RESERVED_TYPE_NAMES: [&str; 3] = ["_Service", "_Entity", "_Any"];
 
@@ -185,57 +378,13 @@ fn transform_documents(
             .unwrap_or("key");
         let interface_object_name = spec.directive_name(FederationDirective::InterfaceObject);
 
-        let mut query_type: Option<&str> = None;
-        let mut defined_types: HashSet<&str, FnvBuildHasher> =
-            HashSet::with_capacity_and_hasher(definitions.len(), FnvBuildHasher);
-        let mut defined_directives: Vec<&str> = Vec::new();
-        let mut has_type_extensions = false;
-        let mut entity_hint = 0usize;
-        for def in &definitions {
-            match def {
-                ast::Definition::Type(td) => {
-                    defined_types.insert(td.name().as_str());
-                    let dirs = match td {
-                        ast::TypeDefinition::Object(o) => o.directives.as_slice(),
-                        ast::TypeDefinition::Interface(i) => i.directives.as_slice(),
-                        _ => &[],
-                    };
-                    if dirs.iter().any(|d| d.name.as_str() == key_name) {
-                        entity_hint += 1;
-                    }
-                }
-                ast::Definition::TypeExtension(ext) => {
-                    has_type_extensions = true;
-                    let dirs = match ext {
-                        ast::TypeExtension::Object(o) => o.directives.as_slice(),
-                        ast::TypeExtension::Interface(i) => i.directives.as_slice(),
-                        _ => &[],
-                    };
-                    if dirs.iter().any(|d| d.name.as_str() == key_name) {
-                        entity_hint += 1;
-                    }
-                }
-                ast::Definition::Directive(dd) => {
-                    defined_directives.push(dd.name.as_str());
-                }
-                ast::Definition::Schema(ast::SchemaDefinition {
-                    root_operation_types,
-                    ..
-                })
-                | ast::Definition::SchemaExtension(ast::SchemaExtension {
-                    root_operation_types,
-                    ..
-                }) => {
-                    for root in root_operation_types {
-                        if root.operation_type == ast::OperationType::Query {
-                            query_type = Some(root.type_name.as_str());
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        let query_type_str = query_type.unwrap_or("Query");
+        let DefinitionScan {
+            query_type: query_type_str,
+            mut defined_types,
+            defined_directives,
+            has_type_extensions,
+            entity_hint,
+        } = scan_definitions(&definitions, key_name);
 
         // Record orphan extensions to promote in place once borrows of `definitions` end.
         let mut promote_indices = Vec::new();
@@ -677,5 +826,151 @@ fn promote_extension(ext: ast::TypeExtension) -> ast::TypeDefinition {
                 span: e.span,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pins every `(QueryRootState, QueryRootEvent)` pair (5 x 3 = 15 rows)
+    /// against `Transition` in `spec/TransformRoots.tla`.
+    #[test]
+    fn query_root_transition_agrees_with_spec_on_every_pair() {
+        use QueryRootEvent as E;
+        use QueryRootState as S;
+
+        let table: [(S<'static>, E<'static>, S<'static>); 15] = [
+            // BeforeSchemaUnbound
+            (
+                S::BeforeSchemaUnbound,
+                E::SchemaDefEmpty,
+                S::AfterSchemaUnbound,
+            ),
+            (
+                S::BeforeSchemaUnbound,
+                E::SchemaDef("S1"),
+                S::AfterSchemaFromSchema("S1"),
+            ),
+            (
+                S::BeforeSchemaUnbound,
+                E::ExtSchema("E1"),
+                S::BeforeSchemaFromExt("E1"),
+            ),
+            // BeforeSchemaFromExt
+            (
+                S::BeforeSchemaFromExt("E1"),
+                E::SchemaDefEmpty,
+                S::AfterSchemaFromExt("E1"),
+            ),
+            (
+                S::BeforeSchemaFromExt("E1"),
+                E::SchemaDef("S1"),
+                S::AfterSchemaFromSchema("S1"),
+            ),
+            (
+                S::BeforeSchemaFromExt("E1"),
+                E::ExtSchema("E2"),
+                S::BeforeSchemaFromExt("E1"),
+            ),
+            // AfterSchemaUnbound
+            (
+                S::AfterSchemaUnbound,
+                E::SchemaDefEmpty,
+                S::AfterSchemaUnbound,
+            ),
+            (
+                S::AfterSchemaUnbound,
+                E::SchemaDef("S2"),
+                S::AfterSchemaUnbound,
+            ),
+            (
+                S::AfterSchemaUnbound,
+                E::ExtSchema("E1"),
+                S::AfterSchemaFromExt("E1"),
+            ),
+            // AfterSchemaFromExt
+            (
+                S::AfterSchemaFromExt("E1"),
+                E::SchemaDefEmpty,
+                S::AfterSchemaFromExt("E1"),
+            ),
+            (
+                S::AfterSchemaFromExt("E1"),
+                E::SchemaDef("S2"),
+                S::AfterSchemaFromExt("E1"),
+            ),
+            (
+                S::AfterSchemaFromExt("E1"),
+                E::ExtSchema("E2"),
+                S::AfterSchemaFromExt("E1"),
+            ),
+            // AfterSchemaFromSchema
+            (
+                S::AfterSchemaFromSchema("S1"),
+                E::SchemaDefEmpty,
+                S::AfterSchemaFromSchema("S1"),
+            ),
+            (
+                S::AfterSchemaFromSchema("S1"),
+                E::SchemaDef("S2"),
+                S::AfterSchemaFromSchema("S1"),
+            ),
+            (
+                S::AfterSchemaFromSchema("S1"),
+                E::ExtSchema("E1"),
+                S::AfterSchemaFromSchema("S1"),
+            ),
+        ];
+
+        for (state, event, expected) in table {
+            assert_eq!(
+                state.transition(event),
+                expected,
+                "transition mismatch for ({state:?}, {event:?})"
+            );
+        }
+    }
+
+    /// Pins `QueryRootState::finish` on every state variant against `Finish`
+    /// in `spec/TransformRoots.tla`.
+    #[test]
+    fn query_root_finish_agrees_with_spec() {
+        use QueryRootState as S;
+
+        assert_eq!(S::BeforeSchemaUnbound.finish(), "Query");
+        assert_eq!(S::BeforeSchemaFromExt("E1").finish(), "E1");
+        assert_eq!(S::AfterSchemaUnbound.finish(), "Query");
+        assert_eq!(S::AfterSchemaFromExt("E1").finish(), "E1");
+        assert_eq!(S::AfterSchemaFromSchema("S1").finish(), "S1");
+    }
+
+    /// Verifies `first_query_root` ignores mutation/subscription entries and
+    /// selects the first `query:` entry when duplicates appear in one block.
+    #[test]
+    fn first_query_root_picks_first_query_and_skips_other_ops() {
+        let span = ast::Span::new(0, 0);
+        let root = |op, name| ast::RootOperationTypeDefinition {
+            operation_type: op,
+            type_name: ast::Name::new(name, span),
+            span,
+        };
+
+        assert_eq!(first_query_root(&[]), None);
+        assert_eq!(
+            first_query_root(&[
+                root(ast::OperationType::Mutation, "M"),
+                root(ast::OperationType::Subscription, "Sub"),
+            ]),
+            None
+        );
+        assert_eq!(
+            first_query_root(&[
+                root(ast::OperationType::Mutation, "M"),
+                root(ast::OperationType::Query, "Q1"),
+                root(ast::OperationType::Query, "Q2"),
+            ]),
+            Some("Q1")
+        );
     }
 }

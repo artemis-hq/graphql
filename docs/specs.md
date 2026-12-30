@@ -13,16 +13,16 @@ pre-fix models are preserved in git history.
 | Crate | Models |
 |---|---|
 | `artemis-parser` | `TokenStream`, `Nesting`, `StringScan`, `Diagnostics` |
-| `artemis-dataloader` | `KeyCache`, `BatchWaiters`, `WakerDrop`, `ChunkedDispatch`, `LoadManyFuture`, `WaveDispatch`, `PendingQueue`, `RunDriver` |
-| `artemis-core` | `DispatchDriver`, `DefaultCoercion`, `FieldTiming`, `SubscriptionStream`, `IncrementalDispatch`, `Publisher`, `HookClose`, `RequestEntry`, `RequestInstrumentations`, `ParseValidation`, `PersistedApq`, `PersistedOperations`, `DocumentCacheTable`, `LocalContextTree`, `StreamLocal`, `StreamBatchHandoff`, `IncrementalExecuteHandoff`, `SubscriptionEventLocal`, `ResolverRegistry`, `CacheControl`, `ResponseHeaders`, `Timeout`, `TimerWorker`, `StreamTimeout`, `TimedExecute`, `DetachedListWork`, `WrappedField` |
-| `artemis-federation` | `Entities`, `LinkResolution`, `TraceLifecycle`, `TraceTree`, `TraceEncoder`, `SubgraphBuilder` |
+| `artemis-dataloader` | `BatchTable`, `KeyCache`, `BatchWaiters`, `WakerDrop`, `ChunkedDispatch`, `LoadManyFuture`, `WaveDispatch`, `PendingQueue`, `RunDriver` |
+| `artemis-core` | `DispatchDriver`, `DefaultCoercion`, `FieldTiming`, `SubscriptionStream`, `IncrementalDispatch`, `Publisher`, `HookClose`, `RequestEntry`, `RequestInstrumentations`, `ParseValidation`, `PersistedApq`, `PersistedOperations`, `DocumentCacheTable`, `LocalContextTree`, `StreamLocal`, `StreamBatchHandoff`, `IncrementalExecuteHandoff`, `SubscriptionEventLocal`, `ResolverRegistry`, `CacheControl`, `ResponseHeaders`, `Timeout`, `TimerWorker`, `StreamTimeout`, `TimedIncrementalCommit`, `TimedExecute`, `DetachedListWork`, `CollectListStream`, `ObjectFieldStaging`, `ResolveFuture`, `WrappedField` |
+| `artemis-federation` | `Entities`, `LinkResolution`, `TraceLifecycle`, `TraceTree`, `TraceEncoder`, `SubgraphBuilder`, `TransformRoots` |
 | `artemis-server` | `Build`, `RequestScope`, `SubscriptionScope`, `Pipeline`, `JoinAllFutures`, `CompositeDispatcher`, `SdlIndex` |
 | `artemis-opentelemetry` | `ParentContext`, `SpanLifecycle`, `RequestTrace`, `OperationMetadata`, `Traceparent` |
 | `artemis-axum` | `HttpRequest`, `Negotiation`, `ExtractorResponse`, `RequestTimeout`, `ContextHookChain`, `ResponseBuf`, `SseResponse`, `MultipartBody`, `ShutdownWait`, `ShutdownDrain`, `WsConnection`, `WsDriver`, `WsDriverPoll`, `WsFrameBuf`, `WsOpTable`, `ConnWake` |
-| `artemis-macros-impl` | `AttrArgs`, `Params`, `ObjectAttrs`, `InputFields`, `Expansion`, `EntityJoin`, `SchemaSource`, `MacroSdlCache` |
+| `artemis-macros-impl` | `AttrArgs`, `Params`, `ObjectAttrs`, `InputFields`, `Expansion`, `EntityJoin`, `SchemaSource`, `SchemaIndex`, `MacroSdlCache` |
 | `artemis-code-first` | `TypeRegistration`, `SchemaEmission` |
 | `artemis-codegenerator` | `ModelBuild`, `Classification`, `Naming`, `Options`, `Output` |
-| `artemis-test` | `BlockOn`, `TestStream`, `IncrementalMerge`, `WsClient`, `WsSocket`, `SseReader`, `SseStream` |
+| `artemis-test` | `BlockOn`, `TestStream`, `IncrementalMerge`, `WsClient`, `WsConnection`, `WsSocket`, `SseReader`, `SseResponse`, `SseStream` |
 
 ## Running them
 

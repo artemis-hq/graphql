@@ -179,6 +179,37 @@ TLA+ specifications for the state machines in `artemis-federation`.
   states. Pinned row-by-row to Rust by
   `subgraph::tests::schema_source_transition_table_matches_spec`, with
   regression tests in `tests/federation/implicit_states.rs`.
+- [`TransformRoots.tla`](TransformRoots.tla) models `TransformedSubgraph`'s
+  query-root resolution state machine (`QueryRootState`, `QueryRootEvent`,
+  `QueryRootState::transition`, `QueryRootState::finish`, `first_query_root`,
+  and `scan_definitions` in `src/transform.rs`) across every interleaving of a
+  first `schema { ... }` block (absent, without `query:`, with one `query:`, or
+  with duplicate `query:` entries), an optional repeated `schema { ... }` block
+  (with or without `query:`), and up to two `extend schema { query: ... }`
+  bindings. `Transition(s, curBound, ev, evName)` is the exact 15-row
+  transition table of `QueryRootState::transition` and `Finish(s, curBound)` is
+  `QueryRootState::finish`, pinned row-for-row by
+  `transform::tests::query_root_transition_agrees_with_spec_on_every_pair`,
+  `transform::tests::query_root_finish_agrees_with_spec`, and
+  `transform::tests::first_query_root_picks_first_query_and_skips_other_ops`.
+  Replacing the last-write-wins `query_type: Option<&str>` with
+  `QueryRootState` (`BeforeSchemaUnbound`, `BeforeSchemaFromExt`,
+  `AfterSchemaUnbound`, `AfterSchemaFromExt`, `AfterSchemaFromSchema`) aligns
+  subgraph transformation with `artemis-core` and PR #270: the first
+  `schema { ... }` takes precedence over `extend schema { ... }` in every
+  document order, first-wins applies within each source, repeated
+  `schema { ... }` blocks after the first are skipped (even when the first
+  omitted `query:`), and unbound states default to `"Query"`. It checks
+  payload/state alignment (`PayloadMatchesState`), locked `schema` precedence
+  (`SchemaBindingLocked`), that repeated `schema` blocks and duplicate `query:`
+  entries never bind (`RepeatSchemaNeverBinds`, `SecondExtNeverBinds`), exact
+  order-independent agreement with `artemis-core` wherever core resolves a
+  query root (`ResultMatchesCore`; after an explicit `schema { ... }` with no
+  `query:` binding anywhere, core reports `Query root type must be provided.`
+  while the transform defaults to `"Query"`), and
+  complete scanning before `finish()` (`FinishedOnlyWhenEmpty`). 243 distinct
+  states (depth 6), all 9 probes reached. Regression tests live in
+  `tests/federation/implicit_states.rs`.
 
 Historical pre-refactor models are preserved in git history. Regression tests
 covering the original violations live in `tests/federation/implicit_states.rs`,
@@ -195,7 +226,7 @@ npx --yes tla@0.0.15 -continue crates/artemis-federation/spec/LinkResolution.tla
 npx --yes tla@0.0.15 -continue crates/artemis-federation/spec/Entities.tla \
   | grep "violated" | sort | uniq -c
 
-for m in TraceLifecycle TraceTree TraceEncoder SubgraphBuilder; do
+for m in TraceLifecycle TraceTree TraceEncoder SubgraphBuilder TransformRoots; do
   npx --yes tla@0.0.15 -continue crates/artemis-federation/spec/$m.tla \
     | grep "violated" | sort | uniq -c
 done
@@ -210,7 +241,8 @@ Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all 6 probes in
 `LinkResolution.cfg`, all 18 in `Entities.cfg`, all 18 in
 `TraceLifecycle.cfg`, all 10 in `TraceTree.cfg`, all 4 in
-`TraceEncoder.cfg`, and all 10 in `SubgraphBuilder.cfg` must appear).
+`TraceEncoder.cfg`, all 10 in `SubgraphBuilder.cfg`, and all 9 in
+`TransformRoots.cfg` must appear).
 Any other name in the list is a bug in the code or in the model; drop the
 `grep` to see its shortest counterexample trace.
 
@@ -242,7 +274,11 @@ Any other name in the list is a bug in the code or in the model; drop the
 - `SchemaSource`, `SchemaSourceEvent`, `transition_schema_source`,
   `SchemaSource::resolve`, or `SubgraphBuilder::{add_sdl, add_ast,
   add_transformed, build}` in `src/subgraph.rs` change, or a new schema-input
-  method is added to `SubgraphBuilder`.
+  method is added to `SubgraphBuilder`;
+- `QueryRootState`, `QueryRootEvent`, `QueryRootState::transition`,
+  `QueryRootState::finish`, `first_query_root`, or `scan_definitions` in
+  `src/transform.rs` change, or `artemis-core` changes how `schema { ... }` /
+  `extend schema { ... }` root bindings are resolved.
 
 ## What they do not cover
 
@@ -285,6 +321,12 @@ Any other name in the list is a bug in the code or in the model; drop the
   inputs. SDL parsing, federation transformation (`TransformedSubgraph`),
   entity resolver validation, and downstream `SchemaBuilder` checks are
   abstracted away and covered by `LinkResolution.tla` and the Rust test suite.
+- `TransformRoots.tla` checks every interleaving of up to two `schema { ... }`
+  blocks and up to two `extend schema { query: ... }` bindings (243 distinct
+  states, depth 6). Mutation/subscription root operations, reserved-field
+  diagnostics (`_service` / `_entities`), synthetic query type emission, and
+  downstream `artemis-core` duplicate-root diagnostics are covered by
+  `transform::tests` and `tests/federation/implicit_states.rs`.
 - The core `ErrorSink` (`artemis-core/src/error.rs`) is not modeled: it has
   one state that accepts writes (shared by reference through
   `ResolveContext<'a>` and guarded by a `Mutex`), and `into_errors(self)`

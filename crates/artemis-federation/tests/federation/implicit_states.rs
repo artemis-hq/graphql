@@ -1349,3 +1349,209 @@ fn mixed_transformed_and_invalid_sdl_preserves_all_parse_errors_regardless_of_or
         "{err_parse_only}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// TR-2 / TR-3 / TR-4 (spec/TransformRoots.tla): `transform_documents`
+// previously resolved `query_type` with last-write-wins across both
+// `schema { ... }` and `extend schema { ... }`, disagreeing with
+// `artemis-core` when `extend schema` followed `schema`, when duplicate
+// `query:` roots appeared, or when a repeated `schema { ... }` block
+// followed the first.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn transform_root_schema_wins_over_extend_schema_in_every_order() {
+    let schema_doc = r#"
+        schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"]) {
+            query: SchemaQuery
+        }
+        type SchemaQuery { a: Int }
+        type ExtQuery { b: Int }
+    "#;
+    let ext_doc = "
+        extend schema {
+            query: ExtQuery
+        }
+    ";
+
+    let forward = TransformedSubgraph::from_documents(vec![
+        artemis_federation::transform::parse_sdl(schema_doc).unwrap(),
+        artemis_federation::transform::parse_sdl(ext_doc).unwrap(),
+    ])
+    .expect("transform succeeds; schema-level duplicate diagnostics belong to artemis-core");
+
+    let reverse = TransformedSubgraph::from_documents(vec![
+        artemis_federation::transform::parse_sdl(ext_doc).unwrap(),
+        artemis_federation::transform::parse_sdl(schema_doc).unwrap(),
+    ])
+    .expect("transform succeeds regardless of document order");
+
+    assert_eq!(forward.metadata.query_type, "SchemaQuery");
+    assert_eq!(reverse.metadata.query_type, "SchemaQuery");
+
+    // Synthetic `_service` extension attaches to `SchemaQuery` in both orders, never `ExtQuery`.
+    for transformed in [&forward, &reverse] {
+        let printed = artemis_parser::print_document(&transformed.document);
+        assert!(
+            printed.contains("extend type SchemaQuery {\n  _service: _Service!\n}"),
+            "expected synthetic _service on SchemaQuery, got:\n{printed}"
+        );
+        assert!(
+            !printed.contains("extend type ExtQuery"),
+            "must not attach synthetic _service to losing ExtQuery:\n{printed}"
+        );
+    }
+
+    // Building the full subgraph still reports artemis-core's duplicate query root diagnostic.
+    let err = SubgraphBuilder::new()
+        .add_sdl(schema_doc)
+        .add_sdl(ext_doc)
+        .build()
+        .expect_err("artemis-core rejects duplicate query root");
+    assert!(err.has(DiagnosticCode::InvalidSchema), "{err}");
+    assert!(
+        err.to_string()
+            .contains("Must provide only one query type in schema."),
+        "{err}"
+    );
+}
+
+#[test]
+fn transform_root_reserved_field_check_targets_winning_schema_query() {
+    // `_service` on the winning `schema` query type must be caught even when an
+    // `extend schema { query: ExtQuery }` follows it.
+    let err = TransformedSubgraph::from_sdl(
+        r#"
+        schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"]) {
+            query: SchemaQuery
+        }
+        extend schema {
+            query: ExtQuery
+        }
+        type SchemaQuery { _service: String }
+        type ExtQuery { ok: Int }
+        "#,
+    )
+    .expect_err("reserved _service on winning SchemaQuery must fail");
+    assert!(err.has(DiagnosticCode::ReservedName), "{err}");
+    assert!(err.to_string().contains("SchemaQuery._service"), "{err}");
+
+    // Conversely, `_service` on the losing `ExtQuery` is not treated as the
+    // query root's reserved field during transform.
+    let ok = TransformedSubgraph::from_sdl(
+        r#"
+        schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"]) {
+            query: SchemaQuery
+        }
+        extend schema {
+            query: ExtQuery
+        }
+        type SchemaQuery { ok: Int }
+        type ExtQuery { _service: String }
+        "#,
+    )
+    .expect("transform checks reserved fields on winning SchemaQuery only");
+    assert_eq!(ok.metadata.query_type, "SchemaQuery");
+}
+
+#[test]
+fn transform_root_first_wins_within_schema_and_extend_schema() {
+    // Duplicate `query:` inside a single `schema` block: first wins.
+    let dup_in_schema = TransformedSubgraph::from_sdl(
+        "
+        schema {
+            query: FirstSchemaQ
+            query: SecondSchemaQ
+        }
+        type FirstSchemaQ { a: Int }
+        type SecondSchemaQ { b: Int }
+        ",
+    )
+    .expect("transform succeeds");
+    assert_eq!(dup_in_schema.metadata.query_type, "FirstSchemaQ");
+
+    // Duplicate `query:` across multiple `extend schema` blocks: first wins.
+    let dup_ext_blocks = TransformedSubgraph::from_documents(vec![
+        artemis_federation::transform::parse_sdl("extend schema { query: FirstExtQ }").unwrap(),
+        artemis_federation::transform::parse_sdl("extend schema { query: SecondExtQ }").unwrap(),
+        artemis_federation::transform::parse_sdl(
+            "type FirstExtQ { a: Int } type SecondExtQ { b: Int }",
+        )
+        .unwrap(),
+    ])
+    .expect("transform succeeds");
+    assert_eq!(dup_ext_blocks.metadata.query_type, "FirstExtQ");
+
+    // Duplicate `query:` inside a single `extend schema` block: first wins.
+    let dup_in_ext = TransformedSubgraph::from_sdl(
+        "
+        extend schema {
+            query: FirstExtQ
+            query: SecondExtQ
+        }
+        type FirstExtQ { a: Int }
+        type SecondExtQ { b: Int }
+        ",
+    )
+    .expect("transform succeeds");
+    assert_eq!(dup_in_ext.metadata.query_type, "FirstExtQ");
+}
+
+#[test]
+fn transform_root_repeated_schema_blocks_are_skipped() {
+    // Second `schema { query: Q2 }` after `schema { query: Q1 }` is ignored.
+    let two_query_schemas = TransformedSubgraph::from_sdl(
+        "
+        schema { query: Q1 }
+        schema { query: Q2 }
+        type Q1 { a: Int }
+        type Q2 { b: Int }
+        ",
+    )
+    .expect("transform succeeds");
+    assert_eq!(two_query_schemas.metadata.query_type, "Q1");
+
+    // First `schema` has only `mutation:`; second `schema` has `query: Q2`.
+    // Repeated `schema` is ignored (matching artemis-core), so query falls back
+    // to `"Query"` when no `extend schema { query: ... }` exists.
+    let no_query_then_repeat = TransformedSubgraph::from_sdl(
+        "
+        schema { mutation: M }
+        schema { query: Q2 }
+        type M { ok: Boolean }
+        type Q2 { b: Int }
+        ",
+    )
+    .expect("transform succeeds");
+    assert_eq!(no_query_then_repeat.metadata.query_type, "Query");
+
+    // When `extend schema { query: ExtQ }` is also present alongside a first
+    // `schema { mutation: M }` and a repeated `schema { query: Q2 }`, `ExtQ`
+    // wins in every legal order where `schema { mutation: M }` is first.
+    let s1 = "schema { mutation: M } type M { ok: Boolean }";
+    let s2 = "schema { query: Q2 } type Q2 { b: Int }";
+    let ext = "extend schema { query: ExtQ } type ExtQ { a: Int }";
+    for order in [[ext, s1, s2], [s1, ext, s2], [s1, s2, ext]] {
+        let docs = order
+            .into_iter()
+            .map(|src| artemis_federation::transform::parse_sdl(src).unwrap())
+            .collect();
+        let transformed = TransformedSubgraph::from_documents(docs).expect("transform succeeds");
+        assert_eq!(
+            transformed.metadata.query_type, "ExtQ",
+            "ExtQ must win over repeated schema block in every order"
+        );
+    }
+
+    // Valid single `schema { mutation: M }` + `extend schema { query: ExtQ }`
+    // (in either order) builds cleanly end-to-end and agrees with artemis-core.
+    for order in [[s1, ext], [ext, s1]] {
+        let mut builder = SubgraphBuilder::new();
+        for src in order {
+            builder = builder.add_sdl(src);
+        }
+        let subgraph = builder.build().expect("valid subgraph");
+        assert_eq!(subgraph.metadata().query_type, "ExtQ");
+        assert_eq!(subgraph.schema().query_type_name(), "ExtQ");
+    }
+}

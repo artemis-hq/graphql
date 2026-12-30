@@ -589,11 +589,17 @@ pub(crate) enum ApplicationRole {
 
 /// Classify an application named `is_link_name ? <link directive> : <other>`
 /// whose `url:` names `url`.
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn classify_application(is_link_name: bool, url: UrlKind) -> ApplicationRole {
-    match (is_link_name, url) {
-        (true, _) => ApplicationRole::Link,
-        (false, UrlKind::LinkSpec | UrlKind::Federation) => ApplicationRole::Misnamed,
-        (false, UrlKind::Other) => ApplicationRole::Other,
+    if is_link_name {
+        match url {
+            UrlKind::LinkSpec | UrlKind::Federation | UrlKind::Other => ApplicationRole::Link,
+        }
+    } else {
+        match url {
+            UrlKind::LinkSpec | UrlKind::Federation => ApplicationRole::Misnamed,
+            UrlKind::Other => ApplicationRole::Other,
+        }
     }
 }
 
