@@ -174,14 +174,14 @@ pub enum ValidationCacheability {
     /// accept/reject result for every request against the same schema (for
     /// example [`MaxDepthInstrumentation`] and [`MaxComplexityInstrumentation`]).
     ///
-    /// When an outer parse hook returns [`ParseResult::validated`], inner
+    /// When an outer parse hook returns [`ParseResult::Validated`], inner
     /// `DocumentOnly` hooks are skipped because the cached document already
     /// passed them before being stored.
     DocumentOnly,
     /// Validation may depend on per-request inputs (`ValidateContext::data`,
     /// `extensions`, `operation_name`, per-request state, or dynamic policy).
     ///
-    /// Even when a parse hook returns [`ParseResult::validated`], `PerRequest`
+    /// Even when a parse hook returns [`ParseResult::Validated`], `PerRequest`
     /// hooks still run during the validation phase (with the built-in GraphQL
     /// validator and inner `DocumentOnly` hooks skipped) so a cache hit cannot
     /// let a request through that these hooks would reject.

@@ -28,7 +28,7 @@
 //! # Validation reuse and depth guard
 //!
 //! Both modes serve validated `Arc<ast::Document>`s via
-//! [`ParseResult::validated`] and declare [`InstrumentationPhases::REQUEST`] |
+//! [`ParseResult::Validated`] and declare [`InstrumentationPhases::REQUEST`] |
 //! [`InstrumentationPhases::PARSE`] | [`InstrumentationPhases::VALIDATE`],
 //! keeping execution, field resolution, compiled subscriptions, and incremental
 //! delivery on their uninstrumented fast paths. Following
@@ -758,14 +758,14 @@ impl TrustedOperationsConfig {
 struct CachedManifestEntry {
     doc: Arc<ast::Document>,
     /// Pre-wrapped `PARSE`-only instrumentation slice returning
-    /// `ParseResult::validated(doc)` so `artemis-server` can serve manifest
+    /// `ParseResult::Validated(doc)` so `artemis-server` can serve manifest
     /// hits on the unboxed fast path with zero per-request `Arc`/`Vec`
     /// allocations via `ExecutionRequest::shared_instrumentations`.
     parse_hit: Arc<[Arc<dyn Instrumentation>]>,
 }
 
 /// Minimal `PARSE`-only [`Instrumentation`] returning a pre-validated
-/// `Arc<ast::Document>` via [`ParseResult::validated`].
+/// `Arc<ast::Document>` via [`ParseResult::Validated`].
 ///
 /// Declaring only [`InstrumentationPhases::PARSE`] keeps `artemis_core::execute`
 /// on its unboxed parse/validate-only fast path while preserving
@@ -785,7 +785,7 @@ impl Instrumentation for PreValidatedDoc {
 
     #[inline]
     fn wrap_parse<'a>(&'a self, _ctx: ParseContext<'a>, _next: NextParse<'a>) -> ParseResult {
-        ParseResult::validated(Arc::clone(&self.0))
+        ParseResult::Validated(Arc::clone(&self.0))
     }
 }
 
@@ -2092,7 +2092,7 @@ impl Instrumentation for PersistedOperations {
 
     fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
         if let Some(PersistedState::ValidatedHit(doc)) = ctx.state::<PersistedState>() {
-            return ParseResult::validated(Arc::clone(doc));
+            return ParseResult::Validated(Arc::clone(doc));
         }
         next.run(ctx)
     }

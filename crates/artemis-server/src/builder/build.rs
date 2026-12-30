@@ -1106,12 +1106,12 @@ struct EventValue;
 impl FieldResolver for EventValue {
     #[inline]
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
-        ResolveFuture::ready_value(Ok(ctx.parent.clone()))
+        ResolveFuture::ok(ctx.parent.clone())
     }
 
     #[inline]
     fn resolve_detached(&self, ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
-        Some(ResolveFuture::ready_value(Ok(ctx.parent.clone())))
+        Some(ResolveFuture::ok(ctx.parent.clone()))
     }
 
     #[inline]
@@ -1119,6 +1119,6 @@ impl FieldResolver for EventValue {
         &'a self,
         ctx: ResolveContext<'_>,
     ) -> Option<ResolveFuture<'a>> {
-        Some(ResolveFuture::ready_value(Ok(ctx.parent.clone())))
+        Some(ResolveFuture::ok(ctx.parent.clone()))
     }
 }

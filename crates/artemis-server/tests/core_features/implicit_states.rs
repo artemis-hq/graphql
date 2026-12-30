@@ -268,7 +268,7 @@ fn directive_wiring_on_list_stream_is_not_bypassed_under_stream() {
     struct DenyResolver;
     impl FieldResolver for DenyResolver {
         fn resolve<'a>(&'a self, _ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
-            ResolveFuture::ready_value(Err(FieldError::new("forbidden")))
+            ResolveFuture::err(FieldError::new("forbidden"))
         }
     }
 

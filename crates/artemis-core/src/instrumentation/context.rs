@@ -1041,6 +1041,11 @@ pub enum ParseResult {
     Validated(Arc<ast::Document>),
     /// Syntax/parse errors, aborting the request before validation or
     /// execution.
+    ///
+    /// Should contain at least one error; if an [`Instrumentation::wrap_parse`]
+    /// hook returns an empty `Vec`, [`NextParse::run`] inserts a generic
+    /// `"parse failed"` [`GraphQLError`] so `on_parse_end`, enclosing hooks,
+    /// and the GraphQL response never observe an error-less failure.
     Errors(Vec<GraphQLError>),
 }
 
@@ -1050,28 +1055,10 @@ const _: () = assert!(
     std::mem::size_of::<ParseResult>()
         <= std::mem::size_of::<Result<Arc<ast::Document>, Vec<GraphQLError>>>()
 );
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<ParseResult>() == 24);
 
 impl ParseResult {
-    /// Return a freshly parsed (not yet validated) document.
-    #[inline]
-    pub const fn parsed(document: Arc<ast::Document>) -> Self {
-        Self::Parsed(document)
-    }
-
-    /// Return a cached document that has already passed validation and
-    /// validation-time guards; the executor will skip both parsing and
-    /// built-in validation.
-    #[inline]
-    pub const fn validated(document: Arc<ast::Document>) -> Self {
-        Self::Validated(document)
-    }
-
-    /// Return parse errors, aborting the request before validation or execution.
-    #[inline]
-    pub const fn errors(errors: Vec<GraphQLError>) -> Self {
-        Self::Errors(errors)
-    }
-
     /// `true` if parsing produced a document with no errors
     /// ([`Self::Parsed`] or [`Self::Validated`]).
     #[inline]
@@ -1118,30 +1105,30 @@ impl ParseResult {
         }
     }
 
-    /// Mutably borrow the parsed or validated document, or `None` for
-    /// [`Self::Errors`].
-    ///
-    /// The variant is left unchanged: editing the document of a
-    /// [`Self::Validated`] result still skips built-in validation, so the
-    /// caller vouches for the edited document. Return
-    /// [`ParseResult::parsed`] instead to have it validated.
-    #[inline]
-    #[deny(clippy::wildcard_enum_match_arm)]
-    pub const fn document_mut(&mut self) -> Option<&mut Arc<ast::Document>> {
-        match self {
-            Self::Parsed(doc) | Self::Validated(doc) => Some(doc),
-            Self::Errors(_) => None,
-        }
-    }
-
     /// Borrow parse errors as a slice (empty for [`Self::Parsed`] and
     /// [`Self::Validated`]).
     #[inline]
     #[deny(clippy::wildcard_enum_match_arm)]
-    pub const fn errors_slice(&self) -> &[GraphQLError] {
+    pub const fn errors(&self) -> &[GraphQLError] {
         match self {
             Self::Errors(errs) => errs.as_slice(),
             Self::Parsed(_) | Self::Validated(_) => &[],
+        }
+    }
+
+    /// Ensure [`Self::Errors`] carries at least one [`GraphQLError`] so
+    /// downstream hooks (`on_parse_end`, tracing spans) and GraphQL responses
+    /// never observe an error-less failure.
+    #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) fn normalize_empty_errors(&mut self) {
+        match self {
+            Self::Errors(errs) => {
+                if errs.is_empty() {
+                    errs.push(GraphQLError::new("parse failed"));
+                }
+            }
+            Self::Parsed(_) | Self::Validated(_) => {}
         }
     }
 
@@ -1413,7 +1400,7 @@ impl<'a> ValidateContext<'a> {
     }
 
     /// `true` when the document was served from a parse hook as
-    /// [`ParseResult::validated`] and this validation pass is running only
+    /// [`ParseResult::Validated`] and this validation pass is running only
     /// per-request or outer hooks (the built-in GraphQL validator is skipped).
     #[inline]
     pub const fn already_validated(&self) -> bool {
@@ -1622,35 +1609,44 @@ mod tests {
 
     #[test]
     fn parse_result_accessors_reflect_enum_variant() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<ParseResult>(), 24);
+
         let doc = Arc::new(ast::parse("{ a }").into_result().expect("valid"));
 
-        let mut parsed = ParseResult::parsed(Arc::clone(&doc));
+        let mut parsed = ParseResult::Parsed(Arc::clone(&doc));
+        parsed.normalize_empty_errors();
         assert!(parsed.is_ok());
         assert!(!parsed.is_err());
         assert!(!parsed.is_validated());
         assert!(Arc::ptr_eq(parsed.document().unwrap(), &doc));
-        assert!(parsed.document_mut().is_some());
-        assert_eq!(parsed.errors_slice(), []);
+        assert_eq!(parsed.errors(), []);
         assert!(Arc::ptr_eq(&parsed.into_result().unwrap(), &doc));
 
-        let mut validated = ParseResult::validated(Arc::clone(&doc));
+        let mut validated = ParseResult::Validated(Arc::clone(&doc));
+        validated.normalize_empty_errors();
         assert!(validated.is_ok());
         assert!(!validated.is_err());
         assert!(validated.is_validated());
         assert!(Arc::ptr_eq(validated.document().unwrap(), &doc));
-        assert!(validated.document_mut().is_some());
-        assert_eq!(validated.errors_slice(), []);
+        assert_eq!(validated.errors(), []);
         assert!(Arc::ptr_eq(&validated.into_result().unwrap(), &doc));
 
-        let mut errors = ParseResult::errors(vec![GraphQLError::new("syntax error")]);
+        let mut errors = ParseResult::Errors(vec![GraphQLError::new("syntax error")]);
+        errors.normalize_empty_errors();
         assert!(!errors.is_ok());
         assert!(errors.is_err());
         assert!(!errors.is_validated());
         assert!(errors.document().is_none());
-        assert!(errors.document_mut().is_none());
-        assert_eq!(errors.errors_slice().len(), 1);
-        assert_eq!(errors.errors_slice()[0].message, "syntax error");
+        assert_eq!(errors.errors().len(), 1);
+        assert_eq!(errors.errors()[0].message, "syntax error");
         assert_eq!(errors.into_result().unwrap_err().len(), 1);
+
+        let mut empty_errors = ParseResult::Errors(Vec::new());
+        empty_errors.normalize_empty_errors();
+        assert!(empty_errors.is_err());
+        assert_eq!(empty_errors.errors().len(), 1);
+        assert_eq!(empty_errors.errors()[0].message, "parse failed");
     }
 
     /// Pins all 12 `(ParseValidationPhase, ParseValidationEvent)` pairs of
@@ -1705,7 +1701,7 @@ mod tests {
 
         // Inner hook (2) produces a unique validated Arc<Document>.
         let doc_a = Arc::new(ast::parse("{ a }").into_result().expect("valid"));
-        let res_inner = ParseResult::validated(doc_a);
+        let res_inner = ParseResult::Validated(doc_a);
         state.on_hook_return(2, &res_inner);
         assert_eq!(state.phase(), ParseValidationPhase::Validated);
         assert_eq!(state.validated_by(), Some(2));
@@ -1718,7 +1714,7 @@ mod tests {
         // (ABA); allocating a fresh Arc must re-attribute to hook 0.
         drop(res_inner);
         let doc_b = Arc::new(ast::parse("{ b }").into_result().expect("valid"));
-        let mut res_outer = ParseResult::validated(doc_b);
+        let mut res_outer = ParseResult::Validated(doc_b);
         state.on_hook_return(0, &res_outer);
         assert_eq!(state.phase(), ParseValidationPhase::Validated);
         assert_eq!(state.validated_by(), Some(0));
@@ -1728,7 +1724,7 @@ mod tests {
         let mut state2 = ParseValidationState::Unvalidated;
         state2.on_hook_return(2, &res_outer);
         assert_eq!(state2.validated_by(), Some(2));
-        if let Some(doc_arc) = res_outer.document_mut() {
+        if let ParseResult::Validated(doc_arc) = &mut res_outer {
             let _mut_doc = Arc::make_mut(doc_arc);
         }
         state2.on_hook_return(0, &res_outer);

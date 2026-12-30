@@ -890,7 +890,7 @@ impl Instrumentation for PersistedByHash {
             && let Some(digest) = decode_hex(hex)
             && let Some(doc) = self.cache.get_by_sha256(&digest)
         {
-            return ParseResult::validated(doc);
+            return ParseResult::Validated(doc);
         }
         next.run(ctx)
     }

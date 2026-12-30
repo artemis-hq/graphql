@@ -121,9 +121,9 @@ impl Instrumentation for DocumentCache {
         if let Some(doc) = self.entries.read().unwrap().get(ctx.source) {
             self.hits.fetch_add(1, Ordering::SeqCst);
             return if self.skip_validation_on_hit {
-                ParseResult::validated(Arc::clone(doc))
+                ParseResult::Validated(Arc::clone(doc))
             } else {
-                ParseResult::parsed(Arc::clone(doc))
+                ParseResult::Parsed(Arc::clone(doc))
             };
         }
         self.misses.fetch_add(1, Ordering::SeqCst);

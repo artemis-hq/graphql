@@ -101,9 +101,7 @@ impl FieldWrapper for BlockHydrationInstrumentation {
             return next.resolve(ctx);
         };
         let Some(registry) = ctx.resolve.data_arc::<LoaderRegistry>() else {
-            return ResolveFuture::ready_value(Err(FieldError::new(
-                "missing LoaderRegistry in RequestData",
-            )));
+            return ResolveFuture::err(FieldError::new("missing LoaderRegistry in RequestData"));
         };
         ResolveFuture::pending(async move {
             let loader = registry
@@ -2005,7 +2003,7 @@ impl FieldWrapper for DropUnpolledNextWrapper {
     ) -> ResolveFuture<'a> {
         let unpolled = next.resolve(ctx);
         drop(unpolled);
-        ResolveFuture::ready_value(Ok(Value::from("fallback")))
+        ResolveFuture::ok(Value::from("fallback"))
     }
 }
 

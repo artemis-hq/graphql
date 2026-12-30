@@ -23,7 +23,7 @@ impl Instrumentation for InnerValidated {
         InstrumentationPhases::PARSE
     }
     fn wrap_parse<'a>(&'a self, _ctx: ParseContext<'a>, _next: NextParse<'a>) -> ParseResult {
-        ParseResult::validated(Arc::clone(&self.0))
+        ParseResult::Validated(Arc::clone(&self.0))
     }
 }
 
@@ -50,9 +50,9 @@ fn test_schema() -> Schema {
 }
 
 /// Trace (`spec/ParseValidation.tla`, `UnvalidatedRunsBuiltInValidation`):
-/// Hook 0 delegates to hook 1 which returns `ParseResult::validated(doc_a)`
+/// Hook 0 delegates to hook 1 which returns `ParseResult::Validated(doc_a)`
 /// (latching `validated_by = Some(1)`), and hook 0 then downgrades or
-/// replaces it with `ParseResult::parsed(invalid_doc)`.
+/// replaces it with `ParseResult::Parsed(invalid_doc)`.
 /// Built-in validation must still run and reject `invalid_doc`.
 #[tokio::test]
 async fn outer_downgrade_to_parsed_runs_builtin_validation() {
@@ -66,7 +66,7 @@ async fn outer_downgrade_to_parsed_runs_builtin_validation() {
         fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
             let res = next.run(ctx);
             if let Some(doc) = &self.replacement {
-                ParseResult::parsed(Arc::clone(doc))
+                ParseResult::Parsed(Arc::clone(doc))
             } else {
                 match res {
                     ParseResult::Validated(doc) => ParseResult::Parsed(doc),
@@ -129,7 +129,7 @@ async fn outer_downgrade_to_parsed_runs_builtin_validation() {
 
 /// Trace (`spec/ParseValidation.tla`, `UnvalidatedRunsCycleGuard`):
 /// Under `request.validate(false)`, an outer hook downgrades inner's
-/// `ParseResult::validated(valid_doc)` to `ParseResult::parsed(cyclic_doc)`.
+/// `ParseResult::Validated(valid_doc)` to `ParseResult::Parsed(cyclic_doc)`.
 /// `fragment_cycles::cycle_through_field` must NOT be skipped.
 #[tokio::test]
 async fn outer_downgrade_to_parsed_runs_fragment_cycle_guard_when_unvalidated() {
@@ -140,7 +140,7 @@ async fn outer_downgrade_to_parsed_runs_fragment_cycle_guard_when_unvalidated() 
         }
         fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
             let _ = next.run(ctx);
-            ParseResult::parsed(Arc::clone(&self.0))
+            ParseResult::Parsed(Arc::clone(&self.0))
         }
     }
 
@@ -162,8 +162,8 @@ async fn outer_downgrade_to_parsed_runs_fragment_cycle_guard_when_unvalidated() 
 /// Trace (`spec/ParseValidation.tla`, `AttributedValidatorExact` /
 /// `ValidationHookDispatchExact`):
 /// Hook 0 delegates to hook 1 (`PerRequest` validate), which returns
-/// `ParseResult::validated(doc_a)`. Hook 0 then swaps it for
-/// `ParseResult::validated(doc_b)`. Attribution must update to hook 0 so
+/// `ParseResult::Validated(doc_a)`. Hook 0 then swaps it for
+/// `ParseResult::Validated(doc_b)`. Attribution must update to hook 0 so
 /// hook 0 skips its own `wrap_validate` and hook 1's `PerRequest`
 /// `wrap_validate` runs on `doc_b`.
 #[tokio::test]
@@ -178,7 +178,7 @@ async fn outer_swap_validated_doc_reattributes_validator_and_runs_inner_per_requ
         }
         fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
             let _inner = next.run(ctx);
-            ParseResult::validated(Arc::clone(&self.doc_b))
+            ParseResult::Validated(Arc::clone(&self.doc_b))
         }
         fn wrap_validate<'a>(
             &'a self,
@@ -299,9 +299,9 @@ impl Instrumentation for OuterRecover {
         let res = next.run(ctx);
         assert!(res.is_err());
         if self.mark_validated {
-            ParseResult::validated(Arc::clone(&self.doc))
+            ParseResult::Validated(Arc::clone(&self.doc))
         } else {
-            ParseResult::parsed(Arc::clone(&self.doc))
+            ParseResult::Parsed(Arc::clone(&self.doc))
         }
     }
     fn wrap_validate<'a>(
@@ -326,7 +326,7 @@ impl Instrumentation for InnerPerReq {
         ValidationCacheability::PerRequest
     }
     fn wrap_parse<'a>(&'a self, _ctx: ParseContext<'a>, _next: NextParse<'a>) -> ParseResult {
-        ParseResult::validated(Arc::clone(&self.doc))
+        ParseResult::Validated(Arc::clone(&self.doc))
     }
     fn wrap_validate<'a>(
         &'a self,
@@ -339,10 +339,10 @@ impl Instrumentation for InnerPerReq {
 }
 
 /// Trace (`spec/ParseValidation.tla`, `ErrorNeverLatchesValidated`):
-/// Inner returns `ParseResult::errors(...)` (with `ParseResult` as a 3-variant
+/// Inner returns `ParseResult::Errors(...)` (with `ParseResult` as a 3-variant
 /// enum, pairing parse errors with `validated: true` is now unrepresentable at
 /// compile time), and outer recovers by returning
-/// `ParseResult::parsed(invalid_doc)` (or `ParseResult::validated(valid_doc)`).
+/// `ParseResult::Parsed(invalid_doc)` (or `ParseResult::Validated(valid_doc)`).
 /// The error must NEVER latch `validated_by`.
 #[tokio::test]
 async fn error_does_not_latch_validation_for_outer_fallback() {
@@ -357,7 +357,7 @@ async fn error_does_not_latch_validation_for_outer_fallback() {
             ValidationCacheability::PerRequest
         }
         fn wrap_parse<'a>(&'a self, _ctx: ParseContext<'a>, _next: NextParse<'a>) -> ParseResult {
-            ParseResult::errors(vec![GraphQLError::new("boom")])
+            ParseResult::Errors(vec![GraphQLError::new("boom")])
         }
         fn wrap_validate<'a>(
             &'a self,
@@ -422,7 +422,7 @@ async fn error_does_not_latch_validation_for_outer_fallback() {
 }
 
 /// Pass-through invariant (`PersistedApq.tla`): an outer pass-through parse
-/// hook returning inner's `ParseResult::validated(doc)` unchanged MUST
+/// hook returning inner's `ParseResult::Validated(doc)` unchanged MUST
 /// preserve `validated_by = Some(inner_idx)` so any `DocumentOnly` validator
 /// between outer and inner still runs.
 #[tokio::test]
@@ -474,9 +474,9 @@ async fn pass_through_preserves_inner_validator_attribution() {
     );
 }
 
-/// Three-layer chain: hook 2 returns `validated(doc_a)`, hook 1 converts
-/// it into `ParseResult::errors(...)`, and hook 0 recovers with either
-/// `ParseResult::parsed(invalid_doc)` or `ParseResult::validated(doc_a)`.
+/// Three-layer chain: hook 2 returns `Validated(doc_a)`, hook 1 converts
+/// it into `ParseResult::Errors(...)`, and hook 0 recovers with either
+/// `ParseResult::Parsed(invalid_doc)` or `ParseResult::Validated(doc_a)`.
 /// Hook 1's `Err` must clear hook 2's attribution even when hook 0 recovers
 /// with the exact same `Arc<Document>`.
 #[tokio::test]
@@ -488,7 +488,7 @@ async fn three_layer_error_then_recover_clears_inner_attribution() {
         }
         fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
             let _ = next.run(ctx);
-            ParseResult::errors(vec![GraphQLError::new("middle failed")])
+            ParseResult::Errors(vec![GraphQLError::new("middle failed")])
         }
     }
 
@@ -557,7 +557,7 @@ async fn outer_arc_make_mut_on_unique_validated_doc_reattributes_to_outer() {
         }
         fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
             let mut res = next.run(ctx);
-            if let Some(doc_arc) = res.document_mut() {
+            if let ParseResult::Validated(doc_arc) = &mut res {
                 let doc = Arc::make_mut(doc_arc);
                 *doc = artemis_parser::parse("{ b }").document;
             }
@@ -584,7 +584,7 @@ async fn outer_arc_make_mut_on_unique_validated_doc_reattributes_to_outer() {
             ValidationCacheability::PerRequest
         }
         fn wrap_parse<'a>(&'a self, _ctx: ParseContext<'a>, _next: NextParse<'a>) -> ParseResult {
-            ParseResult::validated(Arc::new(artemis_parser::parse("{ a }").document))
+            ParseResult::Validated(Arc::new(artemis_parser::parse("{ a }").document))
         }
         fn wrap_validate<'a>(
             &'a self,
@@ -699,11 +699,11 @@ async fn on_parse_end_observes_errors_of_own_layer_result() {
     }
 
     let schema = test_schema();
-    let boom = || ParseResult::errors(vec![GraphQLError::new("boom")]);
+    let boom = || ParseResult::Errors(vec![GraphQLError::new("boom")]);
 
     for recovered in [
-        ParseResult::parsed(parse_doc("{ a }")),
-        ParseResult::validated(parse_doc("{ a }")),
+        ParseResult::Parsed(parse_doc("{ a }")),
+        ParseResult::Validated(parse_doc("{ a }")),
     ] {
         let outer = Observer::new(Override::Return(recovered));
         let middle = Observer::new(Override::PassThrough);
@@ -721,4 +721,158 @@ async fn on_parse_end_observes_errors_of_own_layer_result() {
         assert_eq!(middle.seen(), [["boom"]]);
         assert_eq!(outer.seen(), [Vec::<String>::new()]);
     }
+}
+
+struct EmptyErrHook {
+    delegate: bool,
+    parse_end_seen: std::sync::Mutex<Vec<Vec<String>>>,
+}
+impl EmptyErrHook {
+    fn new(delegate: bool) -> Arc<Self> {
+        Arc::new(Self {
+            delegate,
+            parse_end_seen: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+    fn seen(&self) -> Vec<Vec<String>> {
+        self.parse_end_seen.lock().unwrap().clone()
+    }
+}
+impl Instrumentation for EmptyErrHook {
+    fn phases(&self) -> InstrumentationPhases {
+        InstrumentationPhases::PARSE
+    }
+    fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
+        if self.delegate {
+            let _ = next.run(ctx);
+        }
+        ParseResult::Errors(Vec::new())
+    }
+    fn on_parse_end(&self, errors: &[GraphQLError]) {
+        self.parse_end_seen
+            .lock()
+            .unwrap()
+            .push(errors.iter().map(|e| e.message.clone()).collect());
+    }
+}
+
+/// Trace (`spec/ParseValidation.tla`, `ErrorResultAlwaysNonEmpty` /
+/// `ProbeEmptyErrorsNormalized`):
+/// A hostile `wrap_parse` hook returning `ParseResult::Errors(vec![])` must be
+/// normalized by `NextParse::run` before `on_parse_end`, enclosing hooks, and
+/// `parse_request` observe it, across `execute`, `execute_incremental`, and
+/// `subscribe`.
+#[tokio::test]
+async fn empty_parse_errors_are_normalized_across_entry_points() {
+    struct OuterObserver {
+        observed_from_next: std::sync::Mutex<Vec<Vec<String>>>,
+        parse_end_seen: std::sync::Mutex<Vec<Vec<String>>>,
+    }
+    impl OuterObserver {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                observed_from_next: std::sync::Mutex::new(Vec::new()),
+                parse_end_seen: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+    }
+    impl Instrumentation for OuterObserver {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::PARSE
+        }
+        fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
+            let res = next.run(ctx);
+            self.observed_from_next
+                .lock()
+                .unwrap()
+                .push(res.errors().iter().map(|e| e.message.clone()).collect());
+            res
+        }
+        fn on_parse_end(&self, errors: &[GraphQLError]) {
+            self.parse_end_seen
+                .lock()
+                .unwrap()
+                .push(errors.iter().map(|e| e.message.clone()).collect());
+        }
+    }
+
+    let schema = test_schema();
+    let outer = OuterObserver::new();
+    let inner = EmptyErrHook::new(false);
+    let resp = execute(
+        &schema,
+        ExecutionRequest::new("{ a }")
+            .instrumentation(outer.clone())
+            .instrumentation(inner.clone()),
+    )
+    .await;
+    assert!(resp.data.is_none());
+    assert_eq!(resp.errors.len(), 1);
+    assert_eq!(resp.errors[0].message, "parse failed");
+    assert_eq!(inner.seen(), [["parse failed"]]);
+    assert_eq!(
+        *outer.observed_from_next.lock().unwrap(),
+        vec![vec!["parse failed".to_owned()]]
+    );
+    assert_eq!(
+        *outer.parse_end_seen.lock().unwrap(),
+        vec![vec!["parse failed".to_owned()]]
+    );
+
+    let Err(inc_err) = execute_incremental(
+        &schema,
+        ExecutionRequest::new("{ a }").instrumentation(EmptyErrHook::new(false)),
+    )
+    .await
+    else {
+        panic!("execute_incremental must fail on empty ParseResult::Errors");
+    };
+    assert!(inc_err.data.is_none());
+    assert_eq!(inc_err.errors.len(), 1);
+    assert_eq!(inc_err.errors[0].message, "parse failed");
+
+    let Err(sub_err) = subscribe(
+        &schema,
+        ExecutionRequest::new("{ a }").instrumentation(EmptyErrHook::new(false)),
+    )
+    .await
+    else {
+        panic!("subscribe must fail on empty ParseResult::Errors");
+    };
+    assert!(sub_err.data.is_none());
+    assert_eq!(sub_err.errors.len(), 1);
+    assert_eq!(sub_err.errors[0].message, "parse failed");
+}
+
+/// Trace (`spec/ParseValidation.tla`, `ProbeEmptyErrorsRecovered`):
+/// Inner returns `Validated(doc_a)`, middle turns it into
+/// `ParseResult::Errors(vec![])`, and outer recovers with `Validated(doc_a)`.
+/// Middle's normalized error must clear inner's attribution so attribution
+/// moves to outer (0), not inner (2).
+#[tokio::test]
+async fn empty_parse_errors_clear_inner_attribution_before_outer_recovery() {
+    let schema = test_schema();
+    let doc_a = parse_doc("{ a }");
+    let inner_val = Arc::new(InnerPerReq {
+        doc: Arc::clone(&doc_a),
+        validate_calls: AtomicUsize::new(0),
+    });
+    let middle_empty = EmptyErrHook::new(true);
+    let outer_recover = Arc::new(OuterRecover {
+        doc: Arc::clone(&doc_a),
+        mark_validated: true,
+        validate_calls: AtomicUsize::new(0),
+    });
+    let resp_rec = execute(
+        &schema,
+        ExecutionRequest::new("{ a }")
+            .instrumentation(outer_recover.clone())
+            .instrumentation(middle_empty.clone())
+            .instrumentation(inner_val.clone()),
+    )
+    .await;
+    assert!(resp_rec.errors.is_empty(), "{:?}", resp_rec.errors);
+    assert_eq!(middle_empty.seen(), [["parse failed"]]);
+    assert_eq!(outer_recover.validate_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(inner_val.validate_calls.load(Ordering::SeqCst), 1);
 }

@@ -1382,7 +1382,7 @@ impl artemis_server::DetachedCoreFieldResolver for WiredDetachedResolver {
     fn resolve_detached<'a>(&'a self, ctx: ResolveContext<'_>) -> ResolveFuture<'a> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if ctx.field_def.name == "readyField" {
-            return ResolveFuture::ready_value(Ok(Value::String(format!("{}ready", self.prefix))));
+            return ResolveFuture::ok(Value::String(format!("{}ready", self.prefix)));
         }
         let id = ctx
             .parent
@@ -1392,7 +1392,7 @@ impl artemis_server::DetachedCoreFieldResolver for WiredDetachedResolver {
             .unwrap_or(ctx.field_def.name.as_str())
             .to_owned();
         if id == "1" {
-            return ResolveFuture::ready_value(Ok(Value::String(format!("{}hit:1", self.prefix))));
+            return ResolveFuture::ok(Value::String(format!("{}hit:1", self.prefix)));
         }
         ResolveFuture::pending_value(async move {
             tokio::task::yield_now().await;

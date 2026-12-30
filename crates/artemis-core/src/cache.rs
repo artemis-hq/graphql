@@ -8,7 +8,7 @@
 //! and the built-in execution depth guard (`ExecutionRequest::max_depth`).
 //!
 //! Built entirely on the public [`Instrumentation`] hooks (`wrap_parse`
-//! returning [`ParseResult::validated`] and `wrap_validate` caching on miss)
+//! returning [`ParseResult::Validated`] and `wrap_validate` caching on miss)
 //! with zero external dependencies and no `unsafe`.
 //!
 //! # Concurrency and eviction
@@ -1130,7 +1130,7 @@ impl Instrumentation for DocumentCache {
         if !ctx.source.is_empty()
             && let Some(doc) = self.get(ctx.source)
         {
-            return ParseResult::validated(doc);
+            return ParseResult::Validated(doc);
         }
         next.run(ctx)
     }

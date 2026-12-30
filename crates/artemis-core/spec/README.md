@@ -251,18 +251,22 @@ This directory holds TLA+ specifications for the explicit state machines in
   `(ParseValidationPhase, ParseValidationEvent)` pair by
   `instrumentation::context::tests::parse_validation_transition_agrees_with_spec_on_every_pair`.
   `ParseResult::{Parsed, Validated, Errors}` makes `(Err, validated: true)`
-  unrepresentable at compile time, and `ParseValidationState` carries
-  `(by, Weak<ast::Document>)` only in its `Validated` variant (eliminating
-  address-reuse ABA and detecting `Arc::make_mut` mutations on unique `Arc`s).
+  unrepresentable at compile time, `NextParse::run` normalizes empty
+  `ParseResult::Errors(vec![])` via `ParseResult::normalize_empty_errors`
+  before `on_parse_end` and enclosing hooks observe it, and
+  `ParseValidationState` carries `(by, Weak<ast::Document>)` only in its
+  `Validated` variant (eliminating address-reuse ABA and detecting
+  `Arc::make_mut` mutations on unique `Arc`s).
   It checks representation alignment (`StateMatchesPhase`,
   `ParseResultMatchesVariant`, `FinalFlagAgreesWithState`), built-in
   validation and fragment-cycle guard execution on unvalidated documents
   (`UnvalidatedRunsBuiltInValidation`, `UnvalidatedRunsCycleGuard`), absence of
-  latched validation on `Errors` (`ErrorNeverLatchesValidated`), exact validator
-  attribution across pass-through, swaps, downgrades, and error recovery
-  (`AttributedValidatorExact`), and exact `needs_cached_validate` dispatch
-  (`ValidationHookDispatchExact`). 390 distinct states, depth 9, all 9 probes
-  reached. Regression tests live in `tests/hooks/parse_validation.rs`.
+  latched validation on `Errors` (`ErrorNeverLatchesValidated`), non-empty
+  `Errors` after `NextParse::run` normalization (`ErrorResultAlwaysNonEmpty`),
+  exact validator attribution across pass-through, swaps, downgrades, and error
+  recovery (`AttributedValidatorExact`), and exact `needs_cached_validate`
+  dispatch (`ValidationHookDispatchExact`). 534 distinct states, depth 9, all
+  11 probes reached. Regression tests live in `tests/hooks/parse_validation.rs`.
 - [`PersistedApq.tla`](PersistedApq.tla) models automatic persisted
   queries across requests: the APQ registry for one document, a
   `DocumentCache`, a caller's `DocumentOnly` validator, any instrumentation
@@ -1154,7 +1158,7 @@ code or in the model.
   parser and two distinct `Arc<ast::Document>` identities (`"docA"`, `"docB"`),
   and abstracts `Arc::as_ptr` / `Weak::as_ptr` identity equality (ABA
   prevention and `Arc::make_mut` re-allocation are covered by
-  `instrumentation::tests::parse_validation_state_detects_drop_realloc_and_make_mut`
+  `instrumentation::context::tests::parse_validation_state_detects_drop_realloc_and_make_mut`
   and `tests/hooks/parse_validation.rs::outer_arc_make_mut_on_unique_validated_doc_reattributes_to_outer`).
 - `PersistedApq.tla` models one document, one validator and three hook
   positions, not trusted-document manifests (covered by

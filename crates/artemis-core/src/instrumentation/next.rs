@@ -46,16 +46,17 @@ impl<'a> NextParse<'a> {
             InstrumentationPhases::PARSE,
         );
         if idx >= self.instrumentations.len() {
-            let result =
+            let mut result =
                 match ast::parse_with_options(ctx.source, *self.parse_options).into_result() {
-                    Ok(doc) => ParseResult::parsed(Arc::new(doc)),
-                    Err(parse_errs) => ParseResult::errors(
+                    Ok(doc) => ParseResult::Parsed(Arc::new(doc)),
+                    Err(parse_errs) => ParseResult::Errors(
                         parse_errs
                             .iter()
                             .map(GraphQLError::from_parse_error)
                             .collect(),
                     ),
                 };
+            result.normalize_empty_errors();
             let mut state = self.validation.take();
             state.on_default_parse(result.is_ok());
             self.validation.set(state);
@@ -64,7 +65,7 @@ impl<'a> NextParse<'a> {
         let inst = &self.instrumentations[idx];
         inst.on_parse_start(ctx.source);
         ctx.request_state = self.states.get(idx);
-        let result = inst.wrap_parse(
+        let mut result = inst.wrap_parse(
             ctx,
             NextParse {
                 instrumentations: self.instrumentations,
@@ -75,16 +76,17 @@ impl<'a> NextParse<'a> {
                 validation: self.validation,
             },
         );
+        result.normalize_empty_errors();
         let mut state = self.validation.take();
         state.on_hook_return(idx, &result);
         self.validation.set(state);
-        inst.on_parse_end(result.errors_slice());
+        inst.on_parse_end(result.errors());
         result
     }
 }
 
 /// Whether instrumentation `index` must run during validation when an outer
-/// parse hook at `validated_by` returned [`ParseResult::validated`].
+/// parse hook at `validated_by` returned [`ParseResult::Validated`].
 ///
 /// - The cache layer itself (`index == validated_by`) is skipped on its own hit.
 /// - Layers without [`InstrumentationPhases::VALIDATE`] are always skipped.
