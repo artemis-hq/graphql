@@ -4,9 +4,10 @@
 use std::any::{Any, TypeId, type_name};
 use std::fmt;
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 use crate::context::LoaderContext;
-use artemis_dataloader::{BatchLoader, DataLoader, Dispatchable};
+use artemis_dataloader::{BatchLoader, DataLoader, Dispatchable, LoaderObserver};
 
 /// A type-erased per-request [`DataLoader`] stored inside [`crate::context::RequestScope`].
 ///
@@ -95,7 +96,12 @@ impl fmt::Display for LoaderLookup<'_> {
 /// rather than a closure so its vtable also answers [`Create::loader_type`]
 /// without a field per factory.
 trait Create: Send + Sync {
-    fn create(&self, ctx: LoaderContext<'_>) -> Box<dyn ScopedLoader>;
+    fn create(
+        &self,
+        ctx: LoaderContext<'_>,
+        observer: Option<&Arc<dyn LoaderObserver>>,
+        fallback_name: Option<&str>,
+    ) -> Box<dyn ScopedLoader>;
     fn loader_type(&self) -> LoaderType;
 }
 
@@ -110,8 +116,20 @@ where
     F: Fn(LoaderContext<'_>) -> DataLoader<L> + Send + Sync + 'static,
 {
     #[inline]
-    fn create(&self, ctx: LoaderContext<'_>) -> Box<dyn ScopedLoader> {
-        Box::new((self.f)(ctx))
+    fn create(
+        &self,
+        ctx: LoaderContext<'_>,
+        observer: Option<&Arc<dyn LoaderObserver>>,
+        fallback_name: Option<&str>,
+    ) -> Box<dyn ScopedLoader> {
+        let mut loader = (self.f)(ctx);
+        if let Some(obs) = observer {
+            if let Some(name) = fallback_name {
+                loader = loader.with_default_name(name.to_owned());
+            }
+            loader = loader.add_observer(Arc::clone(obs));
+        }
+        Box::new(loader)
     }
 
     fn loader_type(&self) -> LoaderType {
@@ -176,7 +194,15 @@ impl LoaderFactory {
     }
 
     #[inline]
-    pub(crate) fn create(&self, ctx: LoaderContext<'_>) -> Box<dyn ScopedLoader> {
-        self.create.create(ctx)
+    pub(crate) fn create(
+        &self,
+        ctx: LoaderContext<'_>,
+        observer: Option<&Arc<dyn LoaderObserver>>,
+    ) -> Box<dyn ScopedLoader> {
+        let fallback_name = match &self.key {
+            LoaderKey::Named(name) => Some(name.as_str()),
+            LoaderKey::Type(_, _) => None,
+        };
+        self.create.create(ctx, observer, fallback_name)
     }
 }

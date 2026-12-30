@@ -15,7 +15,7 @@ use artemis_core::{
     FieldResolver, ResolveContext, ResolveFuture, SubscriptionResolver,
     incremental::ListStreamResolver,
 };
-use artemis_dataloader::{BatchLoader, DataLoader, LoaderConfig};
+use artemis_dataloader::{BatchLoader, DataLoader, LoaderConfig, LoaderObserver, TryBatchLoader};
 use artemis_federation::{EntityResolver, Representation, RepresentationEntityResolver};
 use artemis_parser::OperationType;
 
@@ -1106,8 +1106,9 @@ impl ServerBuilder {
     // Dataloaders
     // ------------------------------------------------------------------
 
-    /// Register a cloneable [`BatchLoader`] with the default
-    /// [`LoaderConfig`]: each request scope gets
+    /// Register a cloneable [`BatchLoader`] using
+    /// [`BatchLoader::default_config`] (which defaults to
+    /// [`LoaderConfig::new()`]): each request scope gets
     /// `DataLoader::new(batch_loader.clone())`, reached with
     /// [`Ctx::loader::<L>`](Ctx::loader). Batches are dispatched by the
     /// executor whenever the current level of resolvers has yielded, never by a
@@ -1119,12 +1120,96 @@ impl ServerBuilder {
         self.loader_factory(move || DataLoader::new(loader.clone()))
     }
 
-    /// Register a cloneable [`BatchLoader`] with `config`.
+    /// Register a cloneable [`BatchLoader`] with `config`, overriding
+    /// [`BatchLoader::default_config`].
     pub fn loader_with_config<L>(self, loader: L, config: LoaderConfig) -> Self
     where
         L: BatchLoader + Clone + 'static,
     {
         self.loader_factory(move || DataLoader::with_config(loader.clone(), config.clone()))
+    }
+
+    /// Register a cloneable [`TryBatchLoader`] using
+    /// [`TryBatchLoader::default_config`] (which defaults to
+    /// [`LoaderConfig::new()`]): each request scope gets
+    /// `DataLoader::from_try(loader.clone())`, reached with
+    /// [`Ctx::loader_try::<L>`](Ctx::loader_try) or
+    /// [`Ctx::loader::<TryLoader<L>>`](Ctx::loader).
+    pub fn loader_try<L>(self, loader: L) -> Self
+    where
+        L: TryBatchLoader + Clone + 'static,
+    {
+        self.loader_factory(move || DataLoader::from_try(loader.clone()))
+    }
+
+    /// Register a cloneable [`TryBatchLoader`] with `config`, overriding
+    /// [`TryBatchLoader::default_config`].
+    pub fn loader_try_with_config<L>(self, loader: L, config: LoaderConfig) -> Self
+    where
+        L: TryBatchLoader + Clone + 'static,
+    {
+        self.loader_factory(move || {
+            DataLoader::from_try_with_config(loader.clone(), config.clone())
+        })
+    }
+
+    /// Register a [`TryBatchLoader`] whose factory receives a [`LoaderContext`]
+    /// with both per-request [`RequestData`] and server-wide application data
+    /// (request data shadows application data), reached with
+    /// [`Ctx::loader_try::<L>`](Ctx::loader_try) or
+    /// [`Ctx::loader::<TryLoader<L>>`](Ctx::loader).
+    pub fn loader_try_factory_with_context<L, F>(self, factory: F) -> Self
+    where
+        L: TryBatchLoader + 'static,
+        F: Fn(LoaderContext<'_>) -> L + Send + Sync + 'static,
+    {
+        self.loader_factory_with_context(move |ctx| DataLoader::from_try(factory(ctx)))
+    }
+
+    /// Register a named [`TryBatchLoader`] whose factory receives a
+    /// [`LoaderContext`] (request data shadowing application data), reached
+    /// with [`Ctx::loader_try_named`](Ctx::loader_try_named) or
+    /// [`Ctx::loader_named::<TryLoader<L>>`](Ctx::loader_named).
+    pub fn loader_try_factory_named_with_context<L, F>(
+        self,
+        name: impl Into<String>,
+        factory: F,
+    ) -> Self
+    where
+        L: TryBatchLoader + 'static,
+        F: Fn(LoaderContext<'_>) -> L + Send + Sync + 'static,
+    {
+        self.loader_factory_named_with_context(name, move |ctx| DataLoader::from_try(factory(ctx)))
+    }
+
+    /// Attach a global [`LoaderObserver`] (owned, `Arc<O>`, or
+    /// `Arc<dyn LoaderObserver>`) to every dataloader instantiated by this
+    /// server.
+    ///
+    /// Calling this multiple times composes observers in registration order.
+    /// Named loaders report their registered name unless overridden via
+    /// [`DataLoader::with_name`].
+    pub fn loader_observer(mut self, observer: impl LoaderObserver) -> Self {
+        self.loader_observers.push(observer.into_shared());
+        self
+    }
+
+    /// Register a per-request [`LoaderObserver`] factory evaluated once when a
+    /// request scope initializes its dataloaders.
+    ///
+    /// Returning `None` skips observation for that request with zero clock
+    /// reads or counting overhead. Returning `Some(observer)` attaches the
+    /// observer to every server-registered loader in that request scope
+    /// (composed with any global observers from [`Self::loader_observer`]).
+    pub fn loader_observer_factory<F, O>(mut self, factory: F) -> Self
+    where
+        F: Fn(LoaderContext<'_>) -> Option<O> + Send + Sync + 'static,
+        O: LoaderObserver,
+    {
+        self.loader_observer_factories.push(Box::new(move |ctx| {
+            factory(ctx).map(LoaderObserver::into_shared)
+        }));
+        self
     }
 
     /// Register a [`DataLoader`] from a per-request factory closure: `factory`

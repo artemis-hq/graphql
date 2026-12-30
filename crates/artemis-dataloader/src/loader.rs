@@ -1,13 +1,16 @@
 //! Core [`BatchLoader`], [`LoaderConfig`], [`DataLoader`], [`DispatchFuture`], and [`Dispatchable`] types.
 
+use std::any::{TypeId, type_name};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::hash::Hash;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
+use std::time::Instant;
 
 use crate::hash::{FastBuildHasher, FastHashMap};
 use crate::join::{ActiveDispatches, WavePass, WaveSource, run_with_dispatch};
@@ -17,21 +20,31 @@ use crate::lifecycle::{
     PendingQueuePhase, WaveAction, WaveEvent, WavePhase, batch_transition,
     chunk_dispatch_transition, pending_queue_transition, transition, wave_transition,
 };
+use crate::observer::{
+    ActiveObserver, BatchCounts, ChunkTiming, LoaderObserver, SharedObserver, combine_observers,
+    fire_batch_end, fire_batch_start,
+};
 use crate::slot::{
     Batch, ChunkLayout, LoadFuture, LoadManyFuture, LoadManyOrderedFuture, LoadManyOrderedState,
     LoadManyState, OrderedEntry, OrderedSlot, SlotWaiter,
 };
 
 /// Internal batch output representation used by [`DataLoader`] so
-/// [`PositionalBatchLoader`] can settle batch slots directly by index without
-/// allocating an intermediate `HashMap` or re-hashing keys.
+/// [`PositionalBatchLoader`], [`TryBatchLoader`], and
+/// [`TryPositionalBatchLoader`] can settle batch slots directly without
+/// double-wrapping `Result` or allocating unnecessary `HashMap`s.
 #[doc(hidden)]
-pub enum BatchOutput<K, V> {
+pub enum BatchOutput<K, V, E = std::convert::Infallible> {
     /// Keyed map output returned by [`BatchLoader::load_batch`].
     Map(HashMap<K, V>),
     /// Positional output aligned 1:1 with `keys` returned by
     /// [`PositionalBatchLoader::load_batch_positional`].
     Positional(Vec<Option<V>>),
+    /// Per-key fallible map output returned by [`TryBatchLoader::load_batch_try`].
+    TryMap(HashMap<K, Result<V, E>>),
+    /// Per-key fallible positional output aligned 1:1 with `keys` returned by
+    /// [`TryPositionalBatchLoader::load_batch_try_positional`].
+    TryPositional(Vec<Option<Result<V, E>>>),
 }
 
 /// Trait implemented by backend data sources to load a batch of keys at once.
@@ -52,17 +65,27 @@ pub trait BatchLoader: Send + Sync {
         keys: &[Self::Key],
     ) -> impl Future<Output = Result<HashMap<Self::Key, Self::Value>, Self::Error>> + Send;
 
+    /// Default [`LoaderConfig`] used by [`DataLoader::new`].
+    ///
+    /// Defaults to [`LoaderConfig::new()`]. Callers passing an explicit config
+    /// to [`DataLoader::with_config`] always override this value.
+    fn default_config(&self) -> LoaderConfig {
+        LoaderConfig::new()
+    }
+
     /// Internal dispatch entry point used by [`DataLoader`].
     ///
     /// Regular [`BatchLoader`] implementations inherit this default method,
-    /// which forwards to [`Self::load_batch`]. [`Positional`] overrides it to
-    /// call [`PositionalBatchLoader::load_batch_positional`] directly without
-    /// constructing an intermediate `HashMap`.
+    /// which forwards to [`Self::load_batch`]. [`Positional`], [`TryLoader`],
+    /// and [`TryPositional`] override it to preserve positional or per-key
+    /// failure structure directly.
     #[doc(hidden)]
+    #[allow(clippy::type_complexity)]
     fn load_batch_output(
         &self,
         keys: &[Self::Key],
-    ) -> impl Future<Output = Result<BatchOutput<Self::Key, Self::Value>, Self::Error>> + Send {
+    ) -> impl Future<Output = Result<BatchOutput<Self::Key, Self::Value, Self::Error>, Self::Error>> + Send
+    {
         async move { self.load_batch(keys).await.map(BatchOutput::Map) }
     }
 }
@@ -91,6 +114,14 @@ pub trait PositionalBatchLoader: Send + Sync {
         &self,
         keys: &[Self::Key],
     ) -> impl Future<Output = Result<Vec<Option<Self::Value>>, Self::Error>> + Send;
+
+    /// Default [`LoaderConfig`] used by [`DataLoader::from_positional`].
+    ///
+    /// Defaults to [`LoaderConfig::new()`]. Callers passing an explicit config
+    /// to [`DataLoader::from_positional_with_config`] always override this value.
+    fn default_config(&self) -> LoaderConfig {
+        LoaderConfig::new()
+    }
 }
 
 /// Adapter wrapping a [`PositionalBatchLoader`] so it can be stored in a
@@ -143,15 +174,227 @@ where
         Ok(map)
     }
 
+    fn default_config(&self) -> LoaderConfig {
+        self.0.default_config()
+    }
+
     #[doc(hidden)]
     async fn load_batch_output(
         &self,
         keys: &[Self::Key],
-    ) -> Result<BatchOutput<Self::Key, Self::Value>, Self::Error> {
+    ) -> Result<BatchOutput<Self::Key, Self::Value, Self::Error>, Self::Error> {
         self.0
             .load_batch_positional(keys)
             .await
             .map(BatchOutput::Positional)
+    }
+}
+
+/// Variant of [`BatchLoader`] whose batch call can succeed or fail independently
+/// for each key (analogous to `DataLoader<K, Try<V>>`).
+///
+/// - Key absent from the returned map -> resolves to `Ok(None)`.
+/// - Key mapped to `Ok(v)` -> resolves to `Ok(Some(v))`.
+/// - Key mapped to `Err(e)` -> resolves to `Err(e)` (and respects
+///   [`LoaderConfig::cache_errors`] individually without affecting sibling keys).
+/// - Outer `Err(e)` -> fails every key in the batch with `Err(e)`.
+///
+/// Use [`DataLoader::from_try`] or [`DataLoader::from_try_with_config`] to
+/// construct a [`DataLoader`] backed by a `TryBatchLoader`.
+pub trait TryBatchLoader: Send + Sync {
+    /// Key type used to identify items in a batch.
+    type Key: Eq + Hash + Clone + Send + Sync + 'static;
+    /// Value type returned for each successful key.
+    type Value: Clone + Send + Sync + 'static;
+    /// Error type returned for a per-key or whole-batch failure.
+    type Error: Clone + Send + Sync + 'static;
+
+    /// Load per-key fallible values for `keys` in a single batch call.
+    #[allow(clippy::type_complexity)]
+    fn load_batch_try(
+        &self,
+        keys: &[Self::Key],
+    ) -> impl Future<
+        Output = Result<HashMap<Self::Key, Result<Self::Value, Self::Error>>, Self::Error>,
+    > + Send;
+
+    /// Default [`LoaderConfig`] used by [`DataLoader::from_try`].
+    ///
+    /// Defaults to [`LoaderConfig::new()`]. Callers passing an explicit config
+    /// to [`DataLoader::from_try_with_config`] always override this value.
+    fn default_config(&self) -> LoaderConfig {
+        LoaderConfig::new()
+    }
+}
+
+/// Adapter wrapping a [`TryBatchLoader`] so it can be stored in a [`DataLoader`]
+/// and registered in a [`LoaderRegistry`](crate::LoaderRegistry).
+///
+/// Prefer constructing a try loader via [`DataLoader::from_try`] or
+/// [`DataLoader::from_try_with_config`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TryLoader<L>(pub L);
+
+impl<L> TryLoader<L> {
+    /// Wrap a [`TryBatchLoader`].
+    #[inline]
+    pub const fn new(loader: L) -> Self {
+        Self(loader)
+    }
+
+    /// Borrow the underlying [`TryBatchLoader`].
+    #[inline]
+    pub const fn inner(&self) -> &L {
+        &self.0
+    }
+
+    /// Unwrap and return the underlying [`TryBatchLoader`].
+    #[inline]
+    pub fn into_inner(self) -> L {
+        self.0
+    }
+}
+
+impl<L> BatchLoader for TryLoader<L>
+where
+    L: TryBatchLoader,
+{
+    type Key = L::Key;
+    type Value = L::Value;
+    type Error = L::Error;
+
+    async fn load_batch(
+        &self,
+        keys: &[Self::Key],
+    ) -> Result<HashMap<Self::Key, Self::Value>, Self::Error> {
+        let mut try_map = self.0.load_batch_try(keys).await?;
+        let mut map = HashMap::with_capacity(try_map.len().min(keys.len()));
+        for key in keys {
+            if let Some(res) = try_map.remove(key) {
+                map.insert(key.clone(), res?);
+            }
+        }
+        Ok(map)
+    }
+
+    fn default_config(&self) -> LoaderConfig {
+        self.0.default_config()
+    }
+
+    #[doc(hidden)]
+    async fn load_batch_output(
+        &self,
+        keys: &[Self::Key],
+    ) -> Result<BatchOutput<Self::Key, Self::Value, Self::Error>, Self::Error> {
+        self.0.load_batch_try(keys).await.map(BatchOutput::TryMap)
+    }
+}
+
+/// Positional variant of [`TryBatchLoader`] for backends that return per-key
+/// fallible results aligned 1:1 with the input `keys` slice, avoiding
+/// intermediate `HashMap` allocation and key re-hashing.
+///
+/// - Element `None` -> resolves to `Ok(None)`.
+/// - Element `Some(Ok(v))` -> resolves to `Ok(Some(v))`.
+/// - Element `Some(Err(e))` -> resolves to `Err(e)` (and respects
+///   [`LoaderConfig::cache_errors`] individually without affecting sibling keys).
+/// - Outer `Err(e)` -> fails every key in the batch with `Err(e)`.
+/// - If the returned `Vec` is shorter than `keys`, trailing keys resolve to
+///   `Ok(None)`; if longer, extra elements are ignored.
+///
+/// Use [`DataLoader::from_try_positional`] or
+/// [`DataLoader::from_try_positional_with_config`] to construct a [`DataLoader`]
+/// backed by a `TryPositionalBatchLoader`.
+pub trait TryPositionalBatchLoader: Send + Sync {
+    /// Key type used to identify items in a batch.
+    type Key: Eq + Hash + Clone + Send + Sync + 'static;
+    /// Value type returned for each successful key.
+    type Value: Clone + Send + Sync + 'static;
+    /// Error type returned for a per-key or whole-batch failure.
+    type Error: Clone + Send + Sync + 'static;
+
+    /// Load per-key fallible values positionally for `keys`.
+    #[allow(clippy::type_complexity)]
+    fn load_batch_try_positional(
+        &self,
+        keys: &[Self::Key],
+    ) -> impl Future<Output = Result<Vec<Option<Result<Self::Value, Self::Error>>>, Self::Error>> + Send;
+
+    /// Default [`LoaderConfig`] used by [`DataLoader::from_try_positional`].
+    ///
+    /// Defaults to [`LoaderConfig::new()`]. Callers passing an explicit config
+    /// to [`DataLoader::from_try_positional_with_config`] always override this
+    /// value.
+    fn default_config(&self) -> LoaderConfig {
+        LoaderConfig::new()
+    }
+}
+
+/// Adapter wrapping a [`TryPositionalBatchLoader`] so it can be stored in a
+/// [`DataLoader`] and registered in a [`LoaderRegistry`](crate::LoaderRegistry).
+///
+/// Prefer constructing a try positional loader via
+/// [`DataLoader::from_try_positional`] or
+/// [`DataLoader::from_try_positional_with_config`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TryPositional<L>(pub L);
+
+impl<L> TryPositional<L> {
+    /// Wrap a [`TryPositionalBatchLoader`].
+    #[inline]
+    pub const fn new(loader: L) -> Self {
+        Self(loader)
+    }
+
+    /// Borrow the underlying [`TryPositionalBatchLoader`].
+    #[inline]
+    pub const fn inner(&self) -> &L {
+        &self.0
+    }
+
+    /// Unwrap and return the underlying [`TryPositionalBatchLoader`].
+    #[inline]
+    pub fn into_inner(self) -> L {
+        self.0
+    }
+}
+
+impl<L> BatchLoader for TryPositional<L>
+where
+    L: TryPositionalBatchLoader,
+{
+    type Key = L::Key;
+    type Value = L::Value;
+    type Error = L::Error;
+
+    async fn load_batch(
+        &self,
+        keys: &[Self::Key],
+    ) -> Result<HashMap<Self::Key, Self::Value>, Self::Error> {
+        let values = self.0.load_batch_try_positional(keys).await?;
+        let mut map = HashMap::with_capacity(values.len().min(keys.len()));
+        for (key, value) in keys.iter().zip(values) {
+            if let Some(res) = value {
+                let v = res?;
+                map.entry(key.clone()).or_insert(v);
+            }
+        }
+        Ok(map)
+    }
+
+    fn default_config(&self) -> LoaderConfig {
+        self.0.default_config()
+    }
+
+    #[doc(hidden)]
+    async fn load_batch_output(
+        &self,
+        keys: &[Self::Key],
+    ) -> Result<BatchOutput<Self::Key, Self::Value, Self::Error>, Self::Error> {
+        self.0
+            .load_batch_try_positional(keys)
+            .await
+            .map(BatchOutput::TryPositional)
     }
 }
 
@@ -940,8 +1183,24 @@ impl<K, V, E> LoaderState<K, V, E> {
 struct LoaderInner<L: BatchLoader> {
     batch_loader: L,
     config: LoaderConfig,
+    custom_name: Option<Cow<'static, str>>,
+    observer: OnceLock<Box<ActiveObserver>>,
     has_pending: AtomicBool,
     state: Mutex<LoaderState<L::Key, L::Value, L::Error>>,
+}
+
+impl<L: BatchLoader> LoaderInner<L> {
+    #[inline]
+    fn active_observer(&self) -> Option<&ActiveObserver> {
+        self.observer.get().map(Box::as_ref)
+    }
+
+    #[inline]
+    fn effective_name(&self) -> Cow<'static, str> {
+        self.custom_name
+            .clone()
+            .unwrap_or_else(|| Cow::Borrowed(type_name::<L>()))
+    }
 }
 
 impl<L: BatchLoader> Drop for LoaderInner<L> {
@@ -997,6 +1256,7 @@ where
             .field("config", &self.inner.config)
             .field("cache_len", &cache_len)
             .field("pending_len", &state.pending.len())
+            .field("observed", &self.inner.observer.get().is_some())
             .finish_non_exhaustive()
     }
 }
@@ -1005,22 +1265,70 @@ impl<L> DataLoader<L>
 where
     L: BatchLoader,
 {
-    /// Create a new `DataLoader` with the default [`LoaderConfig`].
+    /// Create a new `DataLoader` using `batch_loader.default_config()` (which
+    /// defaults to [`LoaderConfig::new()`]).
     pub fn new(batch_loader: L) -> Self {
-        Self::with_config(batch_loader, LoaderConfig::new())
+        let config = batch_loader.default_config();
+        Self::with_config(batch_loader, config)
     }
 
-    /// Create a new `DataLoader` with an explicit [`LoaderConfig`].
+    /// Create a new `DataLoader` with an explicit [`LoaderConfig`], overriding
+    /// [`BatchLoader::default_config`].
     pub fn with_config(batch_loader: L, config: LoaderConfig) -> Self {
         let state = LoaderState::new(&config);
         Self {
             inner: Arc::new(LoaderInner {
                 batch_loader,
                 config,
+                custom_name: None,
+                observer: OnceLock::new(),
                 has_pending: AtomicBool::new(false),
                 state: Mutex::new(state),
             }),
         }
+    }
+
+    /// Return this loader's display name for observer events (defaults to
+    /// `std::any::type_name::<L>()` unless overridden via [`Self::with_name`]
+    /// or a registry/server registration name).
+    pub fn loader_name(&self) -> &str {
+        self.inner
+            .custom_name
+            .as_deref()
+            .unwrap_or_else(|| type_name::<L>())
+    }
+
+    /// Override the loader name reported to [`LoaderObserver`] events.
+    ///
+    /// Intended to be called before cloning the handle; on a shared handle this
+    /// is a no-op.
+    pub fn with_name(mut self, name: impl Into<Cow<'static, str>>) -> Self {
+        let name = name.into();
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            if let Some(active) = inner.observer.get_mut() {
+                active.loader_name.clone_from(&name);
+            }
+            inner.custom_name = Some(name);
+        }
+        self
+    }
+
+    /// Set a fallback loader name reported to [`LoaderObserver`] events only if
+    /// no explicit name has already been configured via [`Self::with_name`].
+    ///
+    /// Intended to be called before cloning the handle; on a shared handle this
+    /// is a no-op.
+    pub fn with_default_name(mut self, name: impl Into<Cow<'static, str>>) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner)
+            && inner.custom_name.is_none()
+        {
+            let name = name.into();
+            if let Some(active) = inner.observer.get_mut() {
+                active.loader_name.clone_from(&name);
+            }
+            inner.custom_name = Some(name);
+        }
+        self
     }
 
     /// Poll `fut` to completion, automatically dispatching queued batches on
@@ -1586,6 +1894,7 @@ where
         };
 
         let dispatched = keys.len();
+        let active_observer = self.inner.active_observer();
         let mut guard = DispatchGuard {
             inner: &self.inner,
             keys: &keys,
@@ -1611,10 +1920,15 @@ where
                     may_have_dups,
                 ))
                 .await;
+                guard.phase = batch_transition(guard.phase, BatchEvent::Settle).0;
             }
             Some(_) | None => {
+                let started = active_observer.map(|obs| {
+                    fire_batch_start(obs, 0, 1, keys.len());
+                    (obs, Instant::now())
+                });
                 let result = self.inner.batch_loader.load_batch_output(&keys).await;
-                resolve_single_batch(
+                let counts = resolve_single_batch(
                     &self.inner,
                     &keys,
                     batch_id,
@@ -1623,12 +1937,129 @@ where
                     pending_index.as_ref(),
                     result,
                     may_have_dups,
+                    started.is_some(),
                 );
+                // Settle before invoking `on_batch_end` so a panicking observer
+                // never triggers `DispatchGuard::drop` to abort a published batch.
+                guard.phase = batch_transition(guard.phase, BatchEvent::Settle).0;
+                if let Some((obs, started_at)) = started {
+                    fire_batch_end(obs, 0, 1, keys.len(), started_at.elapsed(), counts);
+                }
             }
         }
 
-        guard.phase = batch_transition(guard.phase, BatchEvent::Settle).0;
         dispatched
+    }
+}
+
+impl<L> DataLoader<L>
+where
+    L: BatchLoader + 'static,
+{
+    /// Create a new `DataLoader` with an explicit [`LoaderConfig`] and an
+    /// attached [`LoaderObserver`].
+    pub fn with_config_and_observer(
+        batch_loader: L,
+        config: LoaderConfig,
+        observer: impl LoaderObserver,
+    ) -> Self {
+        let state = LoaderState::new(&config);
+        let observer = OnceLock::from(Box::new(ActiveObserver {
+            observer: SharedObserver::new(observer.into_shared()),
+            loader_name: Cow::Borrowed(type_name::<L>()),
+            loader_type_id: TypeId::of::<L>(),
+        }));
+        Self {
+            inner: Arc::new(LoaderInner {
+                batch_loader,
+                config,
+                custom_name: None,
+                observer,
+                has_pending: AtomicBool::new(false),
+                state: Mutex::new(state),
+            }),
+        }
+    }
+
+    /// Attach a [`LoaderObserver`], replacing any previously attached observer.
+    ///
+    /// Intended to be called before cloning the handle; on a shared handle this
+    /// only succeeds if no observer has been attached yet.
+    pub fn with_observer(mut self, observer: impl LoaderObserver) -> Self {
+        let shared = observer.into_shared();
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            let active = Box::new(ActiveObserver {
+                observer: SharedObserver::new(shared),
+                loader_name: inner.effective_name(),
+                loader_type_id: TypeId::of::<L>(),
+            });
+            match inner.observer.get_mut() {
+                Some(existing) => *existing = active,
+                None => {
+                    let _ = inner.observer.set(active);
+                }
+            }
+        } else if self.inner.observer.get().is_none() {
+            let _ = self.inner.observer.set(Box::new(ActiveObserver {
+                observer: SharedObserver::new(shared),
+                loader_name: self.inner.effective_name(),
+                loader_type_id: TypeId::of::<L>(),
+            }));
+        }
+        self
+    }
+
+    /// Attach an additional [`LoaderObserver`] without replacing an existing
+    /// observer, deduplicating if both point to the exact same allocation via
+    /// [`Arc::ptr_eq`].
+    ///
+    /// Intended to be called before cloning the handle; on a shared handle this
+    /// only succeeds if no observer has been attached yet.
+    pub fn add_observer(mut self, observer: impl LoaderObserver) -> Self {
+        self.attach_observer_in_place(observer.into_shared(), None);
+        self
+    }
+
+    pub(crate) fn attach_observer_in_place(
+        &mut self,
+        shared: Arc<dyn LoaderObserver>,
+        fallback_name: Option<&str>,
+    ) {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            if let Some(name) = fallback_name
+                && inner.custom_name.is_none()
+            {
+                let name: Cow<'static, str> = Cow::Owned(name.to_owned());
+                if let Some(active) = inner.observer.get_mut() {
+                    active.loader_name.clone_from(&name);
+                }
+                inner.custom_name = Some(name);
+            }
+            if let Some(active) = inner.observer.get_mut() {
+                if !active.observer.ptr_eq(&shared) {
+                    let combined = combine_observers(active.observer.clone_arc(), shared);
+                    active.observer = SharedObserver::new(combined);
+                }
+            } else {
+                let _ = inner.observer.set(Box::new(ActiveObserver {
+                    observer: SharedObserver::new(shared),
+                    loader_name: inner.effective_name(),
+                    loader_type_id: TypeId::of::<L>(),
+                }));
+            }
+        } else if self.inner.observer.get().is_none() {
+            let loader_name = self.inner.custom_name.clone().unwrap_or_else(|| {
+                fallback_name.map_or_else(
+                    || Cow::Borrowed(type_name::<L>()),
+                    |name| Cow::Owned(name.to_owned()),
+                )
+            });
+            let _ = self.inner.observer.set(Box::new(ActiveObserver {
+                observer: SharedObserver::new(shared),
+                loader_name,
+                loader_type_id: TypeId::of::<L>(),
+            }));
+        }
     }
 }
 
@@ -1636,21 +2067,68 @@ impl<L> DataLoader<Positional<L>>
 where
     L: PositionalBatchLoader,
 {
-    /// Create a new `DataLoader` from a [`PositionalBatchLoader`] with the
-    /// default [`LoaderConfig`].
+    /// Create a new `DataLoader` from a [`PositionalBatchLoader`] using
+    /// `batch_loader.default_config()` (which defaults to [`LoaderConfig::new()`]).
     ///
     /// Unlike [`DataLoader::new`], batches are settled directly from the
     /// positional `Vec<Option<Value>>` returned by
     /// [`PositionalBatchLoader::load_batch_positional`] without allocating an
     /// intermediate `HashMap` or re-hashing keys.
     pub fn from_positional(batch_loader: L) -> Self {
-        Self::from_positional_with_config(batch_loader, LoaderConfig::new())
+        let config = batch_loader.default_config();
+        Self::from_positional_with_config(batch_loader, config)
     }
 
     /// Create a new `DataLoader` from a [`PositionalBatchLoader`] with an
-    /// explicit [`LoaderConfig`].
+    /// explicit [`LoaderConfig`], overriding
+    /// [`PositionalBatchLoader::default_config`].
     pub fn from_positional_with_config(batch_loader: L, config: LoaderConfig) -> Self {
         Self::with_config(Positional(batch_loader), config)
+    }
+}
+
+impl<L> DataLoader<TryLoader<L>>
+where
+    L: TryBatchLoader,
+{
+    /// Create a new `DataLoader` from a [`TryBatchLoader`] using
+    /// `batch_loader.default_config()` (which defaults to [`LoaderConfig::new()`]).
+    ///
+    /// Per-key `Err(e)` entries settle only their corresponding futures and
+    /// respect [`LoaderConfig::cache_errors`] independently without failing
+    /// sibling keys in the same batch.
+    pub fn from_try(batch_loader: L) -> Self {
+        let config = batch_loader.default_config();
+        Self::from_try_with_config(batch_loader, config)
+    }
+
+    /// Create a new `DataLoader` from a [`TryBatchLoader`] with an explicit
+    /// [`LoaderConfig`], overriding [`TryBatchLoader::default_config`].
+    pub fn from_try_with_config(batch_loader: L, config: LoaderConfig) -> Self {
+        Self::with_config(TryLoader(batch_loader), config)
+    }
+}
+
+impl<L> DataLoader<TryPositional<L>>
+where
+    L: TryPositionalBatchLoader,
+{
+    /// Create a new `DataLoader` from a [`TryPositionalBatchLoader`] using
+    /// `batch_loader.default_config()` (which defaults to [`LoaderConfig::new()`]).
+    ///
+    /// Per-key `Some(Err(e))` entries settle only their corresponding futures
+    /// and respect [`LoaderConfig::cache_errors`] independently without
+    /// allocating an intermediate `HashMap` or re-hashing keys.
+    pub fn from_try_positional(batch_loader: L) -> Self {
+        let config = batch_loader.default_config();
+        Self::from_try_positional_with_config(batch_loader, config)
+    }
+
+    /// Create a new `DataLoader` from a [`TryPositionalBatchLoader`] with an
+    /// explicit [`LoaderConfig`], overriding
+    /// [`TryPositionalBatchLoader::default_config`].
+    pub fn from_try_positional_with_config(batch_loader: L, config: LoaderConfig) -> Self {
+        Self::with_config(TryPositional(batch_loader), config)
     }
 }
 
@@ -3239,7 +3717,150 @@ fn normalize_positional_values<V>(
     }
 }
 
+enum ExtractedTry<V, E> {
+    AllOk(Vec<Option<V>>),
+    Partial(Vec<Result<Option<V>, E>>),
+}
+
+#[deny(clippy::wildcard_enum_match_arm)]
+fn output_has_per_key_error<K, V, E>(output: &BatchOutput<K, V, E>, chunk_len: usize) -> bool {
+    match output {
+        BatchOutput::Map(_) | BatchOutput::Positional(_) => false,
+        BatchOutput::TryMap(map) => map.values().any(Result::is_err),
+        BatchOutput::TryPositional(values) => values
+            .iter()
+            .take(chunk_len)
+            .any(|opt| matches!(opt, Some(Err(_)))),
+    }
+}
+
+fn extract_try_batch_values<K, V, E>(
+    keys: &[K],
+    mut map: HashMap<K, Result<V, E>>,
+    may_have_dups: bool,
+) -> ExtractedTry<V, E>
+where
+    K: Eq + Hash,
+    V: Clone,
+    E: Clone,
+{
+    if map.is_empty() {
+        return ExtractedTry::AllOk(alloc_none_vec(keys.len()));
+    }
+
+    if !map.values().any(Result::is_err) {
+        if !may_have_dups && keys.len() <= 8 {
+            let mut resolved = alloc_none_vec(keys.len());
+            for (key, res) in map {
+                if let Ok(value) = res
+                    && let Some(pos) = keys.iter().position(|k| *k == key)
+                {
+                    let dst = &mut resolved[pos];
+                    if dst.is_none() {
+                        *dst = Some(value);
+                    }
+                }
+            }
+            return ExtractedTry::AllOk(resolved);
+        }
+        let mut resolved = Vec::with_capacity(keys.len());
+        if may_have_dups {
+            for key in keys {
+                resolved.push(map.get(key).and_then(|res| res.as_ref().ok().cloned()));
+            }
+        } else {
+            for key in keys {
+                resolved.push(map.remove(key).and_then(Result::ok));
+            }
+        }
+        return ExtractedTry::AllOk(resolved);
+    }
+
+    let mut results = Vec::with_capacity(keys.len());
+    let mut any_slot_err = false;
+    if may_have_dups {
+        for key in keys {
+            let slot = match map.get(key) {
+                None => Ok(None),
+                Some(Ok(v)) => Ok(Some(v.clone())),
+                Some(Err(e)) => {
+                    any_slot_err = true;
+                    Err(e.clone())
+                }
+            };
+            results.push(slot);
+        }
+    } else {
+        for key in keys {
+            let slot = match map.remove(key) {
+                None => Ok(None),
+                Some(Ok(v)) => Ok(Some(v)),
+                Some(Err(e)) => {
+                    any_slot_err = true;
+                    Err(e)
+                }
+            };
+            results.push(slot);
+        }
+    }
+
+    if any_slot_err {
+        ExtractedTry::Partial(results)
+    } else {
+        let resolved = results
+            .into_iter()
+            .map(|res| match res {
+                Ok(val) => val,
+                Err(_) => unreachable!("any_slot_err was false"),
+            })
+            .collect();
+        ExtractedTry::AllOk(resolved)
+    }
+}
+
+fn extract_try_positional_values<V, E>(
+    mut values: Vec<Option<Result<V, E>>>,
+    expected_len: usize,
+) -> ExtractedTry<V, E> {
+    if values.len() > expected_len {
+        values.truncate(expected_len);
+    }
+    let has_err = values.iter().any(|opt| matches!(opt, Some(Err(_))));
+    if !has_err {
+        let mut resolved = Vec::with_capacity(expected_len);
+        for opt in values {
+            match opt {
+                None => resolved.push(None),
+                Some(Ok(v)) => resolved.push(Some(v)),
+                Some(Err(_)) => unreachable!("has_err was false"),
+            }
+        }
+        if resolved.len() < expected_len {
+            resolved.resize_with(expected_len, || None);
+        }
+        return ExtractedTry::AllOk(resolved);
+    }
+
+    let mut results = Vec::with_capacity(expected_len);
+    for opt in values {
+        match opt {
+            None => results.push(Ok(None)),
+            Some(Ok(v)) => results.push(Ok(Some(v))),
+            Some(Err(e)) => results.push(Err(e)),
+        }
+    }
+    if results.len() < expected_len {
+        results.resize_with(expected_len, || Ok(None));
+    }
+    ExtractedTry::Partial(results)
+}
+
+type LoaderOutput<L> =
+    BatchOutput<<L as BatchLoader>::Key, <L as BatchLoader>::Value, <L as BatchLoader>::Error>;
+type LoaderResult<L> = Result<LoaderOutput<L>, <L as BatchLoader>::Error>;
+
 #[allow(clippy::too_many_arguments)]
+#[deny(clippy::wildcard_enum_match_arm)]
 fn resolve_single_batch<L>(
     inner: &LoaderInner<L>,
     keys: &[L::Key],
@@ -3247,9 +3868,11 @@ fn resolve_single_batch<L>(
     batch_epoch: u64,
     batch: &Arc<Batch<L::Value, L::Error>>,
     pending_index: Option<&FastHashMap<L::Key, u32>>,
-    result: Result<BatchOutput<L::Key, L::Value>, L::Error>,
+    result: LoaderResult<L>,
     may_have_dups: bool,
-) where
+    observe: bool,
+) -> BatchCounts
+where
     L: BatchLoader,
 {
     match result {
@@ -3264,22 +3887,122 @@ fn resolve_single_batch<L>(
                 map,
                 may_have_dups,
             );
+            let counts = if observe {
+                BatchCounts::from_resolved(&resolved_values)
+            } else {
+                BatchCounts::default()
+            };
             batch.resolve_all_ok(resolved_values);
+            counts
         }
         Ok(BatchOutput::Positional(values)) => {
             let resolved_values = normalize_positional_values(values, keys.len());
+            let counts = if observe {
+                BatchCounts::from_resolved(&resolved_values)
+            } else {
+                BatchCounts::default()
+            };
             batch.resolve_all_ok(resolved_values);
+            counts
+        }
+        Ok(BatchOutput::TryMap(map)) => match extract_try_batch_values(keys, map, may_have_dups) {
+            ExtractedTry::AllOk(resolved_values) => {
+                let counts = if observe {
+                    BatchCounts::from_resolved(&resolved_values)
+                } else {
+                    BatchCounts::default()
+                };
+                batch.resolve_all_ok(resolved_values);
+                counts
+            }
+            ExtractedTry::Partial(results) => {
+                if inner.config.caching && !inner.config.cache_errors {
+                    remove_failed_cache_entries(inner, keys, &results, batch_id, 0);
+                }
+                let counts = if observe {
+                    BatchCounts::from_partial(&results)
+                } else {
+                    BatchCounts::default()
+                };
+                batch.resolve_all_partial(results);
+                counts
+            }
+        },
+        Ok(BatchOutput::TryPositional(values)) => {
+            match extract_try_positional_values(values, keys.len()) {
+                ExtractedTry::AllOk(resolved_values) => {
+                    let counts = if observe {
+                        BatchCounts::from_resolved(&resolved_values)
+                    } else {
+                        BatchCounts::default()
+                    };
+                    batch.resolve_all_ok(resolved_values);
+                    counts
+                }
+                ExtractedTry::Partial(results) => {
+                    if inner.config.caching && !inner.config.cache_errors {
+                        remove_failed_cache_entries(inner, keys, &results, batch_id, 0);
+                    }
+                    let counts = if observe {
+                        BatchCounts::from_partial(&results)
+                    } else {
+                        BatchCounts::default()
+                    };
+                    batch.resolve_all_partial(results);
+                    counts
+                }
+            }
         }
         Err(err) => {
             if inner.config.caching && !inner.config.cache_errors {
                 remove_pending_cache_entries(inner, keys, batch_id, 0);
             }
+            let counts = if observe {
+                BatchCounts::batch_failed(keys.len())
+            } else {
+                BatchCounts::default()
+            };
             batch.resolve_all_err(err);
+            counts
         }
     }
 }
 
 const CHUNK_GROUP_SIZE: usize = 4;
+
+/// Explicit observer state threaded into chunk-group polling so unobserved
+/// dispatches perform zero clock reads and zero counter computation.
+enum GroupObserver<'a, 'b> {
+    Off,
+    On {
+        active: &'a ActiveObserver,
+        timings: &'b mut [ChunkTiming],
+    },
+}
+
+/// Owned observer state for a single chunk group of size `N`, pairing the
+/// observer handle and its per-chunk timings inside one explicit enum.
+enum GroupObserverOwned<'a, const N: usize> {
+    Off,
+    On {
+        active: &'a ActiveObserver,
+        timings: [ChunkTiming; N],
+    },
+}
+
+impl<'a, const N: usize> GroupObserverOwned<'a, N> {
+    #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn as_mut(&mut self) -> GroupObserver<'a, '_> {
+        match self {
+            Self::Off => GroupObserver::Off,
+            Self::On { active, timings } => GroupObserver::On {
+                active,
+                timings: timings.as_mut_slice(),
+            },
+        }
+    }
+}
 
 /// Explicit storage state for an in-flight chunked dispatch, matching
 /// [`ChunkDispatchPhase`] (`Unified` vs `Chunked`).
@@ -3288,7 +4011,7 @@ const CHUNK_GROUP_SIZE: usize = 4;
 /// call while in `Unified` mode and is returned intact on `GroupOutcome::AllOk`.
 /// On the first `Err` or `Pending` chunk, [`transition_to_chunked`] atomically
 /// initializes `Batch::chunked` once and flushes `unified` (`0..group_start_chunk`)
-/// plus the current group's `maps[..offset]` before publishing any chunk of the
+/// plus the current group's `outputs[..offset]` before publishing any chunk of the
 /// current group.
 enum ChunkDispatchStorage<V> {
     Unified { unified: Option<Vec<Option<V>>> },
@@ -3306,9 +4029,10 @@ impl<V> ChunkDispatchStorage<V> {
 }
 
 enum GroupOutcome<V> {
-    /// Every chunk in the group returned `Poll::Ready(Ok(map))` on its first poll
-    /// while the batch was still in [`ChunkDispatchPhase::Unified`]; its values
-    /// have been scattered into the flat prefix buffer.
+    /// Every chunk in the group returned `Poll::Ready(Ok(_))` with no per-key
+    /// errors on its first poll while the batch was still in
+    /// [`ChunkDispatchPhase::Unified`]; its values have been scattered into the
+    /// flat prefix buffer.
     AllOk(Vec<Option<V>>),
     /// Every chunk in the group was published directly to per-chunk storage
     /// ([`ChunkDispatchPhase::Chunked`]).
@@ -3330,7 +4054,8 @@ fn transition_to_chunked<L>(
     chunk_size: usize,
     num_chunks: usize,
     may_have_dups: bool,
-    outputs: &mut [Option<BatchOutput<L::Key, L::Value>>],
+    outputs: &mut [Option<LoaderOutput<L>>],
+    observer: &GroupObserver<'_, '_>,
 ) where
     L: BatchLoader,
 {
@@ -3352,8 +4077,10 @@ fn transition_to_chunked<L>(
         pending_index,
         group_start_chunk,
         chunk_size,
+        num_chunks,
         may_have_dups,
         outputs,
+        observer,
     );
 }
 
@@ -3372,14 +4099,15 @@ fn poll_group_slots<L, F>(
     may_have_dups: bool,
     storage: &mut ChunkDispatchStorage<L::Value>,
     slots: &mut [Option<Pin<&mut F>>],
+    observer: &mut GroupObserver<'_, '_>,
     cx: &mut std::task::Context<'_>,
 ) -> Poll<GroupOutcome<L::Value>>
 where
     L: BatchLoader,
-    F: Future<Output = Result<BatchOutput<L::Key, L::Value>, L::Error>>,
+    F: Future<Output = LoaderResult<L>>,
 {
     let count = slots.len();
-    let mut outputs: [Option<BatchOutput<L::Key, L::Value>>; CHUNK_GROUP_SIZE] =
+    let mut outputs: [Option<LoaderOutput<L>>; CHUNK_GROUP_SIZE] =
         [const { None }; CHUNK_GROUP_SIZE];
     let mut remaining = 0usize;
 
@@ -3393,10 +4121,14 @@ where
         match fut.as_mut().poll(cx) {
             Poll::Ready(result) => {
                 *slot = None;
-                let event = if result.is_ok() {
-                    ChunkDispatchEvent::ChunkOk
-                } else {
-                    ChunkDispatchEvent::ChunkErr
+                if let GroupObserver::On { timings, .. } = observer {
+                    timings[offset].finish();
+                }
+                let event = match &result {
+                    Ok(out) if !output_has_per_key_error(out, end - start) => {
+                        ChunkDispatchEvent::ChunkOk
+                    }
+                    Ok(_) | Err(_) => ChunkDispatchEvent::ChunkErr,
                 };
                 let (_, effect) = chunk_dispatch_transition(storage.phase(), event);
                 match effect {
@@ -3419,9 +4151,11 @@ where
                                 num_chunks,
                                 may_have_dups,
                                 &mut outputs[..offset],
+                                observer,
                             );
                         }
-                        resolve_chunk(
+                        let observe = matches!(observer, GroupObserver::On { .. });
+                        let counts = resolve_chunk(
                             inner,
                             &keys[start..end],
                             batch_id,
@@ -3432,7 +4166,18 @@ where
                             start,
                             result,
                             may_have_dups,
+                            observe,
                         );
+                        if let GroupObserver::On { active, timings } = observer {
+                            fire_batch_end(
+                                active,
+                                chunk_idx,
+                                num_chunks,
+                                end - start,
+                                timings[offset].elapsed(),
+                                counts,
+                            );
+                        }
                     }
                     ChunkDispatchEffect::InitAndFlush
                     | ChunkDispatchEffect::PublishAllUnified
@@ -3459,6 +4204,7 @@ where
                             num_chunks,
                             may_have_dups,
                             &mut outputs[..offset],
+                            observer,
                         );
                     }
                     ChunkDispatchEffect::Nothing => {}
@@ -3492,6 +4238,22 @@ where
                     may_have_dups,
                     &mut resolved,
                 );
+                if let GroupObserver::On { active, timings } = observer {
+                    for (offset, timing) in timings.iter().enumerate().take(count) {
+                        let chunk_idx = group_start_chunk + offset;
+                        let start = chunk_idx * chunk_size;
+                        let end = (start + chunk_size).min(keys.len());
+                        let counts = BatchCounts::from_resolved(&resolved[start..end]);
+                        fire_batch_end(
+                            active,
+                            chunk_idx,
+                            num_chunks,
+                            end - start,
+                            timing.elapsed(),
+                            counts,
+                        );
+                    }
+                }
                 Poll::Ready(GroupOutcome::AllOk(resolved))
             }
             ChunkDispatchStorage::Chunked => Poll::Ready(GroupOutcome::ChunkedDone),
@@ -3511,17 +4273,20 @@ fn flush_group_outputs<L>(
     pending_index: Option<&FastHashMap<L::Key, u32>>,
     group_start_chunk: usize,
     chunk_size: usize,
+    num_chunks: usize,
     may_have_dups: bool,
-    outputs: &mut [Option<BatchOutput<L::Key, L::Value>>],
+    outputs: &mut [Option<LoaderOutput<L>>],
+    observer: &GroupObserver<'_, '_>,
 ) where
     L: BatchLoader,
 {
+    let observe = matches!(observer, GroupObserver::On { .. });
     for (offset, output_slot) in outputs.iter_mut().enumerate() {
         if let Some(output) = output_slot.take() {
             let chunk_idx = group_start_chunk + offset;
             let start = chunk_idx * chunk_size;
             let end = (start + chunk_size).min(keys.len());
-            resolve_chunk(
+            let counts = resolve_chunk(
                 inner,
                 &keys[start..end],
                 batch_id,
@@ -3532,7 +4297,18 @@ fn flush_group_outputs<L>(
                 start,
                 Ok(output),
                 may_have_dups,
+                observe,
             );
+            if let GroupObserver::On { active, timings } = observer {
+                fire_batch_end(
+                    active,
+                    chunk_idx,
+                    num_chunks,
+                    end - start,
+                    timings[offset].elapsed(),
+                    counts,
+                );
+            }
         }
     }
 }
@@ -3561,11 +4337,25 @@ where
         &keys[start..end]
     };
 
+    let active_observer = inner.active_observer();
+
     macro_rules! run_n {
         ($($var:ident : $idx:expr),+ $(,)?) => {{
+            let mut group_observer = match active_observer {
+                None => GroupObserverOwned::Off,
+                Some(active) => GroupObserverOwned::On {
+                    active,
+                    timings: [$({
+                        let slice = chunk_slice($idx);
+                        fire_batch_start(active, group_start_chunk + $idx, num_chunks, slice.len());
+                        ChunkTiming::start()
+                    },)+],
+                },
+            };
             $(let $var = std::pin::pin!(inner.batch_loader.load_batch_output(chunk_slice($idx)));)+
             let mut slots = [$(Some($var),)+];
             std::future::poll_fn(|cx| {
+                let mut obs = group_observer.as_mut();
                 poll_group_slots(
                     inner,
                     keys,
@@ -3579,6 +4369,7 @@ where
                     may_have_dups,
                     &mut storage,
                     &mut slots,
+                    &mut obs,
                     cx,
                 )
             })
@@ -3797,13 +4588,13 @@ fn flush_unified_prefix<V, E>(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn scatter_cache_chunk_group<K, V>(
+fn scatter_cache_chunk_group<K, V, E>(
     cache: &FastHashMap<K, CacheEntry>,
     batch_id: u32,
     group_start_chunk: usize,
     chunk_size: usize,
     keys_len: usize,
-    outputs: &mut [Option<BatchOutput<K, V>>],
+    outputs: &mut [Option<BatchOutput<K, V, E>>],
     resolved: &mut [Option<V>],
     consumed: &mut [Option<std::collections::hash_map::IntoIter<K, V>>; CHUNK_GROUP_SIZE],
 ) where
@@ -3837,7 +4628,33 @@ fn scatter_cache_chunk_group<K, V>(
     }
 }
 
+#[cold]
+#[inline(never)]
+fn scatter_try_ok_map_into<K, V, E>(
+    chunk_keys: &[K],
+    mut map: HashMap<K, Result<V, E>>,
+    may_have_dups: bool,
+    dst_slice: &mut [Option<V>],
+) where
+    K: Eq + Hash,
+    V: Clone,
+{
+    if map.is_empty() {
+        return;
+    }
+    if may_have_dups {
+        for (dst, key) in dst_slice.iter_mut().zip(chunk_keys) {
+            *dst = map.get(key).and_then(|res| res.as_ref().ok().cloned());
+        }
+    } else {
+        for (dst, key) in dst_slice.iter_mut().zip(chunk_keys) {
+            *dst = map.remove(key).and_then(Result::ok);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[deny(clippy::wildcard_enum_match_arm)]
 fn scatter_chunk_group_into<L>(
     inner: &LoaderInner<L>,
     keys: &[L::Key],
@@ -3846,27 +4663,50 @@ fn scatter_chunk_group_into<L>(
     group_start_chunk: usize,
     chunk_size: usize,
     pending_index: Option<&FastHashMap<L::Key, u32>>,
-    outputs: &mut [Option<BatchOutput<L::Key, L::Value>>],
+    outputs: &mut [Option<LoaderOutput<L>>],
     may_have_dups: bool,
     resolved: &mut [Option<L::Value>],
 ) where
     L: BatchLoader,
 {
-    // Resolve positional chunk outputs directly by slice index without
-    // acquiring `inner.state` or hashing keys.
+    // Resolve positional and all-Ok try outputs directly without acquiring
+    // `inner.state`, preserving the zero-overhead fast path for `Map`.
     let mut has_map = false;
     for (offset, output_slot) in outputs.iter_mut().enumerate() {
-        if matches!(output_slot, Some(BatchOutput::Positional(_))) {
-            let Some(BatchOutput::Positional(values)) = output_slot.take() else {
-                unreachable!("matched Positional above");
-            };
-            let start_idx = (group_start_chunk + offset) * chunk_size;
-            let end_idx = (start_idx + chunk_size).min(keys.len());
-            for (dst, val) in resolved[start_idx..end_idx].iter_mut().zip(values) {
-                *dst = val;
+        let start_idx = (group_start_chunk + offset) * chunk_size;
+        let end_idx = (start_idx + chunk_size).min(keys.len());
+        match output_slot {
+            Some(BatchOutput::Positional(_)) => {
+                let Some(BatchOutput::Positional(values)) = output_slot.take() else {
+                    unreachable!("matched Positional above");
+                };
+                for (dst, val) in resolved[start_idx..end_idx].iter_mut().zip(values) {
+                    *dst = val;
+                }
             }
-        } else if output_slot.is_some() {
-            has_map = true;
+            Some(BatchOutput::TryPositional(_)) => {
+                let Some(BatchOutput::TryPositional(values)) = output_slot.take() else {
+                    unreachable!("matched TryPositional above");
+                };
+                for (dst, val) in resolved[start_idx..end_idx].iter_mut().zip(values) {
+                    *dst = val.and_then(Result::ok);
+                }
+            }
+            Some(BatchOutput::TryMap(_)) => {
+                let Some(BatchOutput::TryMap(map)) = output_slot.take() else {
+                    unreachable!("matched TryMap above");
+                };
+                scatter_try_ok_map_into(
+                    &keys[start_idx..end_idx],
+                    map,
+                    may_have_dups,
+                    &mut resolved[start_idx..end_idx],
+                );
+            }
+            Some(BatchOutput::Map(_)) => {
+                has_map = true;
+            }
+            None => {}
         }
     }
     if !has_map {
@@ -3954,6 +4794,7 @@ fn scatter_chunk_group_into<L>(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[deny(clippy::wildcard_enum_match_arm)]
 fn resolve_chunk<L>(
     inner: &LoaderInner<L>,
     chunk_keys: &[L::Key],
@@ -3963,9 +4804,11 @@ fn resolve_chunk<L>(
     pending_index: Option<&FastHashMap<L::Key, u32>>,
     chunk_idx: usize,
     start: usize,
-    result: Result<BatchOutput<L::Key, L::Value>, L::Error>,
+    result: LoaderResult<L>,
     may_have_dups: bool,
-) where
+    observe: bool,
+) -> BatchCounts
+where
     L: BatchLoader,
 {
     match result {
@@ -3980,17 +4823,115 @@ fn resolve_chunk<L>(
                 map,
                 may_have_dups,
             );
+            let counts = if observe {
+                BatchCounts::from_resolved(&resolved_values)
+            } else {
+                BatchCounts::default()
+            };
             batch.resolve_chunk_ok(chunk_idx, resolved_values);
+            counts
         }
         Ok(BatchOutput::Positional(values)) => {
             let resolved_values = normalize_positional_values(values, chunk_keys.len());
+            let counts = if observe {
+                BatchCounts::from_resolved(&resolved_values)
+            } else {
+                BatchCounts::default()
+            };
             batch.resolve_chunk_ok(chunk_idx, resolved_values);
+            counts
+        }
+        Ok(BatchOutput::TryMap(map)) => {
+            match extract_try_batch_values(chunk_keys, map, may_have_dups) {
+                ExtractedTry::AllOk(resolved_values) => {
+                    let counts = if observe {
+                        BatchCounts::from_resolved(&resolved_values)
+                    } else {
+                        BatchCounts::default()
+                    };
+                    batch.resolve_chunk_ok(chunk_idx, resolved_values);
+                    counts
+                }
+                ExtractedTry::Partial(results) => {
+                    if inner.config.caching && !inner.config.cache_errors {
+                        remove_failed_cache_entries(inner, chunk_keys, &results, batch_id, start);
+                    }
+                    let counts = if observe {
+                        BatchCounts::from_partial(&results)
+                    } else {
+                        BatchCounts::default()
+                    };
+                    batch.resolve_chunk_partial(chunk_idx, results);
+                    counts
+                }
+            }
+        }
+        Ok(BatchOutput::TryPositional(values)) => {
+            match extract_try_positional_values(values, chunk_keys.len()) {
+                ExtractedTry::AllOk(resolved_values) => {
+                    let counts = if observe {
+                        BatchCounts::from_resolved(&resolved_values)
+                    } else {
+                        BatchCounts::default()
+                    };
+                    batch.resolve_chunk_ok(chunk_idx, resolved_values);
+                    counts
+                }
+                ExtractedTry::Partial(results) => {
+                    if inner.config.caching && !inner.config.cache_errors {
+                        remove_failed_cache_entries(inner, chunk_keys, &results, batch_id, start);
+                    }
+                    let counts = if observe {
+                        BatchCounts::from_partial(&results)
+                    } else {
+                        BatchCounts::default()
+                    };
+                    batch.resolve_chunk_partial(chunk_idx, results);
+                    counts
+                }
+            }
         }
         Err(err) => {
             if inner.config.caching && !inner.config.cache_errors {
                 remove_pending_cache_entries(inner, chunk_keys, batch_id, start);
             }
+            let counts = if observe {
+                BatchCounts::batch_failed(chunk_keys.len())
+            } else {
+                BatchCounts::default()
+            };
             batch.resolve_chunk_err(chunk_idx, err);
+            counts
+        }
+    }
+}
+
+fn remove_failed_cache_entries<L>(
+    inner: &LoaderInner<L>,
+    keys: &[L::Key],
+    results: &[Result<Option<L::Value>, L::Error>],
+    batch_id: u32,
+    start_idx: usize,
+) where
+    L: BatchLoader,
+{
+    let mut state = inner
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(cache) = state.index.cache_mut() else {
+        return;
+    };
+    for (offset, (key, res)) in keys.iter().zip(results).enumerate() {
+        if res.is_err() {
+            let slot_idx = u32::try_from(start_idx + offset).expect("batch exceeds u32::MAX");
+            let is_same_pending = matches!(
+                cache.get(key),
+                Some(&entry) if entry.batch_id == batch_id && entry.slot_idx == slot_idx
+            );
+            if is_same_pending {
+                cache.remove(key);
+            }
         }
     }
 }

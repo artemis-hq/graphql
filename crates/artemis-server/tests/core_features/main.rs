@@ -8,6 +8,7 @@ mod common;
 mod composite_dispatcher;
 mod context;
 mod dataloader;
+mod dataloader_try_observer;
 mod end_to_end;
 mod errors;
 mod implicit_states;

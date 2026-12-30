@@ -168,7 +168,10 @@ pub use artemis_core::{
     persisted_query_not_supported_response, request_timeout_error, request_timeout_response,
     sha256, sha256_hex,
 };
-pub use artemis_dataloader::LoaderRegistry;
+pub use artemis_dataloader::{
+    BatchEndEvent, BatchStartEvent, LoaderObserver, LoaderRegistry, TryBatchLoader, TryLoader,
+    TryPositional, TryPositionalBatchLoader,
+};
 pub use artemis_federation::{
     FEDERATED_TRACING_EXTENSION_KEY, FEDERATED_TRACING_HEADER_NAME, FEDERATED_TRACING_HEADER_VALUE,
     FederatedTracingErrorPolicy, FederatedTracingInstrumentation, FederatedTracingOptions,

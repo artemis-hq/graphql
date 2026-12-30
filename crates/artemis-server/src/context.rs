@@ -34,7 +34,10 @@ use artemis_core::{
     OrderedMap, OwnedResolveContext, PathSegment, RequestData, ResolveContext,
     ResponseHeadersHandle, Schema, SelectionSetLookahead, Value,
 };
-use artemis_dataloader::{BatchLoader, DataLoader, LoaderRegistry};
+use artemis_dataloader::{
+    BatchEndEvent, BatchLoader, BatchStartEvent, DataLoader, LoaderObserver, LoaderRegistry,
+    TryBatchLoader, TryLoader,
+};
 use artemis_federation::EntityContext;
 use artemis_parser as ast;
 
@@ -189,6 +192,115 @@ impl ScopedLoaders {
     }
 }
 
+/// Factory creating an optional per-request [`LoaderObserver`] from request and
+/// application data.
+pub(crate) type LoaderObserverFactory =
+    Box<dyn Fn(LoaderContext<'_>) -> Option<Arc<dyn LoaderObserver>> + Send + Sync>;
+
+struct ServerCompositeObserver(Box<[Arc<dyn LoaderObserver>]>);
+
+impl LoaderObserver for ServerCompositeObserver {
+    fn on_batch_start(&self, event: &BatchStartEvent<'_>) {
+        for observer in &self.0 {
+            observer.on_batch_start(event);
+        }
+    }
+
+    fn on_batch_end(&self, event: &BatchEndEvent<'_>) {
+        for observer in &self.0 {
+            observer.on_batch_end(event);
+        }
+    }
+}
+
+fn combine_server_observers(
+    first: Arc<dyn LoaderObserver>,
+    second: Arc<dyn LoaderObserver>,
+) -> Arc<dyn LoaderObserver> {
+    if Arc::ptr_eq(&first, &second) {
+        return first;
+    }
+    Arc::new(ServerCompositeObserver(Box::new([first, second])))
+}
+
+fn resolve_observer_factories(
+    factories: &[LoaderObserverFactory],
+    data: &RequestData,
+    app: &AppData,
+) -> Option<Arc<dyn LoaderObserver>> {
+    let ctx = LoaderContext::new(data, app, None);
+    let mut combined: Option<Arc<dyn LoaderObserver>> = None;
+    for factory in factories {
+        if let Some(obs) = factory(ctx) {
+            combined = Some(match combined {
+                None => obs,
+                Some(prev) => combine_server_observers(prev, obs),
+            });
+        }
+    }
+    combined
+}
+
+/// Explicit configuration for server-wide and per-request [`LoaderObserver`]s.
+pub(crate) enum LoaderObserverConfig {
+    /// No observer configured (zero overhead on request creation and dispatch).
+    None,
+    /// One or more global observers shared across every request.
+    Global(Arc<dyn LoaderObserver>),
+    /// Per-request observer factories evaluated once when a request scope initializes.
+    PerRequest(Box<[LoaderObserverFactory]>),
+    /// Both global observer(s) and per-request observer factories, composed in order.
+    GlobalAndPerRequest {
+        global: Arc<dyn LoaderObserver>,
+        factories: Box<[LoaderObserverFactory]>,
+    },
+}
+
+impl LoaderObserverConfig {
+    pub(crate) fn from_parts(
+        globals: Vec<Arc<dyn LoaderObserver>>,
+        factories: Vec<LoaderObserverFactory>,
+    ) -> Self {
+        let global = match globals.len() {
+            0 => None,
+            1 => globals.into_iter().next(),
+            _ => Some(
+                Arc::new(ServerCompositeObserver(globals.into_boxed_slice()))
+                    as Arc<dyn LoaderObserver>,
+            ),
+        };
+        match (global, factories.is_empty()) {
+            (None, true) => Self::None,
+            (Some(global), true) => Self::Global(global),
+            (None, false) => Self::PerRequest(factories.into_boxed_slice()),
+            (Some(global), false) => Self::GlobalAndPerRequest {
+                global,
+                factories: factories.into_boxed_slice(),
+            },
+        }
+    }
+
+    #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) fn resolve(
+        &self,
+        data: &RequestData,
+        app: &AppData,
+    ) -> Option<Arc<dyn LoaderObserver>> {
+        match self {
+            Self::None => None,
+            Self::Global(obs) => Some(Arc::clone(obs)),
+            Self::PerRequest(factories) => resolve_observer_factories(factories, data, app),
+            Self::GlobalAndPerRequest { global, factories } => {
+                match resolve_observer_factories(factories, data, app) {
+                    None => Some(Arc::clone(global)),
+                    Some(per_req) => Some(combine_server_observers(Arc::clone(global), per_req)),
+                }
+            }
+        }
+    }
+}
+
 /// Request- and application-level context passed to per-request dataloader
 /// factories registered with [`crate::ServerBuilder::loader_factory_with_context`]
 /// or [`crate::ServerBuilder::loader_factory_named_with_context`].
@@ -196,12 +308,21 @@ impl ScopedLoaders {
 pub struct LoaderContext<'a> {
     request: &'a RequestData,
     app: &'a AppData,
+    observer: Option<&'a Arc<dyn LoaderObserver>>,
 }
 
 impl<'a> LoaderContext<'a> {
     #[inline]
-    pub(crate) const fn new(request: &'a RequestData, app: &'a AppData) -> Self {
-        Self { request, app }
+    pub(crate) const fn new(
+        request: &'a RequestData,
+        app: &'a AppData,
+        observer: Option<&'a Arc<dyn LoaderObserver>>,
+    ) -> Self {
+        Self {
+            request,
+            app,
+            observer,
+        }
     }
 
     /// Look up a context value by type (request data shadows application data).
@@ -222,6 +343,16 @@ impl<'a> LoaderContext<'a> {
     pub const fn request_data(&self) -> &'a RequestData {
         self.request
     }
+
+    /// Return the resolved [`LoaderObserver`] for this request scope, if any.
+    ///
+    /// Loaders returned from [`crate::ServerBuilder`] factories receive this
+    /// observer automatically; manually attaching the same [`Arc`] handle is
+    /// safely deduplicated via `Arc::ptr_eq`.
+    #[inline]
+    pub fn loader_observer(&self) -> Option<Arc<dyn LoaderObserver>> {
+        self.observer.cloned()
+    }
 }
 
 /// State shared by all requests of a server.
@@ -230,6 +361,7 @@ pub(crate) struct Shared {
     pub(crate) app: AppData,
     pub(crate) policy: ErrorPolicy,
     pub(crate) loaders: Box<[LoaderFactory]>,
+    pub(crate) loader_observer: LoaderObserverConfig,
     /// `Some(TypeId::of::<DataLoader<L>>())` when the server registered
     /// exactly one loader and it is typed (not named), letting [`loader_of`]
     /// skip the `typed_loaders` heap slice and hash map check.
@@ -246,7 +378,12 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    pub(crate) fn new(app: AppData, policy: ErrorPolicy, loaders: Vec<LoaderFactory>) -> Self {
+    pub(crate) fn new(
+        app: AppData,
+        policy: ErrorPolicy,
+        loaders: Vec<LoaderFactory>,
+        loader_observer: LoaderObserverConfig,
+    ) -> Self {
         let single_typed_loader = match loaders.as_slice() {
             [only] => match only.key {
                 LoaderKey::Type(id, _) => Some(id),
@@ -281,6 +418,7 @@ impl Shared {
             app,
             policy,
             loaders: loaders.into_boxed_slice(),
+            loader_observer,
             single_typed_loader,
             typed_loaders: typed.into_boxed_slice(),
             typed_loader_map,
@@ -321,13 +459,14 @@ impl Shared {
 
     /// Fresh per-request loader instances in registration order.
     pub(crate) fn new_scoped_loaders(&self, data: &RequestData) -> ScopedLoaders {
-        let ctx = LoaderContext::new(data, &self.app);
+        let observer = self.loader_observer.resolve(data, &self.app);
+        let ctx = LoaderContext::new(data, &self.app, observer.as_ref());
         if let [only] = &*self.loaders {
-            return ScopedLoaders::Single(only.create(ctx));
+            return ScopedLoaders::Single(only.create(ctx, observer.as_ref()));
         }
         let mut out = Vec::with_capacity(self.loaders.len());
         for factory in &self.loaders {
-            out.push(factory.create(ctx));
+            out.push(factory.create(ctx, observer.as_ref()));
         }
         ScopedLoaders::Many(out.into_boxed_slice())
     }
@@ -1168,6 +1307,26 @@ impl<'a> Ctx<'a> {
         named_loader_of(self.inner.data(), self.shared, name)
     }
 
+    /// Shorthand for `self.loader::<TryLoader<L>>()` to look up a registered
+    /// [`TryBatchLoader`].
+    #[inline]
+    pub fn loader_try<L>(&self) -> Result<DataLoader<TryLoader<L>>, Error>
+    where
+        L: TryBatchLoader + 'static,
+    {
+        self.loader::<TryLoader<L>>()
+    }
+
+    /// Shorthand for `self.loader_named::<TryLoader<L>>(name)` to look up a
+    /// named [`TryBatchLoader`].
+    #[inline]
+    pub fn loader_try_named<L>(&self, name: &str) -> Result<DataLoader<TryLoader<L>>, Error>
+    where
+        L: TryBatchLoader + 'static,
+    {
+        self.loader_named::<TryLoader<L>>(name)
+    }
+
     /// The request's `extensions` map (from the GraphQL-over-HTTP body,
     /// including any mutations made by `REQUEST`-phase
     /// [`artemis_core::Instrumentation::on_request_start`] hooks via
@@ -1470,6 +1629,26 @@ impl<'a> EntityCtx<'a> {
         L: BatchLoader + 'static,
     {
         named_loader_of(self.inner.data, self.shared, name)
+    }
+
+    /// Shorthand for `self.loader::<TryLoader<L>>()` to look up a registered
+    /// [`TryBatchLoader`].
+    #[inline]
+    pub fn loader_try<L>(&self) -> Result<DataLoader<TryLoader<L>>, Error>
+    where
+        L: TryBatchLoader + 'static,
+    {
+        self.loader::<TryLoader<L>>()
+    }
+
+    /// Shorthand for `self.loader_named::<TryLoader<L>>(name)` to look up a
+    /// named [`TryBatchLoader`].
+    #[inline]
+    pub fn loader_try_named<L>(&self, name: &str) -> Result<DataLoader<TryLoader<L>>, Error>
+    where
+        L: TryBatchLoader + 'static,
+    {
+        self.loader_named::<TryLoader<L>>(name)
     }
 
     /// Coerced operation variables.
@@ -1845,6 +2024,7 @@ mod scope_bug_tests {
             vec![LoaderFactory::typed::<DummyLoader, _>(|_| {
                 DataLoader::new(DummyLoader)
             })],
+            LoaderObserverConfig::None,
         ))
     }
 
@@ -2079,6 +2259,7 @@ mod join_all_sum_tests {
                 }),
                 LoaderFactory::typed::<PanickingLoader, _>(|_| DataLoader::new(PanickingLoader)),
             ],
+            LoaderObserverConfig::None,
         ));
         let data = RequestData::new();
         let scope = RequestScope::new(shared.server_id);

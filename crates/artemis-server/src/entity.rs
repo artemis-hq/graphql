@@ -949,6 +949,7 @@ mod join_all_tests {
             crate::context::AppData::default(),
             ErrorPolicy::default(),
             Vec::new(),
+            crate::context::LoaderObserverConfig::None,
         ));
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_ref = Arc::clone(&calls);
