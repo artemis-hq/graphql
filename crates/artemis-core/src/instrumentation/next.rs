@@ -16,12 +16,12 @@ use crate::value::Value;
 #[cfg(doc)]
 use super::FieldWrapper;
 use super::{
-    ExecuteAction, ExecuteContext, ExecuteHooksRange, FieldLayer, FieldWrapContext,
-    Instrumentation, InstrumentationPhases, NextFieldDispatch, ParseContext, ParseResult,
-    ParseValidationState, RequestStates, SubscribeContext, ValidateContext, ValidateResult,
-    ValidationCacheability, field_depth_of_path, has_matching_inner_wrapper, next_field_dispatch,
-    next_slot_with_phase, run_field_layer_async, run_field_layer_eager, slot_has_field_callbacks,
-    slot_has_phase,
+    DocumentCacheEvent, DocumentCacheStatus, ExecuteAction, ExecuteContext, ExecuteHooksRange,
+    FieldLayer, FieldWrapContext, Instrumentation, InstrumentationPhases, NextFieldDispatch,
+    ParseContext, ParseResult, ParseValidationState, RequestStates, SubscribeContext,
+    ValidateContext, ValidateResult, ValidationCacheability, document_cache_transition,
+    field_depth_of_path, has_matching_inner_wrapper, next_field_dispatch, next_slot_with_phase,
+    run_field_layer_async, run_field_layer_eager, slot_has_field_callbacks, slot_has_phase,
 };
 
 /// Continuation invoking the next [`Instrumentation::wrap_parse`] layer or the
@@ -33,9 +33,16 @@ pub struct NextParse<'a> {
     pub(super) parse_mask: u64,
     pub(super) parse_options: &'a ast::ParseOptions,
     pub(super) validation: &'a Cell<ParseValidationState>,
+    pub(super) document_cache: &'a Cell<DocumentCacheStatus>,
 }
 
 impl<'a> NextParse<'a> {
+    #[inline]
+    pub(crate) fn record_document_cache(&self, event: DocumentCacheEvent) {
+        let next = document_cache_transition(self.document_cache.get(), event);
+        self.document_cache.set(next);
+    }
+
     /// Invoke the next parse wrapper or the default parser.
     pub fn run(self, mut ctx: ParseContext<'a>) -> ParseResult {
         let idx = next_slot_with_phase(
@@ -77,6 +84,7 @@ impl<'a> NextParse<'a> {
                 parse_mask: self.parse_mask,
                 parse_options: self.parse_options,
                 validation: self.validation,
+                document_cache: self.document_cache,
             },
         );
         result.normalize_empty_errors();

@@ -376,3 +376,185 @@ async fn request_start_extensions_mut_visible_in_ctx_entity_ctx_and_context_data
         "deferred payload should see rewritten extensions: {deferred}"
     );
 }
+
+#[tokio::test]
+async fn optional_instrumentation_none_preserves_fast_path_and_some_respects_ring_order() {
+    use artemis_core::{InstrumentationPhases, NextParse, ParseContext, ParseResult};
+    use std::sync::Mutex;
+
+    struct SupplierStub;
+    impl Instrumentation for SupplierStub {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::NONE
+        }
+        fn supplies_documents(&self) -> bool {
+            true
+        }
+    }
+
+    #[derive(Default)]
+    struct RingProbe {
+        tag: &'static str,
+        order: Arc<Mutex<Vec<&'static str>>>,
+    }
+    impl Instrumentation for RingProbe {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::PARSE
+        }
+        fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
+            self.order.lock().unwrap().push(self.tag);
+            next.run(ctx)
+        }
+    }
+
+    // Passing `None` to both optional methods with `document_cache(None)` leaves
+    // the server completely uninstrumented and does not mark persisted support.
+    let bare = Server::builder()
+        .sdl("type Query { ok: Boolean! }")
+        .query("ok", |_| Ok(true))
+        .document_cache(None)
+        .optional_outer_instrumentation(None::<SupplierStub>)
+        .optional_instrumentation(None::<SupplierStub>)
+        .build()
+        .expect("valid server");
+    assert!(!bare.has_instrumentations());
+    assert!(!bare.handles_persisted_requests());
+
+    // Passing `Some(...)` (owned, Arc<T>, Arc<dyn Instrumentation>) preserves
+    // outer -> DocumentCache -> inner ring ordering.
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let outer_arc = Arc::new(RingProbe {
+        tag: "outer",
+        order: Arc::clone(&order),
+    });
+    let inner_dyn: Arc<dyn Instrumentation> = Arc::new(RingProbe {
+        tag: "inner",
+        order: Arc::clone(&order),
+    });
+
+    let server = Server::builder()
+        .sdl("type Query { ok: Boolean! }")
+        .query("ok", |_| Ok(true))
+        .optional_outer_instrumentation(Some(outer_arc))
+        .optional_instrumentation(Some(inner_dyn))
+        .build()
+        .expect("valid server");
+    assert!(server.has_instrumentations());
+
+    // Miss: outer and inner both run wrap_parse.
+    assert!(server.execute(Request::new("{ ok }")).await.is_ok());
+    assert_eq!(*order.lock().unwrap(), vec!["outer", "inner"]);
+    order.lock().unwrap().clear();
+
+    // Hit: outer runs wrap_parse, DocumentCache short-circuits inner.
+    assert!(server.execute(Request::new("{ ok }")).await.is_ok());
+    assert_eq!(*order.lock().unwrap(), vec!["outer"]);
+}
+
+#[tokio::test]
+async fn server_exposes_document_cache_hit_to_outer_and_inner_and_distinguishes_apq() {
+    use artemis_core::{ApqConfig, ExecuteContext, InstrumentationPhases};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct HitTracker {
+        end_hits: Mutex<Vec<Option<bool>>>,
+        exec_hits: Mutex<Vec<Option<bool>>>,
+    }
+    impl HitTracker {
+        fn take(&self) -> (Vec<Option<bool>>, Vec<Option<bool>>) {
+            (
+                std::mem::take(&mut *self.end_hits.lock().unwrap()),
+                std::mem::take(&mut *self.exec_hits.lock().unwrap()),
+            )
+        }
+    }
+    impl Instrumentation for HitTracker {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::REQUEST | InstrumentationPhases::EXECUTE
+        }
+        fn wrap_execute<'a>(
+            &'a self,
+            ctx: ExecuteContext<'a>,
+            next: artemis_core::NextExecute<'a>,
+        ) -> artemis_core::ExecuteAction<'a> {
+            self.exec_hits
+                .lock()
+                .unwrap()
+                .push(ctx.document_cache_hit());
+            artemis_core::ExecuteAction::Continue(ctx, next)
+        }
+        fn on_request_end(
+            &self,
+            ctx: &RequestEndContext<'_>,
+            _response: Option<&mut ExecutionResponse>,
+        ) {
+            self.end_hits.lock().unwrap().push(ctx.document_cache_hit());
+        }
+    }
+
+    // 1. Default server with DocumentCache: miss -> Some(false), hit -> Some(true)
+    //    on both outer and inner hooks.
+    let outer = Arc::new(HitTracker::default());
+    let inner = Arc::new(HitTracker::default());
+    let server = Server::builder()
+        .sdl("type Query { ok: Boolean! }")
+        .query("ok", |_| Ok(true))
+        .optional_outer_instrumentation(Some(Arc::clone(&outer)))
+        .optional_instrumentation(Some(Arc::clone(&inner)))
+        .build()
+        .unwrap();
+
+    assert!(server.execute(Request::new("{ ok }")).await.is_ok());
+    assert_eq!(outer.take(), (vec![Some(false)], vec![Some(false)]));
+    assert_eq!(inner.take(), (vec![Some(false)], vec![Some(false)]));
+
+    assert!(server.execute(Request::new("{ ok }")).await.is_ok());
+    assert_eq!(outer.take(), (vec![Some(true)], vec![Some(true)]));
+    assert_eq!(inner.take(), (vec![Some(true)], vec![Some(true)]));
+
+    // 2. DocumentCache disabled -> None.
+    let no_cache_tracker = Arc::new(HitTracker::default());
+    let no_cache_server = Server::builder()
+        .sdl("type Query { ok: Boolean! }")
+        .query("ok", |_| Ok(true))
+        .document_cache(None)
+        .optional_outer_instrumentation(Some(Arc::clone(&no_cache_tracker)))
+        .build()
+        .unwrap();
+    assert!(
+        no_cache_server
+            .execute(Request::new("{ ok }"))
+            .await
+            .is_ok()
+    );
+    assert_eq!(no_cache_tracker.take(), (vec![None], vec![None]));
+
+    // 3. APQ hit outer to DocumentCache -> None (not conflated with DocumentCache hit).
+    let apq_tracker = Arc::new(HitTracker::default());
+    let apq_server = Server::builder()
+        .sdl("type Query { ok: Boolean! }")
+        .query("ok", |_| Ok(true))
+        .apq(ApqConfig::new())
+        .optional_outer_instrumentation(Some(Arc::clone(&apq_tracker)))
+        .build()
+        .unwrap();
+    let q = "{ ok }";
+    let exts = super::apq(q);
+    assert!(
+        apq_server
+            .execute(Request::new(q).extensions(exts.clone()))
+            .await
+            .is_ok()
+    );
+    assert_eq!(apq_tracker.take(), (vec![Some(false)], vec![Some(false)]));
+
+    // Hash-only APQ hit: served by PersistedOperations before DocumentCache runs.
+    assert!(
+        apq_server
+            .execute(Request::new("").extensions(exts))
+            .await
+            .is_ok()
+    );
+    assert_eq!(apq_tracker.take(), (vec![None], vec![None]));
+}

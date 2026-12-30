@@ -56,8 +56,8 @@ use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use artemis_parser as ast;
 
 use crate::instrumentation::{
-    Instrumentation, InstrumentationPhases, NextParse, NextValidate, ParseContext, ParseResult,
-    ValidateContext, ValidateResult, ValidationCacheability,
+    DocumentCacheEvent, Instrumentation, InstrumentationPhases, NextParse, NextValidate,
+    ParseContext, ParseResult, ValidateContext, ValidateResult, ValidationCacheability,
 };
 
 /// Default maximum number of cached documents (`1,024`).
@@ -1127,10 +1127,12 @@ impl Instrumentation for DocumentCache {
     }
 
     fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
-        if !ctx.source.is_empty()
-            && let Some(doc) = self.get(ctx.source)
-        {
-            return ParseResult::Validated(doc);
+        if !ctx.source.is_empty() {
+            if let Some(doc) = self.get(ctx.source) {
+                next.record_document_cache(DocumentCacheEvent::Hit);
+                return ParseResult::Validated(doc);
+            }
+            next.record_document_cache(DocumentCacheEvent::Miss);
         }
         next.run(ctx)
     }

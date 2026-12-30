@@ -1313,7 +1313,12 @@ impl ServerBuilder {
     /// - **`wrap_parse`** runs on both misses and hits; inspect
     ///   [`ParseResult::is_validated`](artemis_core::ParseResult::is_validated)
     ///   on the result returned by `next.run(ctx)` (`false` on a fresh parse,
-    ///   `true` on a validated cache or persisted-operation hit).
+    ///   `true` on a validated cache or persisted-operation hit). To
+    ///   distinguish [`DocumentCache`] hits specifically from
+    ///   [`PersistedOperations`] hits or early rejections, inspect
+    ///   [`RequestEndContext::document_cache_hit`](artemis_core::RequestEndContext::document_cache_hit),
+    ///   [`ExecutionInfo::document_cache_hit`](artemis_core::ExecutionInfo::document_cache_hit),
+    ///   or [`ExecuteContext::document_cache_hit`](artemis_core::ExecuteContext::document_cache_hit).
     /// - **`wrap_validate`** (when the instrumentation includes
     ///   [`InstrumentationPhases::VALIDATE`](artemis_core::InstrumentationPhases::VALIDATE))
     ///   still runs on cache hits with
@@ -1335,6 +1340,62 @@ impl ServerBuilder {
         self.outer_instrumentations
             .push(instrumentation.into_shared());
         self
+    }
+
+    /// Conditionally add an inner `artemis-core` [`Instrumentation`] (owned,
+    /// `Arc<I>`, or `Arc<dyn Instrumentation>`) when `instrumentation` is
+    /// `Some`.
+    ///
+    /// When `None` is passed, this is a zero-cost no-op: nothing is pushed to
+    /// the instrumentation list, preserving the uninstrumented fast path when
+    /// no other hooks are installed.
+    ///
+    /// ```
+    /// # use artemis_core::{Instrumentation, InstrumentationPhases};
+    /// # use artemis_server::Server;
+    /// struct Profiler;
+    /// impl Instrumentation for Profiler {
+    ///     fn phases(&self) -> InstrumentationPhases {
+    ///         InstrumentationPhases::REQUEST
+    ///     }
+    /// }
+    ///
+    /// let enabled = false;
+    /// let server = Server::builder()
+    ///     .sdl("type Query { ok: Boolean! }")
+    ///     .query("ok", |_| Ok(true))
+    ///     .document_cache(None)
+    ///     .optional_instrumentation(enabled.then_some(Profiler))
+    ///     .build()
+    ///     .unwrap();
+    /// assert!(!server.has_instrumentations());
+    /// ```
+    pub fn optional_instrumentation<I: Instrumentation + 'static>(
+        self,
+        instrumentation: Option<I>,
+    ) -> Self {
+        match instrumentation {
+            Some(i) => self.instrumentation(i),
+            None => self,
+        }
+    }
+
+    /// Conditionally add an outer `artemis-core` [`Instrumentation`] (owned,
+    /// `Arc<I>`, or `Arc<dyn Instrumentation>`) when `instrumentation` is
+    /// `Some` (see [`outer_instrumentation`](Self::outer_instrumentation) for
+    /// ring ordering).
+    ///
+    /// When `None` is passed, this is a zero-cost no-op: nothing is pushed to
+    /// the outer instrumentation list, preserving the uninstrumented fast path
+    /// when no other hooks are installed.
+    pub fn optional_outer_instrumentation<I: Instrumentation + 'static>(
+        self,
+        instrumentation: Option<I>,
+    ) -> Self {
+        match instrumentation {
+            Some(i) => self.outer_instrumentation(i),
+            None => self,
+        }
     }
 
     /// Set the maximum allowed selection-set nesting depth enforced on every

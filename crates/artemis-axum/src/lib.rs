@@ -197,7 +197,7 @@ pub use extract::{GraphQLRequest, federated_tracing_request};
 pub use format::{APPLICATION_JSON, GRAPHQL_RESPONSE_JSON, ResponseFormat};
 pub use hook::{ContextOutput, marker};
 pub use rejection::GraphQLRejection;
-pub use response::GraphQLResponse;
+pub use response::{GraphQLResponse, ResponseSerializeMetrics};
 #[cfg(feature = "sse")]
 pub use service::DEFAULT_SSE_KEEP_ALIVE;
 pub use service::{DEFAULT_BODY_LIMIT, GraphQL, GraphQLFuture};

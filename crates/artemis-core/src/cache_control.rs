@@ -1950,6 +1950,7 @@ mod tests {
             extensions: &exts,
             request_state: req_state,
             is_incremental_followup: false,
+            document_cache_status: crate::instrumentation::DocumentCacheStatus::NotRun,
         };
 
         // Start exec1 and launch an abstract field future (`node`) that has not resolved yet.
@@ -2186,6 +2187,7 @@ mod tests {
             extensions: &exts,
             request_state: req_state,
             is_incremental_followup: false,
+            document_cache_status: crate::instrumentation::DocumentCacheStatus::NotRun,
         };
 
         let info1 = make_info(exec1);
@@ -2405,6 +2407,7 @@ mod tests {
             extensions: &exts,
             request_state: req_state,
             is_incremental_followup: false,
+            document_cache_status: crate::instrumentation::DocumentCacheStatus::NotRun,
         };
         let info1 = make_info(exec1);
         let info2 = make_info(exec2);

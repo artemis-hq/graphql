@@ -42,6 +42,7 @@ pub(crate) use self::timed::{
 };
 pub(crate) use self::wrapped::WrappedFieldBase;
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -55,11 +56,11 @@ use crate::dispatch::{BatchDispatcher, DispatchDriver};
 use crate::error::{ErrorSink, GraphQLError};
 use crate::headers::ResponseHeaderSink;
 use crate::instrumentation::{
-    DynExecuteBase, ExecuteAction, ExecuteContext, ExecuteHooksRange, ExecutionId, ExecutionInfo,
-    Instrumentation, InstrumentationPhases, NextExecute, PhaseMasks, RequestHooks, RequestOutcome,
-    RequestStates, narrow_started_masks, needs_cached_validate, next_slot_with_phase,
-    resolved_operation_name, run_parse_chain, run_validate_chain, start_request_mut,
-    start_request_ref,
+    DocumentCacheStatus, DynExecuteBase, ExecuteAction, ExecuteContext, ExecuteHooksRange,
+    ExecutionId, ExecutionInfo, Instrumentation, InstrumentationPhases, NextExecute, PhaseMasks,
+    RequestHooks, RequestOutcome, RequestStates, narrow_started_masks, needs_cached_validate,
+    next_slot_with_phase, resolved_operation_name, run_parse_chain, run_validate_chain,
+    start_request_mut, start_request_ref,
 };
 use crate::local_context::LocalContext;
 use crate::map::OrderedMap;
@@ -211,10 +212,8 @@ pub async fn execute(schema: &Schema, mut request: ExecutionRequest) -> Executio
         return request_timeout_response();
     }
     let states_ref = states.as_ref().unwrap_or(&EMPTY_REQUEST_STATES);
-    let (doc, validated_by) = match tracker.on_parse_result(
-        parse_request(schema, &request, states_ref, masks),
-        &mut None,
-    ) {
+    let (parsed, _document_cache) = parse_request(schema, &request, states_ref, masks, None);
+    let (doc, validated_by) = match tracker.on_parse_result(parsed, &mut None) {
         Ok(ok) => ok,
         Err(response) => return response,
     };
@@ -391,10 +390,9 @@ async fn execute_instrumented(
     if tracker.abort_if_cancelled(&mut request_hooks) {
         return request_timeout_response();
     }
-    let (doc, validated_by) = match tracker.on_parse_result(
-        parse_request(schema, &request, &states, masks),
-        &mut request_hooks,
-    ) {
+    let (parsed, document_cache) =
+        parse_request(schema, &request, &states, masks, request_hooks.as_ref());
+    let (doc, validated_by) = match tracker.on_parse_result(parsed, &mut request_hooks) {
         Ok(ok) => ok,
         Err(response) => return response,
     };
@@ -418,6 +416,7 @@ async fn execute_instrumented(
             allowed: request.allowed_operations,
             introspection: request.introspection,
             validated_by,
+            document_cache,
             states: &states,
             masks,
         },
@@ -455,15 +454,23 @@ pub(crate) fn parse_request(
     request: &ExecutionRequest,
     states: &RequestStates,
     masks: PhaseMasks,
-) -> Result<(ParsedDoc, Option<usize>), ExecutionResponse> {
+    request_hooks: Option<&RequestHooks<'_>>,
+) -> (
+    Result<(ParsedDoc, Option<usize>), ExecutionResponse>,
+    DocumentCacheStatus,
+) {
     if !masks.active.contains(InstrumentationPhases::PARSE) {
-        return parse_query_uninstrumented(&request.query, request.parse_options)
+        let res = parse_query_uninstrumented(&request.query, request.parse_options)
             .map(|doc| (ParsedDoc::Owned(doc), None));
+        return (res, DocumentCacheStatus::NotRun);
     }
 
-    let (parsed, validated_by) = run_parse_chain(schema, request, states, masks.parse);
+    let unhooked = Cell::new(DocumentCacheStatus::NotRun);
+    let document_cache = request_hooks.map_or(&unhooked, RequestHooks::document_cache_slot);
+    let (parsed, validated_by) =
+        run_parse_chain(schema, request, states, masks.parse, document_cache);
     debug_assert_eq!(validated_by.is_some(), parsed.is_validated());
-    match parsed {
+    let res = match parsed {
         crate::ParseResult::Parsed(doc) | crate::ParseResult::Validated(doc) => {
             Ok((ParsedDoc::Shared(doc), validated_by))
         }
@@ -474,7 +481,8 @@ pub(crate) fn parse_request(
             );
             Err(ExecutionResponse::from_errors(errors))
         }
-    }
+    };
+    (res, document_cache.get())
 }
 
 enum StartExecuteDocument<'a> {
@@ -526,6 +534,7 @@ fn start_execute_document_instrumented<'a>(
                 allowed: request.allowed_operations,
                 introspection: request.introspection,
                 validated_by: None,
+                document_cache: DocumentCacheStatus::NotRun,
                 states: &EMPTY_REQUEST_STATES,
                 masks,
             },
@@ -790,6 +799,7 @@ struct DocumentExecArgs<'a> {
     allowed: OperationTypes,
     introspection: bool,
     validated_by: Option<usize>,
+    document_cache: DocumentCacheStatus,
     states: &'a RequestStates,
     masks: PhaseMasks,
 }
@@ -866,6 +876,7 @@ async fn execute_document_instrumented<'a>(
             allowed: request.allowed_operations,
             introspection: request.introspection,
             validated_by: None,
+            document_cache: DocumentCacheStatus::NotRun,
             states: &states,
             masks,
         },
@@ -899,6 +910,7 @@ async fn execute_document_parts(
         allowed,
         introspection,
         validated_by,
+        document_cache,
         states,
         masks,
     } = args;
@@ -954,6 +966,7 @@ async fn execute_document_parts(
         instrumentations,
         request_states: states,
         operation_name,
+        document_cache,
     };
     let outcome = execute_operation_with_phases_outcome(
         schema,
@@ -1339,6 +1352,7 @@ pub(crate) struct OperationEnv<'a> {
     pub(crate) instrumentations: &'a [Arc<dyn Instrumentation>],
     pub(crate) request_states: &'a RequestStates,
     pub(crate) operation_name: Option<&'a str>,
+    pub(crate) document_cache: DocumentCacheStatus,
 }
 
 impl<'a> OperationEnv<'a> {
@@ -1353,6 +1367,7 @@ impl<'a> OperationEnv<'a> {
             instrumentations: &[],
             request_states: &EMPTY_REQUEST_STATES,
             operation_name: request.operation_name.as_deref(),
+            document_cache: DocumentCacheStatus::NotRun,
         }
     }
 }
@@ -1514,6 +1529,7 @@ pub(crate) async fn execute_operation_with_phases_outcome<'a>(
             extensions: env.extensions,
             request_state: None,
             is_incremental_followup: false,
+            document_cache_status: env.document_cache,
         },
         env.instrumentations,
         env.request_states,
