@@ -811,3 +811,538 @@ fn custom_scalar_coercer_input_extensions_skip_policy() {
     // Confirm `scalar_impl` and built-in errors never hit `transform_field_error`.
     assert_eq!(*transformer_hits.lock().unwrap(), 0);
 }
+
+/// Custom `FromValue` / `FromValueRef` / `FromRepresentation` input types that
+/// trigger unmapped internal `std::io::Error`, mapped `ToFieldError`, internal
+/// errors with throw-site extensions, or public `Error::new(...)` based on the
+/// string tag.
+mod input_conversion_internal_errors {
+    use std::collections::HashMap;
+    use std::future::Future;
+    use std::io;
+    use std::sync::{Arc, Mutex};
+
+    use artemis_dataloader::BatchLoader;
+    use artemis_server::{
+        DirectiveSite, Error, FieldError, FromRepresentation, FromValue, FromValueRef,
+        Representation, Request, Server, ServerBuilder, Value, codes, input_field,
+        input_field_or_else, input_object, representation_field, representation_field_or_else,
+        representation_field_ref,
+    };
+
+    use super::{ShopError, code, origin_name};
+    use crate::common::{json, run};
+
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    struct TaggedValue(String);
+
+    impl FromValue for TaggedValue {
+        fn from_value(value: &Value) -> Result<Self, Error> {
+            let s = String::from_value(value)?;
+            match s.as_str() {
+                "io" => Err(io::Error::other("secret input io /etc/shadow").into()),
+                "io_ext" => Err(Error::from(io::Error::other("secret input ext /etc/key"))
+                    .with_extension("auditId", Value::from("aud-7"))),
+                "mapped" => Err(ShopError::Unauthorized.into()),
+                "public" => Err(Error::new("bad tagged value")),
+                _ => Ok(Self(s)),
+            }
+        }
+    }
+
+    struct TaggedRef<'a>(&'a str);
+
+    impl<'a> FromValueRef<'a> for TaggedRef<'a> {
+        fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+            let s = <&'a str>::from_value_ref(value)?;
+            match s {
+                "io" => Err(io::Error::other("secret ref io /etc/shadow").into()),
+                "mapped" => Err(ShopError::Unauthorized.into()),
+                "public" => Err(Error::new("bad tagged ref")),
+                _ => Ok(Self(s)),
+            }
+        }
+    }
+
+    struct InnerInput {
+        leaf: TaggedValue,
+    }
+
+    impl FromValue for InnerInput {
+        fn from_value(value: &Value) -> Result<Self, Error> {
+            let obj = input_object(value, "InnerInput")?;
+            Ok(Self {
+                leaf: input_field(obj, "InnerInput", "leaf")?,
+            })
+        }
+    }
+
+    struct OuterInput {
+        inner: InnerInput,
+        opt: Option<TaggedValue>,
+        list: Vec<TaggedValue>,
+        fallback: TaggedValue,
+    }
+
+    impl FromValue for OuterInput {
+        fn from_value(value: &Value) -> Result<Self, Error> {
+            let obj = input_object(value, "OuterInput")?;
+            Ok(Self {
+                inner: input_field(obj, "OuterInput", "inner")?,
+                opt: input_field(obj, "OuterInput", "opt")?,
+                list: input_field_or_else(obj, "OuterInput", "list", Vec::new)?,
+                fallback: input_field_or_else(obj, "OuterInput", "fallback", || {
+                    TaggedValue("default".to_owned())
+                })?,
+            })
+        }
+    }
+
+    struct RepKey {
+        sku: String,
+        outer: Option<OuterInput>,
+    }
+
+    impl FromRepresentation for RepKey {
+        fn from_representation(rep: &Representation) -> Result<Self, Error> {
+            let sku_ref: TaggedRef<'_> = representation_field_ref(rep, "RepKey", "sku")?;
+            let outer: Option<OuterInput> = representation_field(rep, "RepKey", "outer")?;
+            let _: TaggedValue = representation_field_or_else(rep, "RepKey", "extra", || {
+                TaggedValue("ok".to_owned())
+            })?;
+            Ok(Self {
+                sku: sku_ref.0.to_owned(),
+                outer,
+            })
+        }
+    }
+
+    #[derive(Clone)]
+    struct TaggedLoader;
+
+    impl BatchLoader for TaggedLoader {
+        type Key = TaggedValue;
+        type Value = Value;
+        type Error = std::convert::Infallible;
+
+        fn load_batch(
+            &self,
+            keys: &[TaggedValue],
+        ) -> impl Future<Output = Result<HashMap<TaggedValue, Value>, Self::Error>> + Send {
+            let found = keys
+                .iter()
+                .map(|k| {
+                    (
+                        k.clone(),
+                        Value::object([("sku", Value::from(k.0.as_str()))]),
+                    )
+                })
+                .collect();
+            std::future::ready(Ok(found))
+        }
+    }
+
+    const INPUT_SDL: &str = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+
+        input InnerInput { leaf: String! }
+        input OuterInput {
+            inner: InnerInput!
+            opt: String
+            list: [String!]
+            fallback: String
+        }
+
+        type Holder {
+            parentVal: String
+            parentRef: String
+        }
+
+        type RepItem @key(fields: "sku") {
+            sku: String!
+            detail: String!
+        }
+
+        type LoadedItem @key(fields: "sku") {
+            sku: String!
+        }
+
+        type Query {
+            byArg(v: String!): String
+            byArgRef(v: String!): String
+            byNested(input: OuterInput!): String
+            holder(tag: String!): Holder
+        }
+    "#;
+
+    fn base_builder(
+        expose: bool,
+        use_fallback: bool,
+        hook_log: Arc<Mutex<Vec<String>>>,
+        origins: Arc<Mutex<Vec<&'static str>>>,
+    ) -> ServerBuilder {
+        let mut b = Server::builder()
+            .sdl(INPUT_SDL)
+            .loader(TaggedLoader)
+            .map_error_impl::<ShopError>()
+            .expose_internal_errors(expose)
+            .on_internal_error(move |e| hook_log.lock().unwrap().push(e.to_string()))
+            .transform_field_error(move |err, origin| {
+                origins.lock().unwrap().push(origin_name(origin));
+                err.extensions
+                    .insert("origin".to_owned(), Value::from(origin_name(origin)));
+            })
+            .query("byArg", |ctx| {
+                let v: TaggedValue = ctx.arg("v")?;
+                Ok(v.0)
+            })
+            .query("byArgRef", |ctx| {
+                let v: TaggedRef<'_> = ctx.arg_ref("v")?;
+                Ok(v.0.to_owned())
+            })
+            .query("byNested", |ctx| {
+                let outer: OuterInput = ctx.arg("input")?;
+                Ok(format!(
+                    "{}:{}:{}:{}",
+                    outer.inner.leaf.0,
+                    outer.opt.map_or("none".to_owned(), |v| v.0),
+                    outer.list.len(),
+                    outer.fallback.0
+                ))
+            })
+            .query("holder", |ctx| {
+                let tag: String = ctx.arg("tag")?;
+                Ok(Value::object([("tag", Value::from(tag))]))
+            })
+            .resolver("Holder", "parentVal", |ctx| {
+                let v: TaggedValue = ctx.parent_field("tag")?;
+                Ok(v.0)
+            })
+            .resolver("Holder", "parentRef", |ctx| {
+                let v: TaggedRef<'_> = ctx.parent_field_ref("tag")?;
+                Ok(v.0.to_owned())
+            })
+            .entity_typed("RepItem", |_ctx, key: RepKey| {
+                let detail = key
+                    .outer
+                    .map_or_else(|| "none".to_owned(), |o| o.inner.leaf.0);
+                Ok(Value::object([
+                    ("sku", Value::from(key.sku)),
+                    ("detail", Value::from(detail)),
+                ]))
+            })
+            .entity_loader::<TaggedLoader>("LoadedItem", "sku");
+        if use_fallback {
+            b = b.fallback_error_mapper(|ctx| {
+                let msg = if ctx.expose_internal_errors {
+                    ctx.error.to_string()
+                } else {
+                    "Masked fallback".to_owned()
+                };
+                FieldError::new(msg).with_extension("code", Value::from("FALLBACK_CODE"))
+            });
+        }
+        b
+    }
+
+    fn assert_err(
+        err: &artemis_core::GraphQLError,
+        expected_msg: &str,
+        expected_code: &str,
+        expected_origin: &str,
+    ) {
+        assert_eq!(err.message, expected_msg);
+        assert_eq!(
+            err.extensions.get("code").and_then(Value::as_str),
+            Some(expected_code)
+        );
+        assert_eq!(
+            err.extensions.get("origin"),
+            Some(&Value::from(expected_origin))
+        );
+    }
+
+    fn expected_unmapped_msg(expose: bool, use_fallback: bool, raw: &str) -> String {
+        if expose {
+            raw.to_owned()
+        } else if use_fallback {
+            "Masked fallback".to_owned()
+        } else {
+            "Internal server error".to_owned()
+        }
+    }
+
+    fn check_field_arg_cases(
+        server: &Server,
+        expose: bool,
+        use_fallback: bool,
+        unmapped_code: &str,
+    ) {
+        let resp = run(
+            server,
+            Request::new(
+                r#"{
+                    a: byArg(v: "io")
+                    b: byArg(v: "io_ext")
+                    c: byArg(v: "mapped")
+                    d: byArg(v: "public")
+                    e: byArgRef(v: "io")
+                    f: byArgRef(v: "mapped")
+                    g: byArgRef(v: "public")
+                }"#,
+            ),
+        );
+        assert_eq!(resp.errors.len(), 7, "{:?}", resp.errors);
+        let io_msg = expected_unmapped_msg(expose, use_fallback, "secret input io /etc/shadow");
+        let ext_msg = expected_unmapped_msg(expose, use_fallback, "secret input ext /etc/key");
+        let ref_msg = expected_unmapped_msg(expose, use_fallback, "secret ref io /etc/shadow");
+
+        assert_err(&resp.errors[0], &io_msg, unmapped_code, "unmapped");
+        assert_err(&resp.errors[1], &ext_msg, unmapped_code, "unmapped");
+        assert_eq!(
+            resp.errors[1].extensions.get("auditId"),
+            Some(&Value::from("aud-7"))
+        );
+        assert_err(&resp.errors[2], "Not allowed", codes::FORBIDDEN, "mapped");
+        assert_err(
+            &resp.errors[3],
+            r#"argument "v": bad tagged value"#,
+            codes::BAD_USER_INPUT,
+            "public",
+        );
+        assert_err(&resp.errors[4], &ref_msg, unmapped_code, "unmapped");
+        assert_err(&resp.errors[5], "Not allowed", codes::FORBIDDEN, "mapped");
+        assert_err(
+            &resp.errors[6],
+            r#"argument "v": bad tagged ref"#,
+            codes::BAD_USER_INPUT,
+            "public",
+        );
+    }
+
+    fn check_nested_and_parent_cases(
+        server: &Server,
+        expose: bool,
+        use_fallback: bool,
+        unmapped_code: &str,
+    ) {
+        let io_msg = expected_unmapped_msg(expose, use_fallback, "secret input io /etc/shadow");
+        let ref_msg = expected_unmapped_msg(expose, use_fallback, "secret ref io /etc/shadow");
+
+        let nested_resp = run(
+            server,
+            Request::new(
+                r#"{
+                    leafIo: byNested(input: { inner: { leaf: "io" } })
+                    optIo: byNested(input: { inner: { leaf: "ok" }, opt: "io" })
+                    listMapped: byNested(input: { inner: { leaf: "ok" }, list: ["ok", "mapped"] })
+                    fbIo: byNested(input: { inner: { leaf: "ok" }, fallback: "io" })
+                    pubErr: byNested(input: { inner: { leaf: "public" } })
+                }"#,
+            ),
+        );
+        assert_eq!(nested_resp.errors.len(), 5, "{:?}", nested_resp.errors);
+        for idx in [0, 1, 3] {
+            assert_err(&nested_resp.errors[idx], &io_msg, unmapped_code, "unmapped");
+        }
+        assert_err(
+            &nested_resp.errors[2],
+            "Not allowed",
+            codes::FORBIDDEN,
+            "mapped",
+        );
+        assert_err(
+            &nested_resp.errors[4],
+            r#"argument "input": OuterInput.inner: InnerInput.leaf: bad tagged value"#,
+            codes::BAD_USER_INPUT,
+            "public",
+        );
+
+        let parent_resp = run(
+            server,
+            Request::new(r#"{ holder(tag: "io") { parentVal parentRef } }"#),
+        );
+        assert_eq!(parent_resp.errors.len(), 2, "{:?}", parent_resp.errors);
+        assert_err(&parent_resp.errors[0], &io_msg, unmapped_code, "unmapped");
+        assert_err(&parent_resp.errors[1], &ref_msg, unmapped_code, "unmapped");
+    }
+
+    fn check_representation_cases(
+        server: &Server,
+        expose: bool,
+        use_fallback: bool,
+        unmapped_code: &str,
+    ) {
+        let io_msg = expected_unmapped_msg(expose, use_fallback, "secret input io /etc/shadow");
+        let ref_msg = expected_unmapped_msg(expose, use_fallback, "secret ref io /etc/shadow");
+
+        let fed_resp = run(
+            server,
+            Request::new(
+                r#"{
+                    _entities(representations: [
+                        { __typename: "RepItem", sku: "io" },
+                        { __typename: "RepItem", sku: "ok", outer: { inner: { leaf: "io" } } },
+                        { __typename: "RepItem", sku: "ok", outer: { inner: { leaf: "mapped" } } },
+                        { __typename: "RepItem", sku: "ok", outer: { inner: { leaf: "public" } } },
+                        { __typename: "LoadedItem", sku: "io" },
+                        { __typename: "LoadedItem", sku: "mapped" },
+                        { __typename: "LoadedItem", sku: "public" }
+                    ]) {
+                        ... on RepItem { sku detail }
+                        ... on LoadedItem { sku }
+                    }
+                }"#,
+            ),
+        );
+        assert_eq!(fed_resp.errors.len(), 7, "{:?}", fed_resp.errors);
+        assert_err(&fed_resp.errors[0], &ref_msg, unmapped_code, "unmapped");
+        assert_err(&fed_resp.errors[1], &io_msg, unmapped_code, "unmapped");
+        assert_err(
+            &fed_resp.errors[2],
+            "Not allowed",
+            codes::FORBIDDEN,
+            "mapped",
+        );
+        assert_err(
+            &fed_resp.errors[3],
+            r#"representation for "RepItem" has invalid field "outer.inner.leaf": bad tagged value"#,
+            codes::BAD_USER_INPUT,
+            "public",
+        );
+        assert_err(&fed_resp.errors[4], &io_msg, unmapped_code, "unmapped");
+        assert_err(
+            &fed_resp.errors[5],
+            "Not allowed",
+            codes::FORBIDDEN,
+            "mapped",
+        );
+        assert_err(
+            &fed_resp.errors[6],
+            "representation of LoadedItem does not contain its key fields",
+            codes::BAD_USER_INPUT,
+            "public",
+        );
+    }
+
+    #[test]
+    fn field_args_nested_inputs_parent_and_representations_preserve_internal_errors() {
+        for (expose, use_fallback) in [(false, false), (true, false), (false, true), (true, true)] {
+            let hook_log = Arc::new(Mutex::new(Vec::new()));
+            let origins = Arc::new(Mutex::new(Vec::new()));
+            let server = base_builder(
+                expose,
+                use_fallback,
+                Arc::clone(&hook_log),
+                Arc::clone(&origins),
+            )
+            .build()
+            .unwrap();
+
+            let unmapped_code = if use_fallback {
+                "FALLBACK_CODE"
+            } else {
+                codes::INTERNAL_SERVER_ERROR
+            };
+
+            check_field_arg_cases(&server, expose, use_fallback, unmapped_code);
+            check_nested_and_parent_cases(&server, expose, use_fallback, unmapped_code);
+            check_representation_cases(&server, expose, use_fallback, unmapped_code);
+
+            if !expose {
+                let raw_json = json(&server, r#"{ byArg(v: "io") }"#);
+                assert!(!raw_json.contains("/etc/shadow"), "{raw_json}");
+                assert!(!raw_json.contains("BAD_USER_INPUT"), "{raw_json}");
+            }
+
+            let logged = hook_log.lock().unwrap();
+            assert!(
+                logged.iter().all(|m| m.contains("secret")),
+                "unexpected hook entries: {logged:?}"
+            );
+            // 3 (args) + 3 (nested) + 2 (parent) + 3 (fed) + (1 if !expose)
+            let expected_hook_count = if expose { 11 } else { 12 };
+            assert_eq!(logged.len(), expected_hook_count, "{logged:?}");
+        }
+    }
+
+    #[test]
+    fn directive_site_arg_routes_internal_errors_through_error_policy() {
+        let captured: Arc<Mutex<Vec<(String, Error)>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap = Arc::clone(&captured);
+
+        let hook_log = Arc::new(Mutex::new(Vec::new()));
+        let hl = Arc::clone(&hook_log);
+        let origins = Arc::new(Mutex::new(Vec::new()));
+        let og = Arc::clone(&origins);
+
+        let server = Server::builder()
+            .sdl(
+                r#"
+                directive @tag(v: String!) on FIELD_DEFINITION
+                type Query {
+                    ioField: String @tag(v: "io")
+                    mappedField: String @tag(v: "mapped")
+                    pubField: String @tag(v: "public")
+                }
+                "#,
+            )
+            .map_error_impl::<ShopError>()
+            .on_internal_error(move |e| hl.lock().unwrap().push(e.to_string()))
+            .fallback_error_mapper(|ctx| {
+                assert!(!ctx.expose_internal_errors);
+                FieldError::new("directive fallback")
+                    .with_extension("code", Value::from("DIR_FALLBACK"))
+            })
+            .transform_field_error(move |err, origin| {
+                og.lock().unwrap().push(origin_name(origin));
+                err.extensions
+                    .insert("origin".to_owned(), Value::from(origin_name(origin)));
+            })
+            .directive("tag", move |site: &DirectiveSite<'_>, inner| {
+                let err = site.arg::<TaggedValue>("v").unwrap_err();
+                cap.lock().unwrap().push((site.field.name.clone(), err));
+                Ok(inner)
+            })
+            .query("ioField", |_| Ok("ok"))
+            .query("mappedField", |_| Ok("ok"))
+            .query("pubField", |_| Ok("ok"))
+            .build()
+            .unwrap();
+
+        let policy = server.error_policy();
+        let mut results: HashMap<String, FieldError> = HashMap::new();
+        for (name, err) in captured.lock().unwrap().drain(..) {
+            results.insert(name, policy.map(err));
+        }
+
+        let io_fe = &results["ioField"];
+        assert_eq!(io_fe.message, "directive fallback");
+        assert_eq!(code(io_fe), Some("DIR_FALLBACK"));
+        assert_eq!(
+            io_fe.extensions.get("origin"),
+            Some(&Value::from("unmapped"))
+        );
+
+        let mapped_fe = &results["mappedField"];
+        assert_eq!(mapped_fe.message, "Not allowed");
+        assert_eq!(code(mapped_fe), Some(codes::FORBIDDEN));
+        assert_eq!(
+            mapped_fe.extensions.get("origin"),
+            Some(&Value::from("mapped"))
+        );
+
+        let pub_fe = &results["pubField"];
+        assert_eq!(pub_fe.message, r#"argument "v": bad tagged value"#);
+        assert_eq!(code(pub_fe), Some(codes::BAD_USER_INPUT));
+        assert_eq!(
+            pub_fe.extensions.get("origin"),
+            Some(&Value::from("public"))
+        );
+
+        assert_eq!(*hook_log.lock().unwrap(), ["secret input io /etc/shadow"]);
+        let mut sorted_origins = origins.lock().unwrap().clone();
+        sorted_origins.sort_unstable();
+        assert_eq!(sorted_origins, ["mapped", "public", "unmapped"]);
+    }
+}

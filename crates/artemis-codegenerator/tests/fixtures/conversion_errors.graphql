@@ -1,0 +1,29 @@
+# Executed by tests/suite/behaviour.rs: `Code` conversions fail with public or
+# internal errors.
+
+scalar Code
+
+type Query {
+  check(filter: Filter!): String!
+}
+
+input Filter {
+  code: Code = "ok"
+}
+
+"A simple key, or a compound one."
+type Part @key(fields: "code") @key(fields: "region serial") {
+  code: Code
+  region: String
+  serial: Code
+}
+
+"A nested key."
+type Crate @key(fields: "part { code }") {
+  part: Part!
+}
+
+"A key field too long for one line."
+type SynchronizedPart @key(fields: "externallyAssignedCodeIdentifier") {
+  externallyAssignedCodeIdentifier: Code!
+}

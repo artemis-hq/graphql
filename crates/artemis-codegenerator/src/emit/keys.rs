@@ -147,24 +147,28 @@ impl Emitter<'_> {
         let type_lit = lit_len(type_name);
         if fields.len() == 1 {
             let f = &fields[0];
-            "if let Ok(".len()
+            "if let Some(".len()
                 + self.s(f.rust).len()
-                + ") = key_field(object, ".len()
+                + ") = try_key_field(object, ".len()
                 + type_lit
                 + ", ".len()
                 + lit_len(f.key)
-                + ") {".len()
+                + ")? {".len()
         } else {
             let pat_len: usize = fields
                 .iter()
-                .map(|f| "Ok(".len() + self.s(f.rust).len() + ")".len())
+                .map(|f| "Some(".len() + self.s(f.rust).len() + ")".len())
                 .sum::<usize>()
                 + fields.len().saturating_sub(1) * ", ".len()
                 + "()".len();
             let scr_len: usize = fields
                 .iter()
                 .map(|f| {
-                    "key_field(object, ".len() + type_lit + ", ".len() + lit_len(f.key) + ")".len()
+                    "try_key_field(object, ".len()
+                        + type_lit
+                        + ", ".len()
+                        + lit_len(f.key)
+                        + ")?".len()
                 })
                 .sum::<usize>()
                 + fields.len().saturating_sub(1) * ", ".len()
@@ -173,45 +177,59 @@ impl Emitter<'_> {
         }
     }
 
-    fn key_variant_check_header_inline(
-        &self,
-        c: &mut Code,
-        type_name: &str,
-        fields: &[FieldItem<'_>],
-    ) {
+    /// `if let Some(a) =` or `if let (Some(a), Some(b)) =`, without the line end.
+    fn key_variant_check_pattern(&self, c: &mut Code, fields: &[FieldItem<'_>]) {
         c.begin_line();
         c.push("if let ");
-        if fields.len() == 1 {
-            c.push("Ok(");
-            c.push(self.s(fields[0].rust));
-            c.push(") = key_field(object, ");
-            c.push_lit(type_name);
-            c.push(", ");
-            c.push_lit(fields[0].key);
-            c.push(") {");
+        if let [f] = fields {
+            c.push("Some(");
+            c.push(self.s(f.rust));
+            c.push_char(')');
         } else {
             c.push_char('(');
             for (i, f) in fields.iter().enumerate() {
                 if i > 0 {
                     c.push(", ");
                 }
-                c.push("Ok(");
+                c.push("Some(");
                 c.push(self.s(f.rust));
                 c.push_char(')');
             }
-            c.push(") = (");
+            c.push_char(')');
+        }
+        c.push(" =");
+    }
+
+    /// `try_key_field(object, "Type", "field")?`
+    fn try_key_field_call(c: &mut Code, type_name: &str, field: &FieldItem<'_>) {
+        c.push("try_key_field(object, ");
+        c.push_lit(type_name);
+        c.push(", ");
+        c.push_lit(field.key);
+        c.push(")?");
+    }
+
+    fn key_variant_check_header_inline(
+        &self,
+        c: &mut Code,
+        type_name: &str,
+        fields: &[FieldItem<'_>],
+    ) {
+        self.key_variant_check_pattern(c, fields);
+        c.push_char(' ');
+        if let [f] = fields {
+            Self::try_key_field_call(c, type_name, f);
+        } else {
+            c.push_char('(');
             for (i, f) in fields.iter().enumerate() {
                 if i > 0 {
                     c.push(", ");
                 }
-                c.push("key_field(object, ");
-                c.push_lit(type_name);
-                c.push(", ");
-                c.push_lit(f.key);
-                c.push_char(')');
+                Self::try_key_field_call(c, type_name, f);
             }
-            c.push(") {");
+            c.push_char(')');
         }
+        c.push(" {");
         c.end_open();
     }
 
@@ -221,33 +239,24 @@ impl Emitter<'_> {
         type_name: &str,
         fields: &[FieldItem<'_>],
     ) {
-        c.begin_line();
-        c.push("if let ");
-        if fields.len() == 1 {
-            c.push("Ok(");
-            c.push(self.s(fields[0].rust));
-            c.push(") = (");
-        } else {
-            c.push_char('(');
-            for (i, f) in fields.iter().enumerate() {
-                if i > 0 {
-                    c.push(", ");
-                }
-                c.push("Ok(");
-                c.push(self.s(f.rust));
-                c.push_char(')');
-            }
-            c.push(") = (");
+        self.key_variant_check_pattern(c, fields);
+        if let [f] = fields {
+            c.end_line();
+            c.indent();
+            c.begin_line();
+            Self::try_key_field_call(c, type_name, f);
+            c.end_line();
+            c.dedent();
+            c.open("{");
+            return;
         }
+        c.push(" (");
         c.end_line();
         c.indent();
         for f in fields {
             c.begin_line();
-            c.push("key_field(object, ");
-            c.push_lit(type_name);
-            c.push(", ");
-            c.push_lit(f.key);
-            c.push("),");
+            Self::try_key_field_call(c, type_name, f);
+            c.push_char(',');
             c.end_line();
         }
         c.dedent();
@@ -287,11 +296,13 @@ impl Emitter<'_> {
         c.close("}");
     }
 
-    /// `key_field` and `missing_key`, for reading entity keys.
+    /// `key_field`, `try_key_field` and `missing_key`, for reading entity keys.
     pub(super) fn key_helpers(&self, c: &mut Code, object: &str) {
         let error = self.rt(Rt::Error);
         c.blank();
-        c.line("/// Key field `field`: present (even when nullable) and of the right type.");
+        c.line(
+            "/// Key field `field`: present (even when nullable) and of the right type. Internal errors pass through unchanged.",
+        );
         c.list(
             &format!("fn key_field<T: {}>(", self.rt(Rt::FromValue)),
             &[
@@ -303,12 +314,38 @@ impl Emitter<'_> {
         );
         c.open("match object.get(field) {");
         c.open("Some(v) => T::from_value(v).map_err(|e| {");
+        c.open("if e.is_internal() {");
+        c.line("return e;");
+        c.close("}");
         c.line_fmt(format_args!(
             "{error}::new(format!(\"{{type_name}}.{{field}}: {{e}}\")).with_code({}::BAD_USER_INPUT)",
             self.rt(Rt::Codes)
         ));
         c.close("}),");
         c.line("None => Err(missing_key(type_name)),");
+        c.close("}");
+        c.close("}");
+        c.blank();
+        c.line(
+            "/// [`key_field`], or `None` when the representation does not carry it; only internal errors fail.",
+        );
+        c.list(
+            &format!("fn try_key_field<T: {}>(", self.rt(Rt::FromValue)),
+            &[
+                format!("object: {object}"),
+                "type_name: &str".into(),
+                "field: &str".into(),
+            ],
+            &format!(
+                ") -> {}<{}<T>, {error}> {{",
+                self.rt(Rt::Result),
+                self.rt(Rt::Option)
+            ),
+        );
+        c.open("match key_field(object, type_name, field) {");
+        c.line("Ok(key) => Ok(Some(key)),");
+        c.line("Err(e) if e.is_internal() => Err(e),");
+        c.line("Err(_) => Ok(None),");
         c.close("}");
         c.close("}");
         c.blank();

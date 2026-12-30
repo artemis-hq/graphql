@@ -14,14 +14,14 @@ use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt, Stream};
 
 use crate::context::{EntityCtx, Shared};
-use crate::error::{Error, ErrorOrigin, ErrorPolicy, codes};
+use crate::error::{Error, ErrorPolicy, codes};
 use crate::handler::{
     AsyncEntityBatchCtxFn, AsyncEntityCtxFn, AsyncTypedEntityBatchCtxFn, AsyncTypedEntityCtxFn,
 };
 use crate::join::{JoinDriver, JoinSlots};
 use crate::local::IntoResolvedValue;
 use crate::representation::FromRepresentation;
-use crate::value::FromValue;
+use crate::value::{FromValue, input_field};
 
 #[cold]
 #[inline(never)]
@@ -879,9 +879,13 @@ pub(crate) struct FieldKey {
 impl<K: FromValue> EntityKey<K> for FieldKey {
     #[inline]
     fn extract(&self, rep: &Representation) -> KeyExtraction<K> {
-        match rep.get(&self.field).and_then(|v| K::from_value(v).ok()) {
-            Some(k) => KeyExtraction::Key(k),
-            None => KeyExtraction::Missing,
+        let Some(v) = rep.get(&self.field) else {
+            return KeyExtraction::Missing;
+        };
+        match K::from_value(v) {
+            Ok(k) => KeyExtraction::Key(k),
+            Err(e) if e.is_internal() => KeyExtraction::Error(e),
+            Err(_) => KeyExtraction::Missing,
         }
     }
 
@@ -899,6 +903,7 @@ impl<K: FromValue> EntityKey<K> for FieldKey {
         let val = std::mem::replace(slot, Value::Null);
         match K::from_object_field(ObjectField::Owned(val)) {
             Ok(k) => KeyExtraction::Key(k),
+            Err(e) if e.is_internal() => KeyExtraction::Error(e),
             Err(_) => KeyExtraction::Missing,
         }
     }
@@ -985,16 +990,31 @@ fn entity_or_null<V: IntoResolvedValue>(value: Option<V>) -> ResolvedValue {
     )
 }
 
+/// The public error for a representation without (valid) key fields.
 #[cold]
 #[inline(never)]
-fn missing_key_error(policy: &ErrorPolicy, type_name: &str) -> FieldError {
-    policy.apply_transformers(
-        FieldError::new(format!(
-            "representation of {type_name} does not contain its key fields"
-        ))
-        .with_extension("code", Value::from(codes::BAD_USER_INPUT)),
-        ErrorOrigin::Public,
-    )
+pub fn missing_entity_key(type_name: &str) -> Error {
+    Error::new(format!(
+        "representation of {type_name} does not contain its key fields"
+    ))
+    .with_code(codes::BAD_USER_INPUT)
+}
+
+/// Key field `field` for a loader key projection: a public conversion error
+/// counts as a missing key, an internal one passes through unchanged.
+#[inline]
+pub fn entity_key_field<T: FromValue>(
+    rep: &Representation,
+    type_name: &str,
+    field: &str,
+) -> Result<T, Error> {
+    input_field(rep.fields(), type_name, field).map_err(|e| {
+        if e.is_internal() {
+            e
+        } else {
+            missing_entity_key(type_name)
+        }
+    })
 }
 
 impl<L, K> EntityResolver for LoaderEntity<L, K>
@@ -1029,7 +1049,7 @@ where
                         Slot::Pending(Box::pin(loader.load(k).map(|res| res.map(entity_or_null))))
                     }
                     KeyExtraction::Missing => {
-                        Slot::Ready(Err(missing_key_error(policy, type_name)))
+                        Slot::Ready(Err(policy.map(missing_entity_key(type_name))))
                     }
                     KeyExtraction::Error(e) => Slot::Ready(Err(policy.map(e))),
                 })
@@ -1038,7 +1058,7 @@ where
         }
         match parse_batch(representations, |r| match self.key.extract_owned(r) {
             KeyExtraction::Key(k) => Ok(k),
-            KeyExtraction::Missing => Err(missing_key_error(policy, type_name)),
+            KeyExtraction::Missing => Err(policy.map(missing_entity_key(type_name))),
             KeyExtraction::Error(e) => Err(policy.map(e)),
         }) {
             ParsedBatch::AllInvalid(errors) => all_invalid(errors),

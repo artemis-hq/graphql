@@ -228,12 +228,10 @@ fn emit_loader_key_chain(
     out: &mut TokenStream,
 ) {
     let cs = Span::call_site();
-    let has_typed_rep = f.has_typed_rep();
-    let method = match (name.is_some(), has_typed_rep) {
-        (false, false) => "entity_loader_with_key",
-        (true, false) => "entity_loader_named_with_key",
-        (false, true) => "entity_loader_try_with_key",
-        (true, true) => "entity_loader_named_try_with_key",
+    let method = if name.is_some() {
+        "entity_loader_named_try_with_key"
+    } else {
+        "entity_loader_try_with_key"
     };
     emit::ident(out, method, cs);
     emit::colon2(out, cs);
@@ -247,11 +245,7 @@ fn emit_loader_key_chain(
             n.to_tokens(args);
             emit::punct(args, ',', Spacing::Alone, cs);
         }
-        if has_typed_rep {
-            func::emit_entity_key_try_closure(g, f, returns_option, args);
-        } else {
-            func::emit_entity_key_closure(g, f, returns_option, args);
-        }
+        func::emit_entity_key_closure(g, f, returns_option, args);
     });
 }
 
@@ -262,7 +256,6 @@ pub(crate) fn emit_declared_entity_chain(
     krate: CratePath<'_>,
     ty: &str,
     mode: &EntityMode,
-    empty: &TokenStream,
     out: &mut TokenStream,
 ) {
     let cs = Span::call_site();
@@ -276,8 +269,8 @@ pub(crate) fn emit_declared_entity_chain(
             let method = match (name.is_some(), single.is_some()) {
                 (false, true) => "entity_loader",
                 (true, true) => "entity_loader_named",
-                (false, false) => "entity_loader_with_key",
-                (true, false) => "entity_loader_named_with_key",
+                (false, false) => "entity_loader_try_with_key",
+                (true, false) => "entity_loader_named_try_with_key",
             };
             emit::ident(out, method, cs);
             emit::colon2(out, cs);
@@ -294,7 +287,7 @@ pub(crate) fn emit_declared_entity_chain(
                 if let Some(key) = single {
                     key.to_tokens(args);
                 } else {
-                    func::emit_declared_key_closure(krate, ty, keys, empty, args);
+                    func::emit_declared_key_closure(krate, ty, keys, args);
                 }
             });
         }
@@ -308,14 +301,9 @@ pub(crate) fn emit_declared_entity_chain(
     }
 }
 
-pub(super) fn emit_item_entity_chain(
-    target: &Target,
-    krate: CratePath<'_>,
-    empty: &TokenStream,
-    out: &mut TokenStream,
-) {
+pub(super) fn emit_item_entity_chain(target: &Target, krate: CratePath<'_>, out: &mut TokenStream) {
     let Target::Entity { ty, mode, .. } = target else {
         unreachable!("declarative target is always an entity");
     };
-    emit_declared_entity_chain(krate, ty, mode, empty, out);
+    emit_declared_entity_chain(krate, ty, mode, out);
 }

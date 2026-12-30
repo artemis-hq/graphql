@@ -92,6 +92,17 @@ fn cases() -> Vec<(&'static str, Generator)> {
                 ),
         ),
         (
+            // Custom conversions with failing keys and input defaults
+            // (`tests/suite/behaviour.rs`).
+            "conversion_errors",
+            Generator::new()
+                .schema_str(
+                    "conversion_errors.graphql",
+                    fixture("conversion_errors.graphql"),
+                )
+                .config(Config::new().scalar("Code", ScalarType::new("crate::behaviour::Code"))),
+        ),
+        (
             "behaviour",
             Generator::new()
                 .schema_str("behaviour.graphql", fixture("behaviour.graphql"))

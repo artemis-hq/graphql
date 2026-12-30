@@ -98,7 +98,8 @@ use std::sync::Arc;
 
 use artemis_core::{AppliedDirective, FieldDef, FieldResolver, InputValueDef, Schema, Value};
 
-use crate::error::{Error, codes};
+use crate::context::{bad_arg_value, missing_arg};
+use crate::error::Error;
 use crate::value::FromValue;
 
 /// Where a directive was applied.
@@ -142,14 +143,16 @@ impl<'a> DirectiveSite<'a> {
     /// An argument of the directive application converted to `T` (directive
     /// defaults are not applied). An absent nullable argument converts to
     /// `None` for `Option<T>`.
+    ///
+    /// Public conversion errors (such as built-in type mismatches or
+    /// [`Error::new`]) are wrapped with the argument name and
+    /// `BAD_USER_INPUT`. Internal errors returned via `?` (where
+    /// [`Error::is_internal`] is `true`) pass through unchanged so they flow
+    /// through [`crate::ErrorPolicy`] if mapped later.
     pub fn arg<T: FromValue>(&self, name: &str) -> Result<T, Error> {
         match self.directive.arguments.get(name) {
-            Some(v) => T::from_value(v).map_err(|e| {
-                Error::new(format!("argument \"{name}\": {e}")).with_code(codes::BAD_USER_INPUT)
-            }),
-            None => T::absent().ok_or_else(|| {
-                Error::new(format!("missing argument \"{name}\"")).with_code(codes::BAD_USER_INPUT)
-            }),
+            Some(v) => T::from_value(v).map_err(|e| bad_arg_value(name, e)),
+            None => T::absent().ok_or_else(|| missing_arg(name)),
         }
     }
 
@@ -194,5 +197,96 @@ where
         resolver: Arc<dyn FieldResolver>,
     ) -> Result<Arc<dyn FieldResolver>, String> {
         self(site, resolver)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use artemis_core::SchemaBuilder;
+
+    use super::*;
+    use crate::error::{ErrorPolicy, INTERNAL_ERROR_MESSAGE, codes};
+
+    #[derive(Debug)]
+    struct DirectiveInput;
+
+    impl FromValue for DirectiveInput {
+        fn from_value(value: &Value) -> Result<Self, Error> {
+            match value.as_str() {
+                Some("io") => Err(io::Error::other("secret directive io").into()),
+                Some("io_ext") => Err(Error::from(io::Error::other("secret directive ext"))
+                    .with_extension("tag", Value::from("dir"))),
+                Some("pub") => Err(Error::new("invalid directive input")),
+                _ => Ok(Self),
+            }
+        }
+    }
+
+    #[test]
+    fn directive_site_arg_preserves_internal_errors_and_formats_public_errors() {
+        let schema = SchemaBuilder::new()
+            .add_sdl(
+                r#"
+                directive @check(v: String) on FIELD_DEFINITION
+                type Query {
+                    a: String @check(v: "io")
+                    b: String @check(v: "io_ext")
+                    c: String @check(v: "pub")
+                    d: String @check
+                }
+                "#,
+            )
+            .build()
+            .unwrap();
+        let query = schema.object_type("Query").unwrap();
+
+        let make_site = |field_name: &str| {
+            let field = query.fields.get(field_name).unwrap();
+            DirectiveSite {
+                schema: &schema,
+                type_name: "Query",
+                field,
+                argument: None,
+                directive: &field.directives[0],
+                location: DirectiveTarget::FieldDefinition,
+            }
+        };
+
+        let err_io = make_site("a").arg::<DirectiveInput>("v").unwrap_err();
+        assert!(err_io.is_internal());
+        assert_eq!(
+            err_io.downcast_ref::<io::Error>().map(ToString::to_string),
+            Some("secret directive io".to_owned())
+        );
+
+        let err_ext = make_site("b").arg::<DirectiveInput>("v").unwrap_err();
+        assert!(err_ext.is_internal());
+        let fe_ext = ErrorPolicy::default().map(err_ext);
+        assert_eq!(fe_ext.message, INTERNAL_ERROR_MESSAGE);
+        assert_eq!(
+            fe_ext.extensions.get("code"),
+            Some(&Value::from(codes::INTERNAL_SERVER_ERROR))
+        );
+        assert_eq!(fe_ext.extensions.get("tag"), Some(&Value::from("dir")));
+
+        let err_pub = make_site("c").arg::<DirectiveInput>("v").unwrap_err();
+        assert!(!err_pub.is_internal());
+        let fe_pub = ErrorPolicy::default().map(err_pub);
+        assert_eq!(fe_pub.message, "argument \"v\": invalid directive input");
+        assert_eq!(
+            fe_pub.extensions.get("code"),
+            Some(&Value::from(codes::BAD_USER_INPUT))
+        );
+
+        let err_missing = make_site("d").arg::<DirectiveInput>("v").unwrap_err();
+        assert!(!err_missing.is_internal());
+        let fe_missing = ErrorPolicy::default().map(err_missing);
+        assert_eq!(fe_missing.message, "missing argument \"v\"");
+        assert_eq!(
+            fe_missing.extensions.get("code"),
+            Some(&Value::from(codes::BAD_USER_INPUT))
+        );
     }
 }

@@ -1025,29 +1025,37 @@ pub(crate) fn emit_entity_batch_closure(
     });
 }
 
-/// Emit `krate::input_field(rep.fields(), type_name, name)` (type inferred) at `span`.
-fn emit_inferred_input_field(
+/// Emit `krate::__private::entity_key_field[::<ty>](rep, type_name, name)?` at
+/// `span`: a public conversion error is a missing key, an internal one
+/// propagates.
+fn emit_entity_key_field(
     out: &mut TokenStream,
     krate: CratePath<'_>,
+    ty: Option<&Type>,
     rep_ident: &str,
     type_name: &str,
     field_name: &str,
-    empty: &TokenStream,
     span: Span,
 ) {
     krate.emit(out, span);
     emit::colon2(out, span);
-    emit::ident(out, "input_field", span);
+    emit::ident(out, "__private", span);
+    emit::colon2(out, span);
+    emit::ident(out, "entity_key_field", span);
+    if let Some(ty) = ty {
+        emit::colon2(out, span);
+        emit::punct(out, '<', Spacing::Alone, span);
+        ty.to_tokens(out);
+        emit::punct(out, '>', Spacing::Alone, span);
+    }
     emit::group(out, Delimiter::Parenthesis, span, |g| {
         emit::ident(g, rep_ident, span);
-        emit::punct(g, '.', Spacing::Alone, span);
-        emit::ident(g, "fields", span);
-        emit::empty_parens(g, empty, span);
         emit::punct(g, ',', Spacing::Alone, span);
         emit::str_lit(g, type_name, span);
         emit::punct(g, ',', Spacing::Alone, span);
         emit::str_lit(g, field_name, span);
     });
+    emit::punct(out, '?', Spacing::Alone, span);
 }
 
 fn emit_rep_closure_header(krate: CratePath<'_>, rep: &str, out: &mut TokenStream) {
@@ -1064,40 +1072,38 @@ fn emit_rep_closure_header(krate: CratePath<'_>, rep: &str, out: &mut TokenStrea
 }
 
 /// Emit the key closure for a declarative compound-key
-/// `#[entity(Type, key = ["a", "b"], loader = L)]`: reads the named key fields
+/// `#[entity(Type, key = ["a", "b"], loader = L)]`
+/// (`ServerBuilder::entity_loader_try_with_key`): reads the named key fields
 /// into a tuple loader key without a user function.
+///
+/// Single-key `#[entity(Type, key = "a", loader = L)]` does not call this; it
+/// registers `ServerBuilder::entity_loader` directly.
 pub(crate) fn emit_declared_key_closure(
     krate: CratePath<'_>,
     type_name: &str,
     keys: &[LitStr],
-    empty: &TokenStream,
     out: &mut TokenStream,
 ) {
     let cs = Span::call_site();
     let rep = "__artemis_rep";
     emit_rep_closure_header(krate, rep, out);
     emit::group(out, Delimiter::Brace, cs, |body| {
-        emit::path(body, &["core", "option", "Option", "Some"], cs);
-        emit::group(body, Delimiter::Parenthesis, cs, |some_arg| {
-            emit::group(some_arg, Delimiter::Parenthesis, cs, |tup| {
+        emit::path(body, &["core", "result", "Result", "Ok"], cs);
+        emit::group(body, Delimiter::Parenthesis, cs, |ok_arg| {
+            emit::group(ok_arg, Delimiter::Parenthesis, cs, |tup| {
                 for (i, key) in keys.iter().enumerate() {
                     if i > 0 {
                         emit::punct(tup, ',', Spacing::Alone, cs);
                     }
-                    let span = key.span();
-                    emit_inferred_input_field(
+                    emit_entity_key_field(
                         tup,
                         krate,
+                        None,
                         rep,
                         type_name,
                         &key.value(),
-                        empty,
-                        span,
+                        key.span(),
                     );
-                    emit::punct(tup, '.', Spacing::Alone, span);
-                    emit::ident(tup, "ok", span);
-                    emit::empty_parens(tup, empty, span);
-                    emit::punct(tup, '?', Spacing::Alone, span);
                 }
             });
         });
@@ -1108,7 +1114,7 @@ fn emit_entity_key_call(
     g: &Gen<'_>,
     f: &Func<'_>,
     rep: &str,
-    fallible_result: bool,
+    field_errors: bool,
     target: &mut TokenStream,
 ) {
     let cs = Span::call_site();
@@ -1123,15 +1129,22 @@ fn emit_entity_key_call(
                     }
                     first = false;
                     let span = p.ty.span();
-                    emit_input_field(g, p.ty, rep, name, span, args);
-                    if !fallible_result {
-                        emit::punct(args, '.', Spacing::Alone, span);
-                        emit::ident(args, "ok", span);
-                        emit::empty_parens(args, g.empty, span);
+                    if field_errors {
+                        emit_input_field(g, p.ty, rep, name, span, args);
+                        emit::punct(args, '?', Spacing::Alone, span);
+                    } else {
+                        emit_entity_key_field(
+                            args,
+                            g.krate,
+                            Some(p.ty),
+                            rep,
+                            g.type_name,
+                            name,
+                            span,
+                        );
                     }
-                    emit::punct(args, '?', Spacing::Alone, span);
                 }
-                Role::TypedRep if fallible_result => {
+                Role::TypedRep => {
                     if !first {
                         emit::punct(args, ',', Spacing::Alone, cs);
                     }
@@ -1153,8 +1166,13 @@ fn emit_entity_key_call(
     });
 }
 
-/// Emit the key closure for `ServerBuilder::entity_loader_with_key`: key fields (and/or
-/// `&Representation`) → the loader key (`None` when a field is missing or malformed).
+/// Emit the key closure of an `#[entity_key]` function for
+/// `ServerBuilder::entity_loader_try_with_key`: key fields, `#[rep]` keys
+/// and/or `&Representation` → the loader key.
+///
+/// Next to a `#[rep]` key, whose errors name the offending field, key fields
+/// do too; otherwise a missing or malformed one is a missing key. Internal
+/// conversion errors always propagate.
 pub(crate) fn emit_entity_key_closure(
     g: &Gen<'_>,
     f: &Func<'_>,
@@ -1163,37 +1181,11 @@ pub(crate) fn emit_entity_key_closure(
 ) {
     let cs = Span::call_site();
     let rep = "__artemis_rep";
+    let field_errors = f.has_typed_rep();
     emit_rep_closure_header(g.krate, rep, out);
     emit::group(out, Delimiter::Brace, cs, |body| {
         if returns_option {
-            emit_entity_key_call(g, f, rep, false, body);
-        } else {
-            emit::path(body, &["core", "option", "Option", "Some"], cs);
-            emit::group(body, Delimiter::Parenthesis, cs, |inner| {
-                emit_entity_key_call(g, f, rep, false, inner);
-            });
-        }
-    });
-}
-
-/// Emit the fallible key closure for `ServerBuilder::entity_loader_try_with_key`
-/// when an `#[entity_key]` function uses `#[rep]`.
-pub(crate) fn emit_entity_key_try_closure(
-    g: &Gen<'_>,
-    f: &Func<'_>,
-    returns_option: bool,
-    out: &mut TokenStream,
-) {
-    let cs = Span::call_site();
-    let rep = "__artemis_rep";
-    emit_rep_closure_header(g.krate, rep, out);
-    emit::group(out, Delimiter::Brace, cs, |body| {
-        if returns_option {
-            let missing_msg = format!(
-                "representation of {} does not contain its key fields",
-                g.type_name
-            );
-            emit_entity_key_call(g, f, rep, true, body);
+            emit_entity_key_call(g, f, rep, field_errors, body);
             emit::punct(body, '.', Spacing::Alone, cs);
             emit::ident(body, "ok_or_else", cs);
             emit::group(body, Delimiter::Parenthesis, cs, |a| {
@@ -1201,26 +1193,17 @@ pub(crate) fn emit_entity_key_try_closure(
                 emit::punct(a, '|', Spacing::Alone, cs);
                 g.krate.emit(a, cs);
                 emit::colon2(a, cs);
-                emit::ident(a, "Error", cs);
+                emit::ident(a, "__private", cs);
                 emit::colon2(a, cs);
-                emit::ident(a, "new", cs);
+                emit::ident(a, "missing_entity_key", cs);
                 emit::group(a, Delimiter::Parenthesis, cs, |m| {
-                    emit::str_lit(m, &missing_msg, cs);
-                });
-                emit::punct(a, '.', Spacing::Alone, cs);
-                emit::ident(a, "with_code", cs);
-                emit::group(a, Delimiter::Parenthesis, cs, |c| {
-                    g.krate.emit(c, cs);
-                    emit::colon2(c, cs);
-                    emit::ident(c, "codes", cs);
-                    emit::colon2(c, cs);
-                    emit::ident(c, "BAD_USER_INPUT", cs);
+                    emit::str_lit(m, g.type_name, cs);
                 });
             });
         } else {
             emit::path(body, &["core", "result", "Result", "Ok"], cs);
             emit::group(body, Delimiter::Parenthesis, cs, |inner| {
-                emit_entity_key_call(g, f, rep, true, inner);
+                emit_entity_key_call(g, f, rep, field_errors, inner);
             });
         }
     });

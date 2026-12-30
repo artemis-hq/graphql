@@ -9,6 +9,9 @@ pub mod bench_runtime;
 #[path = "../snapshots/behaviour.rs"]
 pub mod behaviour;
 #[rustfmt::skip]
+#[path = "../snapshots/conversion_errors.rs"]
+pub mod conversion_errors;
+#[rustfmt::skip]
 #[path = "../snapshots/edge_cases.rs"]
 pub mod edge_cases;
 #[rustfmt::skip]

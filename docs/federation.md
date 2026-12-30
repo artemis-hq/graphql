@@ -101,7 +101,8 @@ Representations are routed by `__typename` and batched per type:
 | `entity` / `entity_async_fn` / `entity_impl` | `#[entity(Type)]` on a function | once per representation (sync/async closure, named `async fn(&EntityCtx<'_>, Representation)`, or `AsyncEntityResolver` / `EntityResolver`) |
 | `entity_batch` / `entity_batch_async_fn` | `#[entity(Type, batch)]` on a function | once per type per request, with every representation |
 | `entity_loader::<L>(type, "key")` | `#[entity(Type, key = "sku", loader = L)]` on `#[resolvers]` / unit struct | through this request's `DataLoader<L>`, converting the named `@key` field via `FromValue` |
-| `entity_loader_with_key::<L>(type, key_fn)` | `#[entity(Type, key = ["a", "b"], loader = L)]`, or `#[entity_key(Type, loader = L)]` on a key-projection function | through this request's `DataLoader<L>`: `key_fn` projects a representation to `Option<L::Key>` (for compound keys or custom conversions) |
+| `entity_loader_with_key::<L>(type, key_fn)` | none | through this request's `DataLoader<L>`: `key_fn` projects a representation to `Option<L::Key>` (for compound keys or custom conversions) |
+| `entity_loader_try_with_key::<L>(type, key_fn)` | `#[entity(Type, key = ["a", "b"], loader = L)]`, or `#[entity_key(Type, loader = L)]` on a key-projection function | the same with `Result<L::Key, Error>`, so a conversion error reaches the error policy |
 | `entity_from_representation` | `#[entity(Type, from_representation)]` on `#[resolvers]` / unit struct | the representation itself is the entity (no lookup) |
 | `entity_resolver_for_types(types, resolver)` | — | one shared `EntityResolver` / `AsyncEntityResolver` (shared by `Arc`) for every listed entity type |
 | `default_entity_resolver(resolver)` | — | fallback `EntityResolver` / `AsyncEntityResolver` for any resolvable entity type without an explicit registration (satisfies `Requirements::entity_resolvers`) |

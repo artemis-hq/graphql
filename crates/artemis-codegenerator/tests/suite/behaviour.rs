@@ -6,15 +6,15 @@
 
 #![allow(clippy::unused_async_trait_impl)]
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use artemis_server::stream::{Stream, iter};
 use artemis_server::{
-    Ctx, EntityCtx, Error, FromValue, Representation, Request, Server, StreamItem, Value,
+    Ctx, EntityCtx, Error, FromValue, IntoValue, Representation, Request, Server, StreamItem, Value,
 };
 
-use crate::snapshots_compile::{behaviour, federation};
+use crate::snapshots_compile::{behaviour, conversion_errors, federation};
 
 use behaviour::{
     Choice, EchoInput, EchoOutput, Kind, MutationRenameArgs, Named, Node, Person, PersonPostsArgs,
@@ -730,5 +730,184 @@ fn entities_get_required_external_fields_and_interfaces_resolve() {
     assert_eq!(
         query(&server, r#"{ media(id: "q") { __typename title } }"#),
         r#"{"data":{"media":{"__typename":"Book","title":"Book q"}}}"#
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The conversion_errors schema
+// ---------------------------------------------------------------------------
+
+/// A scalar whose conversion fails with an internal error on `"io"` and a
+/// public one on `"bad"`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Code(String);
+
+impl FromValue for Code {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        match String::from_value(value)?.as_str() {
+            "io" => Err(std::io::Error::other("secret /var/keys").into()),
+            "bad" => Err(Error::new("not a code")),
+            code => Ok(Self(code.to_owned())),
+        }
+    }
+}
+
+impl IntoValue for Code {
+    fn into_value(self) -> Value {
+        self.0.into()
+    }
+}
+
+struct Warehouse;
+
+impl conversion_errors::QueryResolvers for Warehouse {
+    fn check(&self, _: &Ctx<'_>, args: conversion_errors::QueryCheckArgs) -> Result<String, Error> {
+        Ok(args.filter.code.map_or_else(String::new, |code| code.0))
+    }
+}
+
+impl conversion_errors::PartEntity for Warehouse {
+    fn resolve_reference(
+        &self,
+        _: &EntityCtx<'_>,
+        key: conversion_errors::PartKey,
+    ) -> Result<Option<conversion_errors::Part>, Error> {
+        let (code, region, serial) = match key {
+            conversion_errors::PartKey::Code { code } => (code, None, None),
+            conversion_errors::PartKey::RegionSerial { region, serial } => (None, region, serial),
+        };
+        Ok(Some(conversion_errors::Part {
+            code,
+            region,
+            serial,
+        }))
+    }
+}
+
+impl conversion_errors::CrateEntity for Warehouse {
+    fn resolve_reference(
+        &self,
+        _: &EntityCtx<'_>,
+        key: conversion_errors::CrateKey,
+    ) -> Result<Option<conversion_errors::Crate>, Error> {
+        Ok(Some(conversion_errors::Crate {
+            part: conversion_errors::Part {
+                code: key.part.code,
+                region: None,
+                serial: None,
+            },
+        }))
+    }
+}
+
+impl conversion_errors::SynchronizedPartEntity for Warehouse {
+    fn resolve_reference(
+        &self,
+        _: &EntityCtx<'_>,
+        key: conversion_errors::SynchronizedPartKey,
+    ) -> Result<Option<conversion_errors::SynchronizedPart>, Error> {
+        Ok(Some(conversion_errors::SynchronizedPart {
+            externally_assigned_code_identifier: key.externally_assigned_code_identifier,
+        }))
+    }
+}
+
+/// The server and the internal errors its `on_internal_error` hook saw.
+fn conversion_errors_server() -> (Server, Arc<Mutex<Vec<String>>>) {
+    let logged = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&logged);
+    let server = Server::builder()
+        .on_internal_error(move |e| log.lock().unwrap().push(e.to_string()))
+        .register(conversion_errors::register(Warehouse))
+        .build()
+        .unwrap();
+    (server, logged)
+}
+
+/// An input field with a default hides an internal conversion error, and
+/// names itself in a public one.
+#[test]
+fn input_defaults_preserve_internal_errors() {
+    let (server, logged) = conversion_errors_server();
+    assert_eq!(
+        query(&server, "{ check(filter: {}) }"),
+        r#"{"data":{"check":"ok"}}"#
+    );
+    let body = query(&server, r#"{ check(filter: { code: "io" }) }"#);
+    assert!(
+        body.contains(r#""message":"Internal server error""#)
+            && body.contains("INTERNAL_SERVER_ERROR")
+            && !body.contains("secret"),
+        "{body}"
+    );
+    assert_eq!(*logged.lock().unwrap(), ["secret /var/keys"]);
+    let body = query(&server, r#"{ check(filter: { code: "bad" }) }"#);
+    assert!(
+        body.contains("Filter.code: not a code") && body.contains("BAD_USER_INPUT"),
+        "{body}"
+    );
+}
+
+/// An internal error in any key field (simple, compound, nested) goes through
+/// the error policy; public ones still select another key or none.
+#[test]
+fn entity_keys_preserve_internal_errors() {
+    for (representation, ty) in [
+        (r#"{ __typename: "Part", code: "io" }"#, "Part"),
+        (
+            r#"{ __typename: "Part", region: "eu", serial: "io" }"#,
+            "Part",
+        ),
+        (r#"{ __typename: "Crate", part: { code: "io" } }"#, "Crate"),
+        (
+            r#"{ __typename: "SynchronizedPart", externallyAssignedCodeIdentifier: "io" }"#,
+            "SynchronizedPart",
+        ),
+    ] {
+        let (server, logged) = conversion_errors_server();
+        let body = entities(&server, representation, "__typename");
+        assert!(
+            body.contains(r#""message":"Internal server error""#)
+                && body.contains("INTERNAL_SERVER_ERROR")
+                && !body.contains("secret"),
+            "{representation}: {body}"
+        );
+        assert_eq!(
+            *logged.lock().unwrap(),
+            ["secret /var/keys"],
+            "{representation}"
+        );
+
+        let body = entities(
+            &server,
+            &representation.replace(r#""io""#, r#""bad""#),
+            "__typename",
+        );
+        assert!(
+            body.contains(&format!(
+                "representation of {ty} does not contain its key fields"
+            )) && body.contains("BAD_USER_INPUT"),
+            "{body}"
+        );
+        let body = entities(
+            &server,
+            &representation.replace(r#""io""#, r#""ok""#),
+            "__typename",
+        );
+        assert_eq!(
+            body,
+            format!(r#"{{"data":{{"_entities":[{{"__typename":"{ty}"}}]}}}}"#)
+        );
+    }
+
+    // A public failure of the first key falls back to the second.
+    let (server, _) = conversion_errors_server();
+    assert_eq!(
+        entities(
+            &server,
+            r#"{ __typename: "Part", code: "bad", region: "eu", serial: "s1" }"#,
+            "... on Part { region serial }",
+        ),
+        r#"{"data":{"_entities":[{"region":"eu","serial":"s1"}]}}"#
     );
 }

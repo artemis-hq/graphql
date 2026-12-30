@@ -17,9 +17,16 @@ use crate::error::{Error, InputFault, codes};
 /// Read a Rust value from a coerced GraphQL input value.
 ///
 /// Arguments reaching a resolver are already coerced against the schema, so
-/// a conversion only fails when the Rust type does not match the schema
-/// type — a programming error, reported as `BAD_USER_INPUT` with the
-/// expected type.
+/// built-in conversions only fail when the Rust type does not match the schema
+/// type — reported as a public `BAD_USER_INPUT` error with the expected type.
+///
+/// In custom implementations, return [`Error::new`] for invalid client input
+/// so argument and field wrappers ([`crate::Ctx::arg`], [`input_field`],
+/// [`crate::representation_field`], [`crate::DirectiveSite::arg`]) attach the
+/// argument or dotted field path with `BAD_USER_INPUT`. Internal errors
+/// returned via `?` (where [`Error::is_internal`] is `true`) are preserved
+/// unchanged by all wrappers so they route through [`crate::ErrorPolicy`]
+/// instead of leaking internal details as `BAD_USER_INPUT`.
 pub trait FromValue: Sized {
     /// Convert `value` (possibly `Value::Null`).
     fn from_value(value: &Value) -> Result<Self, Error>;
@@ -348,8 +355,13 @@ static NULL_VALUE: Value = Value::Null;
 ///
 /// Mirrors [`FromValue`] for borrowed types (`&'a str`, `&'a Value`,
 /// `&'a [Value]`, `&'a OrderedMap<String, Value>`, and `Option<T>` wrapping
-/// any of them), used by [`input_field_ref`], [`crate::Ctx::parent_field_ref`] and
-/// [`crate::Ctx::arg_ref`].
+/// any of them), used by [`input_field_ref`], [`crate::Ctx::parent_field_ref`],
+/// [`crate::Ctx::arg_ref`], and [`crate::representation_field_ref`].
+///
+/// As with [`FromValue`], public errors ([`Error::new`]) are wrapped with the
+/// argument or dotted field path and `BAD_USER_INPUT`, while internal errors
+/// returned via `?` ([`Error::is_internal`]) pass through unchanged to
+/// [`crate::ErrorPolicy`].
 pub trait FromValueRef<'a>: Sized {
     /// Borrow `Self` from `value` (possibly `Value::Null`).
     fn from_value_ref(value: &'a Value) -> Result<Self, Error>;
@@ -448,10 +460,13 @@ fn mismatch_named(kind: &str, name: &str, value: &Value) -> Error {
 
 #[cold]
 #[inline(never)]
-fn field_error(type_name: &str, field: &str, e: &Error) -> Error {
+fn field_error(type_name: &str, field: &str, e: Error) -> Error {
+    if e.is_internal() {
+        return e;
+    }
     Error::input(
         format!("{type_name}.{field}: {e}"),
-        InputFault::at_field(field, e),
+        InputFault::at_field(field, &e),
     )
 }
 
@@ -510,7 +525,10 @@ pub fn input_object<'a>(
 
 /// Field `field` of an input object (see [`input_object`]) converted to
 /// `T`. An absent field uses [`FromValue::absent`] (`None` for `Option`),
-/// and is an error otherwise; conversion errors name `type_name.field`.
+/// and is an error otherwise; public conversion errors name `type_name.field`
+/// with `BAD_USER_INPUT`, while internal errors returned via `?`
+/// ([`Error::is_internal`]) pass through unchanged so they route through
+/// [`crate::ErrorPolicy`].
 #[inline]
 pub fn input_field<T: FromValue>(
     object: &OrderedMap<String, Value>,
@@ -518,7 +536,7 @@ pub fn input_field<T: FromValue>(
     field: &str,
 ) -> Result<T, Error> {
     match object.get(field) {
-        Some(v) => T::from_value(v).map_err(|e| field_error(type_name, field, &e)),
+        Some(v) => T::from_value(v).map_err(|e| field_error(type_name, field, e)),
         None => T::absent().ok_or_else(|| missing_field(type_name, field)),
     }
 }
@@ -526,11 +544,12 @@ pub fn input_field<T: FromValue>(
 /// Field `field` of an object value (either [`Value::Object`] or
 /// [`Value::Typed`]) converted to `T`. An absent field uses
 /// [`FromValue::absent`] (`None` for `Option`), and is an error otherwise;
-/// conversion errors name `type_name.field`.
+/// public conversion errors name `type_name.field` with `BAD_USER_INPUT`,
+/// while internal errors ([`Error::is_internal`]) pass through unchanged.
 #[inline]
 pub fn object_field<T: FromValue>(value: &Value, type_name: &str, field: &str) -> Result<T, Error> {
     match value.field(field) {
-        Some(f) => T::from_object_field(f).map_err(|e| field_error(type_name, field, &e)),
+        Some(f) => T::from_object_field(f).map_err(|e| field_error(type_name, field, e)),
         None => T::absent().ok_or_else(|| missing_field(type_name, field)),
     }
 }
@@ -553,7 +572,7 @@ pub fn input_field_ref<'a, T: FromValueRef<'a>>(
     field: &str,
 ) -> Result<T, Error> {
     match object.get(field) {
-        Some(v) => T::from_value_ref(v).map_err(|e| field_error(type_name, field, &e)),
+        Some(v) => T::from_value_ref(v).map_err(|e| field_error(type_name, field, e)),
         None => T::absent().ok_or_else(|| missing_field(type_name, field)),
     }
 }
@@ -568,7 +587,7 @@ pub fn input_field_or_else<T: FromValue>(
     absent: impl FnOnce() -> T,
 ) -> Result<T, Error> {
     match object.get(field) {
-        Some(v) => T::from_value(v).map_err(|e| field_error(type_name, field, &e)),
+        Some(v) => T::from_value(v).map_err(|e| field_error(type_name, field, e)),
         None => Ok(absent()),
     }
 }
@@ -1194,5 +1213,125 @@ mod tests {
 
         assert!(Vec::<String>::from_object_field(ObjectField::Null).is_err());
         assert!(Vec::<String>::from_object_field(ObjectField::Owned(Value::Null)).is_err());
+    }
+
+    #[derive(Debug)]
+    struct InternalLeaf;
+    impl FromValue for InternalLeaf {
+        fn from_value(value: &Value) -> Result<Self, Error> {
+            match value.as_str() {
+                Some("io") => Err(std::io::Error::other("secret io failure").into()),
+                Some("io_ext") => Err(Error::from(std::io::Error::other("secret io with ext"))
+                    .with_extension("traceId", Value::from("t-42"))),
+                Some("public") => Err(Error::new("invalid leaf value")),
+                _ => Ok(Self),
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct InternalRefLeaf;
+    impl<'a> FromValueRef<'a> for InternalRefLeaf {
+        fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+            match value.as_str() {
+                Some("io") => Err(std::io::Error::other("secret ref io failure").into()),
+                Some("public") => Err(Error::new("invalid ref leaf")),
+                _ => Ok(Self),
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct NestedInput;
+    impl FromValue for NestedInput {
+        fn from_value(value: &Value) -> Result<Self, Error> {
+            let obj = input_object(value, "NestedInput")?;
+            let _: InternalLeaf = input_field(obj, "NestedInput", "leaf")?;
+            Ok(Self)
+        }
+    }
+
+    #[test]
+    fn input_helpers_preserve_internal_errors_and_extensions() {
+        use std::io;
+
+        let obj_io = OrderedMap::from_iter([("leaf".to_owned(), Value::from("io"))]);
+        let err = input_field::<InternalLeaf>(&obj_io, "Outer", "leaf").unwrap_err();
+        assert!(err.is_internal());
+        assert_eq!(
+            err.downcast_ref::<io::Error>().map(ToString::to_string),
+            Some("secret io failure".to_owned())
+        );
+
+        let err_or_else =
+            input_field_or_else::<InternalLeaf>(&obj_io, "Outer", "leaf", || InternalLeaf)
+                .unwrap_err();
+        assert!(err_or_else.is_internal());
+        assert!(err_or_else.downcast_ref::<io::Error>().is_some());
+
+        let err_ref = input_field_ref::<InternalRefLeaf>(&obj_io, "Outer", "leaf").unwrap_err();
+        assert!(err_ref.is_internal());
+        assert_eq!(
+            err_ref.downcast_ref::<io::Error>().map(ToString::to_string),
+            Some("secret ref io failure".to_owned())
+        );
+
+        let val_io = Value::Object(obj_io.clone());
+        let err_obj_field = object_field::<InternalLeaf>(&val_io, "Outer", "leaf").unwrap_err();
+        assert!(err_obj_field.is_internal());
+        assert!(err_obj_field.downcast_ref::<io::Error>().is_some());
+
+        // Extensions attached to an internal error survive wrapping and merge via ErrorPolicy.
+        let obj_ext = OrderedMap::from_iter([("leaf".to_owned(), Value::from("io_ext"))]);
+        let err_ext = input_field::<InternalLeaf>(&obj_ext, "Outer", "leaf").unwrap_err();
+        assert!(err_ext.is_internal());
+        let mapped = crate::error::ErrorPolicy::default().map(err_ext);
+        assert_eq!(mapped.message, crate::error::INTERNAL_ERROR_MESSAGE);
+        assert_eq!(
+            mapped.extensions.get("code"),
+            Some(&Value::from(codes::INTERNAL_SERVER_ERROR))
+        );
+        assert_eq!(mapped.extensions.get("traceId"), Some(&Value::from("t-42")));
+
+        // Nested InputObject, Option<T>, and Vec<T> all preserve internal errors.
+        let nested_obj = OrderedMap::from_iter([("nested".to_owned(), val_io)]);
+        let err_nested = input_field::<NestedInput>(&nested_obj, "Root", "nested").unwrap_err();
+        assert!(err_nested.is_internal());
+        assert!(err_nested.downcast_ref::<io::Error>().is_some());
+
+        let err_opt = input_field::<Option<InternalLeaf>>(&obj_io, "Outer", "leaf").unwrap_err();
+        assert!(err_opt.is_internal());
+        assert!(err_opt.downcast_ref::<io::Error>().is_some());
+        let obj_null = OrderedMap::from_iter([("leaf".to_owned(), Value::Null)]);
+        assert!(
+            input_field::<Option<InternalLeaf>>(&obj_null, "Outer", "leaf")
+                .unwrap()
+                .is_none()
+        );
+        let obj_empty = OrderedMap::new();
+        assert!(
+            input_field::<Option<InternalLeaf>>(&obj_empty, "Outer", "leaf")
+                .unwrap()
+                .is_none()
+        );
+
+        let obj_list = OrderedMap::from_iter([(
+            "items".to_owned(),
+            Value::List(vec![Value::from("ok"), Value::from("io")]),
+        )]);
+        let err_vec = input_field::<Vec<InternalLeaf>>(&obj_list, "Outer", "items").unwrap_err();
+        assert!(err_vec.is_internal());
+        assert!(err_vec.downcast_ref::<io::Error>().is_some());
+
+        // Public errors keep exact BAD_USER_INPUT formatting and InputFault metadata.
+        let obj_pub = OrderedMap::from_iter([("leaf".to_owned(), Value::from("public"))]);
+        let err_pub = input_field::<InternalLeaf>(&obj_pub, "Outer", "leaf").unwrap_err();
+        assert!(!err_pub.is_internal());
+        let fe_pub = crate::error::ErrorPolicy::default().map(err_pub);
+        assert_eq!(fe_pub.message, "Outer.leaf: invalid leaf value");
+        assert_eq!(
+            fe_pub.extensions.get("code"),
+            Some(&Value::from(codes::BAD_USER_INPUT))
+        );
     }
 }

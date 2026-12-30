@@ -13,7 +13,7 @@ use artemis_code_first::{
 };
 use artemis_dataloader::BatchLoader;
 use artemis_server::stream::{Stream, iter};
-use artemis_server::{Ctx, Error, Server, Value};
+use artemis_server::{Ctx, Error, FromValue, Server, Value};
 use artemis_test::{ExpectedError, Tester};
 
 // ---------------------------------------------------------------------------
@@ -446,6 +446,123 @@ async fn federation_directives_and_entities() {
         .assert_data(
             r#"{"_entities":[{"id":"1","name":"Rocket"},{"code":"SAVE10","percent":10},null]}"#,
         );
+}
+
+/// A key type whose conversion fails with an internal error on `"io"`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ShelfCode(String);
+
+impl FromValue for ShelfCode {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        match String::from_value(value)?.as_str() {
+            "io" => Err(std::io::Error::other("secret /var/keys").into()),
+            "bad" => Err(Error::new("not a shelf code")),
+            code => Ok(Self(code.to_owned())),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ShelfLoader;
+
+impl BatchLoader for ShelfLoader {
+    type Key = (ShelfCode, String);
+    type Value = Value;
+    type Error = std::convert::Infallible;
+
+    fn load_batch(
+        &self,
+        keys: &[Self::Key],
+    ) -> impl Future<Output = Result<HashMap<Self::Key, Value>, Self::Error>> + Send {
+        let out = keys
+            .iter()
+            .map(|key| {
+                let found = Value::object([("code", Value::from(key.0.0.as_str()))]);
+                (key.clone(), found)
+            })
+            .collect();
+        ready(Ok(out))
+    }
+}
+
+#[derive(SimpleObject, Debug, Clone)]
+#[graphql(key = "code region", complex)]
+struct Shelf {
+    code: String,
+    region: String,
+}
+
+#[object(complex)]
+impl Shelf {
+    #[entity_key(loader = ShelfLoader)]
+    fn shelf_key(code: ShelfCode, region: String) -> (ShelfCode, String) {
+        (code, region)
+    }
+}
+
+#[derive(SimpleObject, Debug, Clone)]
+#[graphql(key = "code region", complex)]
+struct Rack {
+    code: String,
+    region: String,
+}
+
+#[object(complex)]
+#[entity(key = ["code", "region"], loader = ShelfLoader)]
+impl Rack {}
+
+struct ShelfQuery;
+
+#[object]
+impl ShelfQuery {
+    fn shelf() -> Option<Shelf> {
+        None
+    }
+
+    fn rack() -> Option<Rack> {
+        None
+    }
+}
+
+/// Method-level `#[entity_key]` and compound `key = [..]` hide an internal
+/// conversion error and report a public one as a missing key.
+#[tokio::test]
+async fn entity_key_projections_preserve_internal_errors() {
+    let server = Server::builder()
+        .loader(ShelfLoader)
+        .register(Schema::builder().query(ShelfQuery).build())
+        .build()
+        .expect("valid federated server");
+
+    for ty in ["Shelf", "Rack"] {
+        let response = server
+            .execute(artemis_server::Request::new(format!(
+                r#"{{ _entities(representations: [
+                    {{ __typename: "{ty}", code: "A1", region: "eu" }},
+                    {{ __typename: "{ty}", code: "io", region: "eu" }},
+                    {{ __typename: "{ty}", code: "bad", region: "eu" }}
+                ]) {{ ... on {ty} {{ code }} }} }}"#
+            )))
+            .await;
+        let errors: Vec<_> = response
+            .errors
+            .iter()
+            .map(|e| (e.message.as_str(), e.extensions.get("code").cloned()))
+            .collect();
+        assert_eq!(
+            errors,
+            [
+                (
+                    "Internal server error",
+                    Some(Value::from("INTERNAL_SERVER_ERROR"))
+                ),
+                (
+                    format!("representation of {ty} does not contain its key fields").as_str(),
+                    Some(Value::from("BAD_USER_INPUT"))
+                ),
+            ]
+        );
+    }
 }
 
 #[derive(Default)]
